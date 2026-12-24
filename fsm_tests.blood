@@ -1,5 +1,5 @@
 /// Unit tests for the RFC 4271 BGP-4 Finite State Machine.
-namespace bloodbgp
+namespace bloodybgp
 
 test "FSM transitions Idle -> Connect -> OpenSent -> OpenConfirm -> Established" {
     let local_id: u32 = parse_ipv4("1.1.1.1")?

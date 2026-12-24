@@ -1,5 +1,5 @@
 /// Offline tests for the HTTP/JSON control API and end-to-end two-speaker BGP-4 convergence.
-namespace bloodbgp
+namespace bloodybgp
 
 fn mk_test_daemon(asn: u32, router_id: str) -> DaemonState fails { std.Malformed } {
     DaemonState.new(LocalConfig {

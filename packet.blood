@@ -1,5 +1,5 @@
 /// RFC 4271 BGP-4 wire protocol codec, message types, IPv4 prefixes, and 4-byte ASN support (RFC 6793).
-namespace bloodbgp
+namespace bloodybgp
 
 pub const BGP_HEADER_LEN: u64 = 19u64
 pub const BGP_MAX_MSG_LEN: u64 = 4096u64

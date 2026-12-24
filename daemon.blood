@@ -1,5 +1,5 @@
 /// Shared daemon state, peer session management, TCP BGP-4 speaker loop, and JSON DTOs.
-namespace bloodbgp
+namespace bloodybgp
 
 /// JSON summary of global daemon status.
 @derive(std.Json, Eq, Show)

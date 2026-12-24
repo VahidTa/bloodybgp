@@ -1,5 +1,5 @@
 /// Adj-RIB-In, Loc-RIB, RFC 4271 §9.1.2.2 best-path selection, and Adj-RIB-Out update builder.
-namespace bloodbgp
+namespace bloodybgp
 
 pub const DEFAULT_LOCAL_PREF: u32 = 100u32
 

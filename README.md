@@ -1,18 +1,18 @@
 <div align="center">
 
-<img src="docs/assets/bloodbgp.svg" alt="BloodBGP" width="360">
+<img src="docs/assets/bloodybgp.svg" alt="BloodyBGP" width="360">
 
 **A fast BGP-4 daemon written in Blood.**
 
-[Blood](https://blood-lang.org) · [Get started](#get-started) · [Examples](#examples) · [Control API](#control-api) · [Repository](#repository)
+[Blood](https://blood-lang.org) · [Get started](#get-started) · [Examples](#examples) · [Control API](#control-api) · [Benchmarks](#benchmarks) · [Repository](#repository)
 
 </div>
 
 > [!WARNING]
-> **BloodBGP is experimental and built on pre-alpha Blood (`0.0.21`), with no backward compatibility yet.**
+> **BloodyBGP is experimental and built on pre-alpha Blood (`0.0.21`), with no backward compatibility yet.**
 > It is not a full drop-in replacement for RustyBGP and lacks production hardening, route-policy engines, and kernel FIB integration. **Do not use it in production.**
 
-BloodBGP is a core RFC 4271 BGP-4 routing daemon inspired by [RustyBGP](https://github.com/osrg/rustybgp). It compiles to native code with no garbage collector and no `unsafe` blocks.
+BloodyBGP is a core RFC 4271 BGP-4 routing daemon inspired by [RustyBGP](https://github.com/osrg/rustybgp). It compiles to native code with no garbage collector and no `unsafe` blocks.
 
 - **RFC 4271 wire codec.** Encodes and decodes `OPEN`, `UPDATE`, `KEEPALIVE`, and `NOTIFICATION`, including IPv4 CIDR prefixes (`/0`–`/32`), extended-length path attributes, and 4-byte ASNs (RFC 6793).
 - **Deterministic FSM.** Pure event-driven state machine (`Idle` → `Connect`/`Active` → `OpenSent` → `OpenConfirm` → `Established`) with `OPEN` validation, hold-time negotiation, and `NOTIFICATION` generation.
@@ -23,14 +23,14 @@ BloodBGP is a core RFC 4271 BGP-4 routing daemon inspired by [RustyBGP](https://
 
 ## Get started
 
-Install [Blood](https://github.com/anomalyco/blood) if you don't have it yet, then clone and run BloodBGP:
+Install [Blood](https://github.com/anomalyco/blood) if you don't have it yet, then clone and run BloodyBGP:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
   sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-git clone https://github.com/VahidTa/bloodbgp && cd bloodbgp
+git clone https://github.com/VahidTa/bloodybgp && cd bloodybgp
 blood pkg lock
 blood check
 blood test
@@ -39,10 +39,10 @@ blood run
 
 | Variable | Default | Description |
 |---|---|---|
-| `BLOODBGP_AS` | `65001` | Local AS number |
-| `BLOODBGP_ROUTER_ID` | `1.1.1.1` | BGP Identifier (IPv4) |
-| `BLOODBGP_PORT` | `1790` | BGP-4 TCP listen port |
-| `BLOODBGP_HTTP_PORT` | `8080` | HTTP control API port |
+| `BLOODYBGP_AS` | `65001` | Local AS number |
+| `BLOODYBGP_ROUTER_ID` | `1.1.1.1` | BGP Identifier (IPv4) |
+| `BLOODYBGP_PORT` | `1790` | BGP-4 TCP listen port |
+| `BLOODYBGP_HTTP_PORT` | `8080` | HTTP control API port |
 
 ## Examples
 
@@ -131,6 +131,23 @@ curl -X POST http://127.0.0.1:8080/rib -H "Content-Type: application/json" \
 curl http://127.0.0.1:8080/rib
 ```
 
+## Benchmarks
+
+Measured on **Apple M1 (`arm64`)** comparing `bloodybgp` (`blood 0.0.21 --release`) against [`osrg/rustybgp`](https://github.com/osrg/rustybgp) (`rustybgp-packet` + `rustybgp-table`, `rustc 1.100.1 --release`, `lto = true`). Because `rustybgp-kernel` requires Linux (`rtnetlink`), the macOS comparison benchmarks the wire codec and RIB crates head-to-head on identical **91-byte** RFC 4271 frames and **10,000 `/24` prefixes × 2 peers** (median of 3 runs after warmup).
+
+| Workload | BloodyBGP (Blood) | RustyBGP (Rust) | Comparison |
+|---|---:|---:|---|
+| **UPDATE decode** (500k ops, 91 B) | **70.40 ms** (`140.8 ns/op`, 7.10M/s) | 177.68 ms (`355.4 ns/op`, 2.81M/s) | **BloodyBGP 2.52× faster** |
+| **UPDATE encode** (500k ops, 91 B) | 75.34 ms (`150.6 ns/op`, 6.64M/s) | **65.57 ms** (`131.1 ns/op`, 7.63M/s) | RustyBGP 1.15× faster |
+| **RIB insert** (20k paths, 10k × 2 peers) | 6.92 ms (`346.1 ns/op`, 2.89M/s) | **2.93 ms** (`146.6 ns/op`, 6.82M/s) | RustyBGP 2.36× faster |
+| **RIB withdraw** (20k paths, 2 peer drops) | 2.14 ms (`106.8 ns/op`, 9.36M/s) | **1.13 ms** (`56.6 ns/op`, 17.68M/s) | RustyBGP 1.89× faster |
+| **Release binary size** | **230 KB** | 631 KB | **BloodyBGP 2.74× smaller** |
+| **Peak RSS** (`/usr/bin/time -l`) | **10.99 MB** | 21.74 MB | **BloodyBGP 1.98× lower** |
+
+- **Decode trade-off.** `bloodybgp` runs a lean single-pass parser over `std.bytes.Reader`, while `rustybgp` allocates an `FnvHashSet` per UPDATE for RFC 7606 duplicate-attribute tracking, sorts/dedups `PathAttributes`, and wraps them in `Arc`.
+- **RIB data structures.** `bloodybgp` keys its RIB as `Map<str, Vec<Path>>` and clones `Path` structs on insert/sort, whereas `rustybgp-table` uses typed prefix keys, `Arc<PathAttributes>`, and an `IdAllocator`.
+- **Overflow checks.** Blood keeps checked integer overflow enabled in `--release` by default; despite that, sequential wire encoding stays within `1.15×` of Rust.
+
 ## Repository
 
 | File | Contents |
@@ -149,6 +166,6 @@ curl http://127.0.0.1:8080/rib
 
 ## Issues and license
 
-Bug reports and ideas are welcome in [issues](https://github.com/VahidTa/bloodbgp/issues).
+Bug reports and ideas are welcome in [issues](https://github.com/VahidTa/bloodybgp/issues).
 
-BloodBGP is [MIT licensed](LICENSE).
+BloodyBGP is [MIT licensed](LICENSE).

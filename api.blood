@@ -1,5 +1,5 @@
-/// HTTP/JSON control API for `bloodbgp` built on `http.App`.
-namespace bloodbgp
+/// HTTP/JSON control API for `bloodybgp` built on `http.App`.
+namespace bloodybgp
 
 @derive(std.Json, Eq, Show)
 pub struct ApiIndex {
@@ -15,7 +15,7 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
     match req.route_id() {
         0u32 => {
             let idx: ApiIndex = ApiIndex {
-                name: "bloodbgp",
+                name: "bloodybgp",
                 version: "0.1.0",
                 endpoints: [
                     "GET /global",

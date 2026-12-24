@@ -1,5 +1,5 @@
-/// `bloodbgp` daemon entrypoint: loads configuration, runs BGP-4 TCP speaker + HTTP/JSON control API.
-namespace bloodbgp
+/// `bloodybgp` daemon entrypoint: loads configuration, runs BGP-4 TCP speaker + HTTP/JSON control API.
+namespace bloodybgp
 
 fn env_u32(name: str, default_val: u32) -> u32 needs { std.sys.Env } {
     let .Some(raw) = std.sys.Env.var(name) else { return default_val }
@@ -46,10 +46,10 @@ fn env_ipv4(name: str, default_ip: str) -> u32 needs { std.sys.Env } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let local_as: u32 = env_u32("BLOODBGP_AS", 65001u32)
-        let router_id: u32 = env_ipv4("BLOODBGP_ROUTER_ID", "1.1.1.1")
-        let bgp_port: u16 = env_u16("BLOODBGP_PORT", BGP_DEFAULT_PORT)
-        let http_port: u16 = env_u16("BLOODBGP_HTTP_PORT", 8080u16)
+        let local_as: u32 = env_u32("BLOODYBGP_AS", 65001u32)
+        let router_id: u32 = env_ipv4("BLOODYBGP_ROUTER_ID", "1.1.1.1")
+        let bgp_port: u16 = env_u16("BLOODYBGP_PORT", BGP_DEFAULT_PORT)
+        let http_port: u16 = env_u16("BLOODYBGP_HTTP_PORT", 8080u16)
 
         let cfg: LocalConfig = LocalConfig {
             local_as,
@@ -67,14 +67,14 @@ pub fn main() -> u8 {
             .Ok(fd) => fd,
             .Err(err) => {
                 release_daemon_store(move store)
-                std.sys.Stdio.eprintln("bloodbgp: failed to bind BGP port $bgp_port: ${std.text.show(err)}")
+                std.sys.Stdio.eprintln("bloodybgp: failed to bind BGP port $bgp_port: ${std.text.show(err)}")
                 return 1u8
             },
         }
         defer release_daemon_store(move store)
         defer std.sys.Net.close_quiet(move listener)
 
-        std.sys.Stdio.eprintln("bloodbgp AS$local_as (router-id ${format_ipv4(router_id)})")
+        std.sys.Stdio.eprintln("bloodybgp AS$local_as (router-id ${format_ipv4(router_id)})")
         std.sys.Stdio.eprintln("  BGP-4 TCP:   127.0.0.1:$bgp_port")
         std.sys.Stdio.eprintln("  Control API: http://127.0.0.1:$http_port")
 
@@ -90,11 +90,11 @@ pub fn main() -> u8 {
                     0u8
                 } catch {
                     std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("bloodbgp: HTTP server error")
+                        std.sys.Stdio.eprintln("bloodybgp: HTTP server error")
                         1u8
                     },
                     err => {
-                        std.sys.Stdio.eprintln("bloodbgp: route error: ${std.text.show(err)}")
+                        std.sys.Stdio.eprintln("bloodybgp: route error: ${std.text.show(err)}")
                         1u8
                     },
                 }

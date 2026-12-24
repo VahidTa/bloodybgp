@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 140" role="img" aria-label="BloodBGP">
-  <title>BloodBGP</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 140" role="img" aria-label="BloodyBGP">
+  <title>BloodyBGP</title>
   <filter id="ink" x="-5%" y="-10%" width="110%" height="120%" color-interpolation-filters="sRGB">
     <feTurbulence type="fractalNoise" baseFrequency="0.012 0.018" numOctaves="2" seed="7" result="n"/>
     <feDisplacementMap in="SourceGraphic" in2="n" scale="2.2" xChannelSelector="R" yChannelSelector="G"/>
@@ -22,6 +22,6 @@
           font-family="'Impact', 'Arial Narrow', 'Haettenschweiler', 'Franklin Gothic Condensed', ui-sans-serif, system-ui, sans-serif"
           font-size="94"
           font-weight="900"
-          letter-spacing="1.5">BLOOD<tspan fill="#dc1f3a" opacity="0.88">BGP</tspan></text>
+          letter-spacing="1.5">BLOODY<tspan fill="#dc1f3a" opacity="0.88">BGP</tspan></text>
   </g>
 </svg>

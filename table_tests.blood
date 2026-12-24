@@ -1,5 +1,5 @@
 /// Unit tests for Adj-RIB-In, Loc-RIB, RFC 4271 best-path tie-breaking, and split-horizon.
-namespace bloodbgp
+namespace bloodybgp
 
 fn mk_path(
     prefix: Prefix,

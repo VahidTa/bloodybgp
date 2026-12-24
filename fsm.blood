@@ -1,5 +1,5 @@
 /// RFC 4271 §8 BGP-4 Finite State Machine (Idle -> Connect/Active -> OpenSent -> OpenConfirm -> Established).
-namespace bloodbgp
+namespace bloodybgp
 
 /// BGP-4 peer session state.
 @derive(Copy, Eq, Show)

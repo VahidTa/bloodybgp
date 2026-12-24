@@ -1,5 +1,5 @@
 /// Unit tests for RFC 4271 BGP-4 wire encoding and decoding.
-namespace bloodbgp
+namespace bloodybgp
 
 test "IPv4 and prefix parsing and formatting" {
     let ip: u32 = parse_ipv4("192.0.2.1")?
