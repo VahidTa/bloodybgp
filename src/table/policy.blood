@@ -1,0 +1,683 @@
+/// Route Policy Engine with IPv4/IPv6 prefix sets, AS-path/community matching, and attribute rewrites.
+namespace bloodybgp
+
+/// Result of evaluating a policy statement or chain against a route.
+@derive(Copy, Eq, Show)
+pub enum PolicyDisposition {
+    Pass,
+    Accept,
+    Reject,
+}
+
+pub fn PolicyDisposition.to_name(d: PolicyDisposition) -> str {
+    match d {
+        .Pass => "pass",
+        .Accept => "accept",
+        .Reject => "reject",
+    }
+}
+
+pub fn parse_policy_disposition(s: str) -> PolicyDisposition fails { std.Malformed } {
+    if s == "pass" {
+        .Pass
+    } else if s == "accept" {
+        .Accept
+    } else if s == "reject" {
+        .Reject
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+/// Set matching semantics for prefix-sets and community lists.
+@derive(Copy, Eq, Show)
+pub enum MatchOption {
+    Any,
+    All,
+    Invert,
+}
+
+pub fn MatchOption.to_name(m: MatchOption) -> str {
+    match m {
+        .Any => "any",
+        .All => "all",
+        .Invert => "invert",
+    }
+}
+
+pub fn parse_match_option(s: str) -> MatchOption fails { std.Malformed } {
+    if s == "any" || s.is_empty() {
+        .Any
+    } else if s == "all" {
+        .All
+    } else if s == "invert" {
+        .Invert
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+/// IPv4 prefix match rule with inclusive `[min_len, max_len]` mask length range (`ge`/`le`).
+@derive(Copy, Eq, Show)
+pub struct PrefixRule {
+    pub prefix: Prefix,
+    pub min_len: u8,
+    pub max_len: u8,
+}
+
+pub fn PrefixRule.new(prefix: Prefix, min_len: u8, max_len: u8) -> PrefixRule fails { std.Malformed } {
+    if min_len < prefix.len || max_len < min_len || max_len > 32u8 {
+        fail std.Malformed { at: min_len.to_u64() }
+    }
+    PrefixRule { prefix, min_len, max_len }
+}
+
+pub fn PrefixRule.matches(r: PrefixRule, p: Prefix) -> bool {
+    p.len >= r.min_len
+        && p.len <= r.max_len
+        && mask_ipv4(p.addr, r.prefix.len) == r.prefix.addr
+}
+
+/// IPv6 prefix match rule with inclusive `[min_len, max_len]` mask length range (`ge`/`le`).
+@derive(Copy, Eq, Show)
+pub struct Ipv6PrefixRule {
+    pub prefix: Ipv6Prefix,
+    pub min_len: u8,
+    pub max_len: u8,
+}
+
+pub fn Ipv6PrefixRule.new(prefix: Ipv6Prefix, min_len: u8, max_len: u8) -> Ipv6PrefixRule fails { std.Malformed } {
+    if min_len < prefix.len || max_len < min_len || max_len > 128u8 {
+        fail std.Malformed { at: min_len.to_u64() }
+    }
+    Ipv6PrefixRule { prefix, min_len, max_len }
+}
+
+pub fn Ipv6PrefixRule.matches(r: Ipv6PrefixRule, p: Ipv6Prefix) -> bool {
+    p.len >= r.min_len
+        && p.len <= r.max_len
+        && mask_ipv6(p.addr, r.prefix.len) == r.prefix.addr
+}
+
+/// Named dual-stack prefix set.
+@derive(Eq, Show)
+pub struct PrefixSet {
+    pub name: str,
+    pub v4: Vec<PrefixRule>,
+    pub v6: Vec<Ipv6PrefixRule>,
+}
+
+pub fn PrefixSet.matches_v4(s: PrefixSet, p: Prefix) -> bool {
+    for r in s.v4 {
+        if r.matches(p) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PrefixSet.matches_v6(s: PrefixSet, p: Ipv6Prefix) -> bool {
+    for r in s.v6 {
+        if r.matches(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// AS_PATH matching operators (structured integer matching, zero regex allocations).
+@derive(Copy, Eq, Show)
+pub enum AsPathMatch {
+    Contains(u32),
+    LeftMost(u32),
+    Origin(u32),
+    Only(u32),
+    MinLen(u64),
+    MaxLen(u64),
+}
+
+pub fn matches_as_path(m: AsPathMatch, segs: Vec<AsPathSegment>) -> bool {
+    match m {
+        .Contains(target) => {
+            for seg in segs {
+                for asn in seg.asns {
+                    if asn == target {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .LeftMost(target) => {
+            match first_as(segs) {
+                .Some(asn) => asn == target,
+                .None => false,
+            }
+        },
+        .Origin(target) => {
+            let n: u64 = segs.len()
+            let i: u64 = n
+            while i > 0u64 {
+                i -= 1u64
+                let seg = segs[i]
+                if !seg.asns.is_empty() {
+                    let last: u64 = seg.asns.len() - 1u64
+                    return seg.asns[last] == target
+                }
+            }
+            false
+        },
+        .Only(target) => {
+            let count: u64 = 0u64
+            let only_asn: u32 = 0u32
+            for seg in segs {
+                for asn in seg.asns {
+                    count += 1u64
+                    only_asn = asn
+                    if count > 1u64 {
+                        return false
+                    }
+                }
+            }
+            count == 1u64 && only_asn == target
+        },
+        .MinLen(min_l) => as_path_len(segs) >= min_l,
+        .MaxLen(max_l) => as_path_len(segs) <= max_l,
+    }
+}
+
+/// Community rewrite operation.
+@derive(Copy, Eq, Show)
+pub enum CommunityActionKind {
+    Add,
+    Remove,
+    Replace,
+}
+
+pub fn CommunityActionKind.to_name(k: CommunityActionKind) -> str {
+    match k {
+        .Add => "add",
+        .Remove => "remove",
+        .Replace => "replace",
+    }
+}
+
+pub fn parse_community_action_kind(s: str) -> CommunityActionKind fails { std.Malformed } {
+    if s == "add" {
+        .Add
+    } else if s == "remove" {
+        .Remove
+    } else if s == "replace" {
+        .Replace
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+@derive(Eq, Show)
+pub struct CommunityAction {
+    pub kind: CommunityActionKind,
+    pub communities: Vec<u32>,
+}
+
+/// MED modification operation.
+@derive(Copy, Eq, Show)
+pub enum MedAction {
+    Replace(u32),
+    Add(i64),
+}
+
+/// Single condition inside a [[PolicyStatement]]. All conditions in a statement are AND-ed.
+@derive(Eq, Show)
+pub enum PolicyCondition {
+    PrefixSet { name: str, option: MatchOption },
+    Neighbor(u32),
+    AsPath(AsPathMatch),
+    Community { values: Vec<u32>, option: MatchOption },
+    LocalPrefEq(u32),
+    MedEq(u32),
+    Origin(Origin),
+    Family(u16),
+}
+
+/// Attribute rewrites executed when a [[PolicyStatement]] matches.
+@derive(Eq, Show)
+pub struct PolicyActions {
+    pub local_pref: Option<u32> = .None,
+    pub med: Option<MedAction> = .None,
+    pub origin: Option<Origin> = .None,
+    pub as_prepend_asn: Option<u32> = .None,
+    pub as_prepend_count: u8 = 0u8,
+    pub community_actions: Vec<CommunityAction> = [],
+    pub next_hop_v4: Option<u32> = .None,
+    pub next_hop_v6: Option<Ipv6Addr> = .None,
+}
+
+/// A named match-action-disposition rule inside a [[RoutePolicy]].
+@derive(Eq, Show)
+pub struct PolicyStatement {
+    pub name: str,
+    pub conditions: Vec<PolicyCondition>,
+    pub actions: PolicyActions,
+    pub disposition: PolicyDisposition,
+}
+
+/// A named ordered list of [[PolicyStatement]] rules.
+@derive(Eq, Show)
+pub struct RoutePolicy {
+    pub name: str,
+    pub statements: Vec<PolicyStatement>,
+}
+
+/// Policy chain attached globally or to a specific peer direction.
+@derive(Eq, Show)
+pub struct PolicyAssignment {
+    pub default_action: PolicyDisposition = .Accept,
+    pub policy_names: Vec<str> = [],
+}
+
+/// Pre-resolved condition used by [[CompiledPolicyChain]] for allocation-free matching.
+@derive(Eq, Show)
+pub enum CompiledCondition {
+    PrefixSet { v4: Vec<PrefixRule>, v6: Vec<Ipv6PrefixRule>, option: MatchOption },
+    Neighbor(u32),
+    AsPath(AsPathMatch),
+    Community { values: Vec<u32>, option: MatchOption },
+    LocalPrefEq(u32),
+    MedEq(u32),
+    Origin(Origin),
+    Family(u16),
+}
+
+@derive(Eq, Show)
+pub struct CompiledStatement {
+    pub conditions: Vec<CompiledCondition>,
+    pub actions: PolicyActions,
+    pub disposition: PolicyDisposition,
+}
+
+/// Pre-resolved policy chain ready for hot-path import/export evaluation.
+@derive(Eq, Show)
+pub struct CompiledPolicyChain {
+    pub default_action: PolicyDisposition,
+    pub statements: Vec<CompiledStatement>,
+}
+
+fn contains_u32(list: Vec<u32>, val: u32) -> bool {
+    for x in list {
+        if x == val {
+            return true
+        }
+    }
+    false
+}
+
+fn match_communities(route_comms: Vec<u32>, target_comms: Vec<u32>, option: MatchOption) -> bool {
+    if target_comms.is_empty() {
+        return match option {
+            .Invert => true,
+            .Any | .All => false,
+        }
+    }
+    match option {
+        .Any => {
+            for t in target_comms {
+                if contains_u32(route_comms, t) {
+                    return true
+                }
+            }
+            false
+        },
+        .All => {
+            for t in target_comms {
+                if !contains_u32(route_comms, t) {
+                    return false
+                }
+            }
+            true
+        },
+        .Invert => {
+            for t in target_comms {
+                if contains_u32(route_comms, t) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+fn match_prefix_v4_rules(rules: Vec<PrefixRule>, p: Prefix, option: MatchOption) -> bool {
+    let hit: bool = false
+    for r in rules {
+        if r.matches(p) {
+            hit = true
+            break
+        }
+    }
+    match option {
+        .Invert => !hit,
+        .Any | .All => hit,
+    }
+}
+
+fn match_prefix_v6_rules(rules: Vec<Ipv6PrefixRule>, p: Ipv6Prefix, option: MatchOption) -> bool {
+    let hit: bool = false
+    for r in rules {
+        if r.matches(p) {
+            hit = true
+            break
+        }
+    }
+    match option {
+        .Invert => !hit,
+        .Any | .All => hit,
+    }
+}
+
+fn apply_med_action(current: Option<u32>, act: MedAction) -> Option<u32> {
+    match act {
+        .Replace(v) => .Some(v),
+        .Add(delta) => {
+            let cur: i64 = (current ?? 0u32).to_i64()
+            let next: i64 = cur + delta
+            let clamped: u32 = if next < 0i64 {
+                0u32
+            } else if next > 4294967295i64 {
+                4294967295u32
+            } else {
+                next.to_u32()
+            }
+            .Some(clamped)
+        },
+    }
+}
+
+fn apply_community_actions(mut comms: Vec<u32>, actions: Vec<CommunityAction>) {
+    for ca in actions {
+        match ca.kind {
+            .Add => {
+                for c in ca.communities {
+                    if !contains_u32(comms, c) {
+                        comms.push(c)
+                    }
+                }
+            },
+            .Remove => {
+                let kept: Vec<u32> = Vec.with_capacity<u32>(comms.len())
+                for c in comms {
+                    if !contains_u32(ca.communities, c) {
+                        kept.push(c)
+                    }
+                }
+                comms = kept
+            },
+            .Replace => {
+                comms = ca.communities.clone()
+            },
+        }
+    }
+}
+
+fn statement_matches_v4(stmt: CompiledStatement, path: Path, match_peer_ip: u32) -> bool {
+    for cond in stmt.conditions {
+        let ok: bool = match cond {
+            .PrefixSet { v4, option, .. } => match_prefix_v4_rules(v4, path.prefix, option),
+            .Neighbor(ip) => match_peer_ip == ip,
+            .AsPath(m) => matches_as_path(m, path.as_path),
+            .Community { values, option } => match_communities(path.communities, values, option),
+            .LocalPrefEq(lp) => path.local_pref == lp,
+            .MedEq(m) => path.med == .Some(m),
+            .Origin(o) => path.origin == o,
+            .Family(afi) => afi == AFI_IPV4,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn statement_matches_v6(stmt: CompiledStatement, path: Ipv6Path, match_peer_ip: u32) -> bool {
+    for cond in stmt.conditions {
+        let ok: bool = match cond {
+            .PrefixSet { v6, option, .. } => match_prefix_v6_rules(v6, path.prefix, option),
+            .Neighbor(ip) => match_peer_ip == ip,
+            .AsPath(m) => matches_as_path(m, path.as_path),
+            .Community { values, option } => match_communities(path.communities, values, option),
+            .LocalPrefEq(lp) => path.local_pref == lp,
+            .MedEq(m) => path.med == .Some(m),
+            .Origin(o) => path.origin == o,
+            .Family(afi) => afi == AFI_IPV6,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluate a compiled policy chain against an IPv4 path, applying mutations in place.
+/// Returns `(final_disposition, optional_explicit_next_hop_override)`.
+pub fn CompiledPolicyChain.eval_v4(
+    chain: CompiledPolicyChain,
+    mut path: Path,
+    match_peer_ip: u32,
+) -> (PolicyDisposition, Option<u32>) {
+    let nh_override: Option<u32> = .None
+    for i in 0u64..chain.statements.len() {
+        let stmt = chain.statements[i]
+        if statement_matches_v4(stmt, path, match_peer_ip) {
+            if stmt.actions.local_pref is .Some(lp) {
+                path.local_pref = lp
+            }
+            if stmt.actions.med is .Some(ma) {
+                path.med = apply_med_action(path.med, ma)
+            }
+            if stmt.actions.origin is .Some(o) {
+                path.origin = o
+            }
+            if stmt.actions.as_prepend_asn is .Some(asn) {
+                let count: u8 = stmt.actions.as_prepend_count
+                for _ in 0u8..count {
+                    path.as_path = prepend_as_path(path.as_path, asn)
+                }
+            }
+            if !stmt.actions.community_actions.is_empty() {
+                apply_community_actions(mut path.communities, stmt.actions.community_actions)
+            }
+            if stmt.actions.next_hop_v4 is .Some(nh) {
+                path.next_hop = nh
+                nh_override = .Some(nh)
+            }
+            if !(stmt.disposition is .Pass) {
+                return (stmt.disposition, nh_override)
+            }
+        }
+    }
+    (chain.default_action, nh_override)
+}
+
+/// Evaluate a compiled policy chain against an IPv6 path, applying mutations in place.
+/// Returns `(final_disposition, optional_explicit_next_hop_override)`.
+pub fn CompiledPolicyChain.eval_v6(
+    chain: CompiledPolicyChain,
+    mut path: Ipv6Path,
+    match_peer_ip: u32,
+) -> (PolicyDisposition, Option<Ipv6Addr>) {
+    let nh_override: Option<Ipv6Addr> = .None
+    for i in 0u64..chain.statements.len() {
+        let stmt = chain.statements[i]
+        if statement_matches_v6(stmt, path, match_peer_ip) {
+            if stmt.actions.local_pref is .Some(lp) {
+                path.local_pref = lp
+            }
+            if stmt.actions.med is .Some(ma) {
+                path.med = apply_med_action(path.med, ma)
+            }
+            if stmt.actions.origin is .Some(o) {
+                path.origin = o
+            }
+            if stmt.actions.as_prepend_asn is .Some(asn) {
+                let count: u8 = stmt.actions.as_prepend_count
+                for _ in 0u8..count {
+                    path.as_path = prepend_as_path(path.as_path, asn)
+                }
+            }
+            if !stmt.actions.community_actions.is_empty() {
+                apply_community_actions(mut path.communities, stmt.actions.community_actions)
+            }
+            if stmt.actions.next_hop_v6 is .Some(nh) {
+                path.next_hop = nh
+                nh_override = .Some(nh)
+            }
+            if !(stmt.disposition is .Pass) {
+                return (stmt.disposition, nh_override)
+            }
+        }
+    }
+    (chain.default_action, nh_override)
+}
+
+/// Storage and compiler for named prefix sets and route policies.
+@derive(Eq, Show)
+pub struct PolicyEngine {
+    pub prefix_sets: Vec<PrefixSet>,
+    pub policies: Vec<RoutePolicy>,
+}
+
+pub fn PolicyEngine.new() -> PolicyEngine {
+    PolicyEngine {
+        prefix_sets: [],
+        policies: [],
+    }
+}
+
+pub fn PolicyEngine.get_prefix_set(e: PolicyEngine, name: str) -> Option<PrefixSet> {
+    for i in 0u64..e.prefix_sets.len() {
+        if e.prefix_sets[i].name == name {
+            return .Some(e.prefix_sets[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn PolicyEngine.upsert_prefix_set(mut e: PolicyEngine, move set: PrefixSet) {
+    let name: str = set.name.clone()
+    for i in 0u64..e.prefix_sets.len() {
+        if e.prefix_sets[i].name == name {
+            e.prefix_sets[i] = move set
+            return
+        }
+    }
+    e.prefix_sets.push(move set)
+}
+
+pub fn PolicyEngine.remove_prefix_set(mut e: PolicyEngine, name: str) -> bool {
+    let found: bool = false
+    let kept: Vec<PrefixSet> = Vec.with_capacity<PrefixSet>(e.prefix_sets.len())
+    for ps in e.prefix_sets {
+        if ps.name == name {
+            found = true
+        } else {
+            kept.push(ps.clone())
+        }
+    }
+    if found {
+        e.prefix_sets = kept
+    }
+    found
+}
+
+pub fn PolicyEngine.get_policy(e: PolicyEngine, name: str) -> Option<RoutePolicy> {
+    for i in 0u64..e.policies.len() {
+        if e.policies[i].name == name {
+            return .Some(e.policies[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn PolicyEngine.has_policy(e: PolicyEngine, name: str) -> bool {
+    for i in 0u64..e.policies.len() {
+        if e.policies[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PolicyEngine.upsert_policy(mut e: PolicyEngine, move policy: RoutePolicy) fails { std.Malformed } {
+    for stmt in policy.statements {
+        for cond in stmt.conditions {
+            if cond is .PrefixSet { name, .. } {
+                if e.get_prefix_set(name) is .None {
+                    fail std.Malformed { at: 0u64 }
+                }
+            }
+        }
+    }
+    let name: str = policy.name.clone()
+    for i in 0u64..e.policies.len() {
+        if e.policies[i].name == name {
+            e.policies[i] = move policy
+            return
+        }
+    }
+    e.policies.push(move policy)
+}
+
+pub fn PolicyEngine.remove_policy(mut e: PolicyEngine, name: str) -> bool {
+    let found: bool = false
+    let kept: Vec<RoutePolicy> = Vec.with_capacity<RoutePolicy>(e.policies.len())
+    for pol in e.policies {
+        if pol.name == name {
+            found = true
+        } else {
+            kept.push(pol.clone())
+        }
+    }
+    if found {
+        e.policies = kept
+    }
+    found
+}
+
+/// Compile a [[PolicyAssignment]] into a flat [[CompiledPolicyChain]] with all prefix sets resolved.
+pub fn PolicyEngine.compile(e: PolicyEngine, assignment: PolicyAssignment) -> CompiledPolicyChain fails { std.Malformed } {
+    let compiled_stmts: Vec<CompiledStatement> = []
+    for pname in assignment.policy_names {
+        let .Some(pol) = e.get_policy(pname) else {
+            fail std.Malformed { at: 0u64 }
+        }
+        for stmt in pol.statements {
+            let cconds: Vec<CompiledCondition> = Vec.with_capacity<CompiledCondition>(stmt.conditions.len())
+            for cond in stmt.conditions {
+                match cond {
+                    .PrefixSet { name, option } => {
+                        let .Some(ps) = e.get_prefix_set(name) else {
+                            fail std.Malformed { at: 0u64 }
+                        }
+                        cconds.push(.PrefixSet { v4: ps.v4, v6: ps.v6, option })
+                    },
+                    .Neighbor(ip) => cconds.push(.Neighbor(ip)),
+                    .AsPath(m) => cconds.push(.AsPath(m)),
+                    .Community { values, option } => cconds.push(.Community { values: values.clone(), option }),
+                    .LocalPrefEq(lp) => cconds.push(.LocalPrefEq(lp)),
+                    .MedEq(m) => cconds.push(.MedEq(m)),
+                    .Origin(o) => cconds.push(.Origin(o)),
+                    .Family(afi) => cconds.push(.Family(afi)),
+                }
+            }
+            compiled_stmts.push(CompiledStatement {
+                conditions: cconds,
+                actions: stmt.actions.clone(),
+                disposition: stmt.disposition,
+            })
+        }
+    }
+    CompiledPolicyChain {
+        default_action: assignment.default_action,
+        statements: compiled_stmts,
+    }
+}

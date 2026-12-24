@@ -1,0 +1,395 @@
+/// Tests for the Route Policy Engine: prefix sets, matching, rewrites, wire propagation, and HTTP API.
+namespace bloodybgp
+
+fn mk_v4_path(prefix_s: str, peer_ip_s: str, asns: Vec<u32>, comms: Vec<u32>, lp: u32, med: Option<u32>, origin: Origin) -> Path fails { std.Malformed } {
+    let pip: u32 = parse_ipv4(peer_ip_s)?
+    let as_path: Vec<AsPathSegment> = if asns.is_empty() {
+        []
+    } else {
+        [AsPathSegment { is_set: false, asns: asns.clone() }]
+    }
+    Path {
+        prefix: parse_prefix(prefix_s)?,
+        peer_ip: pip,
+        peer_bgp_id: pip,
+        is_ibgp: true,
+        origin,
+        as_path,
+        next_hop: pip,
+        med,
+        local_pref: lp,
+        communities: comms.clone(),
+        received_at_ms: 1u64,
+    }
+}
+
+fn mk_v6_path(prefix_s: str, peer_ip_s: str, nh_s: str, asns: Vec<u32>, comms: Vec<u32>, lp: u32, med: Option<u32>, origin: Origin) -> Ipv6Path fails { std.Malformed } {
+    let pip: u32 = parse_ipv4(peer_ip_s)?
+    let as_path: Vec<AsPathSegment> = if asns.is_empty() {
+        []
+    } else {
+        [AsPathSegment { is_set: false, asns: asns.clone() }]
+    }
+    Ipv6Path {
+        prefix: parse_ipv6_prefix(prefix_s)?,
+        peer_ip: pip,
+        peer_bgp_id: pip,
+        is_ibgp: true,
+        origin,
+        as_path,
+        next_hop: parse_ipv6(nh_s)?,
+        med,
+        local_pref: lp,
+        communities: comms.clone(),
+        received_at_ms: 1u64,
+    }
+}
+
+test "policy prefix-set matching: IPv4/IPv6 ge/le ranges, default /0, invert, and invalid range" {
+    let r4: PrefixRule = PrefixRule.new(parse_prefix("10.0.0.0/8")?, 16u8, 24u8)?
+    assert r4.matches(parse_prefix("10.1.0.0/16")?)
+    assert r4.matches(parse_prefix("10.2.3.0/24")?)
+    assert !r4.matches(parse_prefix("10.0.0.0/8")?)
+    assert !r4.matches(parse_prefix("10.2.3.4/32")?)
+    assert !r4.matches(parse_prefix("192.168.1.0/24")?)
+
+    let r0: PrefixRule = PrefixRule.new(parse_prefix("0.0.0.0/0")?, 0u8, 32u8)?
+    assert r0.matches(parse_prefix("203.0.113.0/24")?)
+    assert r0.matches(parse_prefix("0.0.0.0/0")?)
+
+    let r6: Ipv6PrefixRule = Ipv6PrefixRule.new(parse_ipv6_prefix("2001:db8::/32")?, 48u8, 64u8)?
+    assert r6.matches(parse_ipv6_prefix("2001:db8:1::/48")?)
+    assert r6.matches(parse_ipv6_prefix("2001:db8:2:3::/64")?)
+    assert !r6.matches(parse_ipv6_prefix("2001:db8::/32")?)
+    assert !r6.matches(parse_ipv6_prefix("2001:db8:2:3::1/128")?)
+    assert !r6.matches(parse_ipv6_prefix("2001:db9:1::/48")?)
+
+    // Invalid ranges rejected
+    assert (try PrefixRule.new(parse_prefix("10.0.0.0/24")?, 16u8, 24u8)) is .Err(_)
+    assert (try PrefixRule.new(parse_prefix("10.0.0.0/24")?, 28u8, 24u8)) is .Err(_)
+    assert (try PrefixRule.new(parse_prefix("10.0.0.0/24")?, 24u8, 33u8)) is .Err(_)
+    assert (try Ipv6PrefixRule.new(parse_ipv6_prefix("2001:db8::/48")?, 32u8, 64u8)) is .Err(_)
+    assert (try Ipv6PrefixRule.new(parse_ipv6_prefix("2001:db8::/48")?, 48u8, 129u8)) is .Err(_)
+
+    let ps: PrefixSet = PrefixSet { name: "rfc1918-ish", v4: [r4], v6: [r6] }
+    assert ps.matches_v4(parse_prefix("10.5.0.0/24")?)
+    assert ps.matches_v6(parse_ipv6_prefix("2001:db8:abcd::/48")?)
+
+    // Invert matching via compiled chain
+    let eng: PolicyEngine = PolicyEngine.new()
+    eng.upsert_prefix_set(move ps)
+    eng.upsert_policy(RoutePolicy {
+        name: "invert-test",
+        statements: [
+            PolicyStatement {
+                name: "reject-outside",
+                conditions: [.PrefixSet { name: "rfc1918-ish", option: .Invert }],
+                actions: PolicyActions {},
+                disposition: .Reject,
+            },
+        ],
+    })?
+    let chain: CompiledPolicyChain = eng.compile(PolicyAssignment { default_action: .Accept, policy_names: ["invert-test"] })?
+    let p_in: Path = mk_v4_path("10.5.0.0/24", "10.0.0.2", [65002u32], [], 100u32, .None, .Igp)?
+    let p_out: Path = mk_v4_path("203.0.113.0/24", "10.0.0.2", [65002u32], [], 100u32, .None, .Igp)?
+    assert chain.eval_v4(mut p_in, parse_ipv4("10.0.0.2")?).0 == .Accept
+    assert chain.eval_v4(mut p_out, parse_ipv4("10.0.0.2")?).0 == .Reject
+}
+
+test "policy conditions and rewrites: AS-path, communities, MED clamp, prepend, pass, default_action" {
+    let segs: Vec<AsPathSegment> = [AsPathSegment { is_set: false, asns: [65002u32, 65003u32, 65004u32] }]
+    assert matches_as_path(.Contains(65003u32), segs)
+    assert !matches_as_path(.Contains(65999u32), segs)
+    assert matches_as_path(.LeftMost(65002u32), segs)
+    assert !matches_as_path(.LeftMost(65004u32), segs)
+    assert matches_as_path(.Origin(65004u32), segs)
+    assert !matches_as_path(.Origin(65002u32), segs)
+    assert !matches_as_path(.Only(65002u32), segs)
+    assert matches_as_path(.Only(65002u32), [AsPathSegment { is_set: false, asns: [65002u32] }])
+    assert matches_as_path(.MinLen(3u64), segs)
+    assert !matches_as_path(.MinLen(4u64), segs)
+    assert matches_as_path(.MaxLen(3u64), segs)
+    assert !matches_as_path(.MaxLen(2u64), segs)
+
+    let c1: u32 = parse_community("65002:100")?
+    let c2: u32 = parse_community("65002:200")?
+    let c_add: u32 = parse_community("65001:999")?
+    let nh_override: u32 = parse_ipv4("192.0.2.254")?
+    let peer_ip: u32 = parse_ipv4("10.0.0.2")?
+
+    let eng: PolicyEngine = PolicyEngine.new()
+    eng.upsert_policy(RoutePolicy {
+        name: "rewrite",
+        statements: [
+            PolicyStatement {
+                name: "tag-and-pass",
+                conditions: [
+                    .Neighbor(peer_ip),
+                    .Family(AFI_IPV4),
+                    .Origin(.Igp),
+                    .LocalPrefEq(100u32),
+                    .MedEq(10u32),
+                    .Community { values: [c1, c2], option: .All },
+                ],
+                actions: PolicyActions {
+                    local_pref: .Some(250u32),
+                    med: .Some(.Add(-50i64)),
+                    origin: .Some(.Egp),
+                    as_prepend_asn: .Some(65001u32),
+                    as_prepend_count: 2u8,
+                    community_actions: [
+                        CommunityAction { kind: .Remove, communities: [c2] },
+                        CommunityAction { kind: .Add, communities: [c_add, c1] },
+                    ],
+                    next_hop_v4: .Some(nh_override),
+                },
+                disposition: .Pass,
+            },
+            PolicyStatement {
+                name: "accept-tagged",
+                conditions: [.Community { values: [c_add], option: .Any }],
+                actions: PolicyActions {},
+                disposition: .Accept,
+            },
+        ],
+    })?
+
+    let chain: CompiledPolicyChain = eng.compile(PolicyAssignment { default_action: .Reject, policy_names: ["rewrite"] })?
+    let p: Path = mk_v4_path("198.51.100.0/24", "10.0.0.2", [65002u32, 65003u32], [c1, c2], 100u32, .Some(10u32), .Igp)?
+    let (disp, nh_ov): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut p, peer_ip)
+    assert disp == .Accept
+    assert nh_ov == .Some(nh_override)
+    assert p.local_pref == 250u32
+    assert p.med == .Some(0u32)
+    assert p.origin == .Egp
+    assert p.next_hop == nh_override
+    assert p.as_path == [AsPathSegment { is_set: false, asns: [65001u32, 65001u32, 65002u32, 65003u32] }]
+    assert p.communities == [c1, c_add]
+
+    // Non-matching route falls through to default_action = Reject
+    let p_miss: Path = mk_v4_path("198.51.100.0/24", "10.0.0.2", [65002u32], [], 100u32, .Some(10u32), .Igp)?
+    let (disp_miss, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut p_miss, peer_ip)
+    assert disp_miss == .Reject
+}
+
+test "end-to-end two-speaker IPv4 + IPv6 wire convergence with export and import policies" {
+    let ip_a: u32 = parse_ipv4("10.0.0.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+    let comm_tag: u32 = parse_community("65001:500")?
+    let comm_in: u32 = parse_community("65002:900")?
+
+    let a: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    let b: DaemonState = mk_test_daemon(65002u32, "10.0.0.2")?
+
+    // Speaker A export policy: prepend 65001 once, set MED 77, add community 65001:500
+    a.policy.upsert_policy(RoutePolicy {
+        name: "exp-to-b",
+        statements: [
+            PolicyStatement {
+                name: "mark",
+                conditions: [],
+                actions: PolicyActions {
+                    med: .Some(.Replace(77u32)),
+                    as_prepend_asn: .Some(65001u32),
+                    as_prepend_count: 1u8,
+                    community_actions: [CommunityAction { kind: .Add, communities: [comm_tag] }],
+                },
+                disposition: .Accept,
+            },
+        ],
+    })?
+
+    // Speaker B import policy: reject 10.0.0.0/12 (ge 24 le 24) and 2001:db8:bad::/48, boost others
+    b.policy.upsert_prefix_set(PrefixSet {
+        name: "deny-list",
+        v4: [PrefixRule.new(parse_prefix("10.0.0.0/12")?, 24u8, 24u8)?],
+        v6: [Ipv6PrefixRule.new(parse_ipv6_prefix("2001:db8:bad::/48")?, 48u8, 48u8)?],
+    })
+    b.policy.upsert_policy(RoutePolicy {
+        name: "imp-from-a",
+        statements: [
+            PolicyStatement {
+                name: "drop-denied",
+                conditions: [.PrefixSet { name: "deny-list", option: .Any }],
+                actions: PolicyActions {},
+                disposition: .Reject,
+            },
+            PolicyStatement {
+                name: "boost",
+                conditions: [.Community { values: [comm_tag], option: .Any }],
+                actions: PolicyActions {
+                    local_pref: .Some(300u32),
+                    community_actions: [CommunityAction { kind: .Add, communities: [comm_in] }],
+                },
+                disposition: .Accept,
+            },
+        ],
+    })?
+
+    assert a.add_peer(PeerConfig {
+        peer_ip: ip_b,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: false,
+        description: "B",
+        export_policies: ["exp-to-b"],
+    })
+    assert b.add_peer(PeerConfig {
+        peer_ip: ip_a,
+        peer_port: 1790u16,
+        remote_as: 65001u32,
+        hold_time: 90u16,
+        passive: true,
+        description: "A",
+        import_policies: ["imp-from-a"],
+        default_import_accept: false,
+    })
+
+    // Inject allowed + denied prefixes for both IPv4 and IPv6
+    let v4_ok: Prefix = parse_prefix("203.0.113.0/24")?
+    let v4_drop: Prefix = parse_prefix("10.1.0.0/24")?
+    let v6_ok: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1::/48")?
+    let v6_drop: Ipv6Prefix = parse_ipv6_prefix("2001:db8:bad::/48")?
+    let nh6: Ipv6Addr = parse_ipv6("2001:db8::1")?
+
+    a.inject_route(mk_v4_path("203.0.113.0/24", "10.0.0.1", [], [], 100u32, .None, .Igp)?)
+    a.inject_route(mk_v4_path("10.1.0.0/24", "10.0.0.1", [], [], 100u32, .None, .Igp)?)
+    a.inject_v6_route(mk_v6_path("2001:db8:1::/48", "10.0.0.1", "2001:db8::1", [], [], 100u32, .None, .Igp)?)
+    a.inject_v6_route(mk_v6_path("2001:db8:bad::/48", "10.0.0.1", "2001:db8::1", [], [], 100u32, .None, .Igp)?)
+
+    let a_open: Vec<BgpMessage> = a.on_peer_connected(ip_b, 10u64)
+    let b_open: Vec<BgpMessage> = b.on_peer_connected(ip_a, 10u64)
+    let b_ka: Vec<BgpMessage> = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_open, true, 20u64)
+    let a_ka: Vec<BgpMessage> = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_open, true, 20u64)
+    let b_out: Vec<BgpMessage> = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_ka, true, 30u64)
+    let a_out: Vec<BgpMessage> = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_ka, true, 30u64)
+    let _ = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_out, true, 40u64)
+    let _ = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_out, true, 40u64)
+
+    // Denied routes must not enter B's Loc-RIB
+    assert b.rib.best_path(v4_drop) is .None
+    assert b.rib.best_v6_path(v6_drop) is .None
+
+    // Allowed routes must have both A's export rewrites and B's import rewrites
+    let .Some(got4) = b.rib.best_path(v4_ok) else {
+        assert false
+        return
+    }
+    assert got4.local_pref == 300u32
+    assert got4.med == .Some(77u32)
+    assert got4.as_path == [AsPathSegment { is_set: false, asns: [65001u32, 65001u32] }]
+    assert got4.communities == [comm_tag, comm_in]
+
+    let .Some(got6) = b.rib.best_v6_path(v6_ok) else {
+        assert false
+        return
+    }
+    assert got6.local_pref == 300u32
+    assert got6.med == .Some(77u32)
+    assert got6.next_hop == nh6
+    assert got6.as_path == [AsPathSegment { is_set: false, asns: [65001u32, 65001u32] }]
+    assert got6.communities == [comm_tag, comm_in]
+}
+
+test "HTTP control API: policy CRUD, peer assignment, error codes, and ROUTE-REFRESH trigger" {
+    let daemon: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let peer_ip: u32 = parse_ipv4("10.0.0.2")?
+    assert daemon.add_peer(PeerConfig { peer_ip, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "peer-b" })
+    // Move peer to Established with Route Refresh & IPv6 enabled
+    let .Some(pi) = daemon.find_peer_index(peer_ip) else {
+        assert false
+        return
+    }
+    daemon.peers[pi].fsm.state = .Established
+    daemon.peers[pi].fsm.supports_route_refresh = true
+    daemon.peers[pi].fsm.supports_ipv6 = true
+
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move daemon)
+    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+        // Invalid prefix-set range -> 400
+        assert http.call(
+            http.Method.Post,
+            "/policies/prefix-sets",
+            "Content-Type: application/json\r\n",
+            r#"{"name":"bad","v4":[{"prefix":"10.0.0.0/24","min_len":16,"max_len":24}]}"#,
+        ).status == 400u16
+
+        // Malformed JSON -> 422
+        assert http.call(
+            http.Method.Post,
+            "/policies/prefix-sets",
+            "Content-Type: application/json\r\n",
+            "{bad",
+        ).status == 422u16
+
+        // Create prefix set -> 201
+        let ps_res: http.Response = http.call(
+            http.Method.Post,
+            "/policies/prefix-sets",
+            "Content-Type: application/json\r\n",
+            r#"{"name":"block-bogon","v4":[{"prefix":"10.0.0.0/12","min_len":24,"max_len":24}]}"#,
+        )
+        assert ps_res.status == 201u16
+
+        // List prefix sets
+        let ps_list: Vec<PrefixSetDto> = std.json.decode<Vec<PrefixSetDto>>(std.bytes.to_str(http.call(http.Method.Get, "/policies/prefix-sets").body.as_bytes())?)?
+        assert ps_list.len() == 1u64
+        assert ps_list[0u64].name == "block-bogon"
+
+        // Policy referencing unknown prefix-set -> 400
+        assert http.call(
+            http.Method.Post,
+            "/policies",
+            "Content-Type: application/json\r\n",
+            r#"{"name":"bad-pol","statements":[{"name":"s1","conditions":[{"kind":"prefix_set","prefix_set":"missing"}],"disposition":"reject"}]}"#,
+        ).status == 400u16
+
+        // Create valid policy -> 201
+        let pol_res: http.Response = http.call(
+            http.Method.Post,
+            "/policies",
+            "Content-Type: application/json\r\n",
+            r#"{"name":"edge-in","statements":[{"name":"drop","conditions":[{"kind":"prefix_set","prefix_set":"block-bogon"}],"disposition":"reject"},{"name":"boost","conditions":[{"kind":"community","communities":["65002:100"]}],"actions":{"local_pref":250,"communities":[{"kind":"add","communities":["65001:999"]}]},"disposition":"accept"}]}"#,
+        )
+        assert pol_res.status == 201u16
+
+        // Assign unknown policy -> 400; unknown peer -> 404
+        assert http.call(
+            http.Method.Post,
+            "/peers/10.0.0.2/policy",
+            "Content-Type: application/json\r\n",
+            r#"{"import_policies":["nope"]}"#,
+        ).status == 400u16
+        assert http.call(
+            http.Method.Post,
+            "/peers/10.0.0.99/policy",
+            "Content-Type: application/json\r\n",
+            r#"{"import_policies":["edge-in"]}"#,
+        ).status == 404u16
+
+        // Assign valid policy to established peer -> 200 (and increments msg_out for v4+v6 ROUTE-REFRESH)
+        let assign_res: http.Response = http.call(
+            http.Method.Post,
+            "/peers/10.0.0.2/policy",
+            "Content-Type: application/json\r\n",
+            r#"{"import_policies":["edge-in"],"default_import_accept":false}"#,
+        )
+        assert assign_res.status == 200u16
+        let ps_sum: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(assign_res.body.as_bytes())?)?
+        assert ps_sum.import_policies == ["edge-in"]
+        assert !ps_sum.default_import_accept
+        assert ps_sum.msg_out == 2u64
+
+        // /global reports counts
+        let g: GlobalStatus = std.json.decode<GlobalStatus>(std.bytes.to_str(http.call(http.Method.Get, "/global").body.as_bytes())?)?
+        assert g.policy_count == 1u64
+        assert g.prefix_set_count == 1u64
+
+        // Delete policy & prefix set
+        assert http.call(http.Method.Delete, "/policies/edge-in").status == 204u16
+        assert http.call(http.Method.Delete, "/policies/edge-in").status == 404u16
+        assert http.call(http.Method.Delete, "/policies/prefix-sets/block-bogon").status == 204u16
+        assert http.call(http.Method.Delete, "/policies/prefix-sets/block-bogon").status == 404u16
+    }
+}

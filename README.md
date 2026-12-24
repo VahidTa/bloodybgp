@@ -29,6 +29,7 @@ BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://git
 - **BGP-4 & MP-BGP wire codec ([`src/packet/codec.blood`](src/packet/codec.blood))** — Encodes and decodes `OPEN`, `UPDATE`, `KEEPALIVE`, `NOTIFICATION`, and `ROUTE-REFRESH` (RFC 2918), including IPv4/IPv6 unicast (`MP_REACH_NLRI` / `MP_UNREACH_NLRI`, RFC 4760), extended-length attributes, 4-byte ASNs (RFC 6793), and zero-alloc RFC 7606 error handling (bitmask duplicate tracking, canonical flag checks, treat-as-withdraw, and attribute discard).
 - **Clean peer state machine ([`src/fsm/peer.blood`](src/fsm/peer.blood))** — A pure event-driven RFC 4271 FSM (`Idle` → `Established`) with `OPEN` validation, capability negotiation (IPv6, Route Refresh, 4-byte ASN), hold-time negotiation, and `NOTIFICATION` generation.
 - **Dual-stack `u64`-keyed RIB & Route Reflector ([`src/table/rib.blood`](src/table/rib.blood))** — Stores IPv4 Adj-RIB-In/Loc-RIB entries keyed by packed `u64` prefixes plus IPv6 unicast entries with in-place updates and removals. Runs RFC 4271 §9.1.2.2 + RFC 4456 best-path selection (`ORIGINATOR_ID`, `CLUSTER_LIST` loop prevention & tie-breaker), filters AS loops, prepends eBGP AS paths, rewrites eBGP next hops, and supports RR client reflection.
+- **Route Policy Engine ([`src/table/policy.blood`](src/table/policy.blood))** — Evaluates pre-compiled IPv4/IPv6 import and export policy chains with `ge`/`le` prefix sets, structured AS-path matching, community lists (`any`/`all`/`invert`), neighbor/MED/local-pref/origin/family conditions, and in-place attribute rewrites (`local-pref`, `med` replace/add with clamping, AS-path prepend, community add/remove/replace, origin, next-hop). Updating a peer's policy automatically queues `ROUTE-REFRESH` or re-advertises the Loc-RIB.
 - **Concurrent peering & real timers ([`src/daemon/server.blood`](src/daemon/server.blood))** — Runs 4 parallel non-blocking peer workers alongside an active dial scheduler with `ConnectRetry` backoff. Enforces live Keepalive and Hold timers and propagates route updates and withdrawals immediately.
 - **HTTP/JSON control API ([`src/api/http.blood`](src/api/http.blood))** — Lets you inspect status, add or remove peers, and inject or withdraw local routes over HTTP using Blood's `http.App`.
 - **Easy to test ([Examples](#examples))** — Codec, FSM, RIB, HTTP API, and two-speaker convergence tests run purely in memory without opening sockets, plus a live loopback TCP test in [`src/tests/peering_tests.blood`](src/tests/peering_tests.blood).
@@ -144,9 +145,16 @@ While `blood run` is running, the control API listens on `http://127.0.0.1:8080`
 | `POST` | `/peers` | Adds a new peer (`201`) |
 | `DELETE` | `/peers/{ip}` | Removes a peer and withdraws its routes (`204`) |
 | `POST` | `/peers/{ip}/refresh` | Queues IPv4/IPv6 `ROUTE-REFRESH` requests (`202`, `409` if not established) |
+| `POST` | `/peers/{ip}/policy` | Assigns import/export policies and default action to a peer (`200`) |
 | `GET` | `/rib` | Lists current IPv4 and IPv6 Loc-RIB best paths |
 | `POST` | `/rib` | Injects a local IPv4 or IPv6 route (`201`) |
 | `DELETE` | `/rib` | Withdraws a local IPv4 or IPv6 route (`204`) |
+| `GET` | `/policies/prefix-sets` | Lists configured dual-stack prefix sets |
+| `POST` | `/policies/prefix-sets` | Creates or replaces a dual-stack prefix set (`201`) |
+| `DELETE` | `/policies/prefix-sets/{name}` | Deletes a prefix set (`204`) |
+| `GET` | `/policies` | Lists configured route policies |
+| `POST` | `/policies` | Creates or replaces a route policy (`201`) |
+| `DELETE` | `/policies/{name}` | Deletes a route policy (`204`) |
 
 ```sh
 # Check daemon status
@@ -160,40 +168,65 @@ curl -X POST http://127.0.0.1:8080/peers -H "Content-Type: application/json" \
 curl -X POST http://127.0.0.1:8080/rib -H "Content-Type: application/json" \
   -d '{"prefix":"203.0.113.0/24","next_hop":"192.0.2.1","communities":["65001:100"]}'
 curl http://127.0.0.1:8080/rib
+
+# Define a prefix set, policy, and attach it to a peer
+curl -X POST http://127.0.0.1:8080/policies/prefix-sets -H "Content-Type: application/json" \
+  -d '{"name":"deny-bogon","v4":[{"prefix":"10.0.0.0/12","min_len":24,"max_len":24}]}'
+curl -X POST http://127.0.0.1:8080/policies -H "Content-Type: application/json" \
+  -d '{"name":"edge-in","statements":[{"name":"drop","conditions":[{"kind":"prefix_set","prefix_set":"deny-bogon"}],"disposition":"reject"},{"name":"boost","conditions":[{"kind":"community","communities":["65002:100"]}],"actions":{"local_pref":250},"disposition":"accept"}]}'
+curl -X POST http://127.0.0.1:8080/peers/10.0.0.2/policy -H "Content-Type: application/json" \
+  -d '{"import_policies":["edge-in"],"default_import_accept":true}'
 ```
 
 ## Benchmarks
 
 Compared on an **Apple M1 (`arm64`)** running `blood 0.0.21 --release` against [`osrg/rustybgp`](https://github.com/osrg/rustybgp) (`rustybgp-packet` + `rustybgp-table` on `rustc 1.100.1 --release` with `lto = true`).
 
-Both ran the exact same **91-byte** RFC 4271 `UPDATE` frame and **10,000 `/24` prefixes × 2 peers** (median of 3 runs after warmup).
+All workloads run the median of 3 runs after warmup:
+- **IPv4 `UPDATE`:** identical **91-byte** RFC 4271 frame (4 prefixes, 4-byte ASNs, MED, LOCAL_PREF, 2 communities).
+- **IPv6 MP-BGP `UPDATE`:** identical `MP_REACH_NLRI` (`AFI=2, SAFI=1`, 4 prefixes `/32`–`/128`). BloodyBGP encodes **131 bytes** (1-byte length when `≤ 255`); RustyBGP always sets `FLAG_EXTENDED` for **132 bytes**.
+- **RIB insert / withdraw:** **10,000 prefixes × 2 peers** (20,000 paths total; `/24` for IPv4, `/48` for IPv6).
+- **Policy-filtered RIB insert:** **20,000 IPv4 paths** carrying community `65002:100` through a 2-statement import policy (reject `10.0.0.0/12 ge 24 le 24`, then match `10.0.0.0/8 ge 24 le 24` + community `65002:100` → set `local-pref 250`, add `65001:999`, `accept`). Both engines kept the exact same **5,904 destinations / 11,808 paths**.
 
 > [!NOTE]
-> `rustybgp-kernel` is Linux-only (`rtnetlink`), so this macOS benchmark compares the wire codec and RIB crates directly.
+> `rustybgp-kernel` is Linux-only (`rtnetlink`), so this macOS benchmark compares the wire codec, RIB, and policy engine crates directly.
 
-### Throughput & latency
+### IPv4 codec & RIB
 
 | Workload | Ops | BloodyBGP | RustyBGP | Per-op (Blood / Rust) | Faster |
 |---|---:|---:|---:|---:|---|
-| **UPDATE decode** (91 B) | 500,000 | **78.89 ms** (6.34M/s) | 188.31 ms (2.66M/s) | **157.7 ns** / 376.6 ns | **BloodyBGP (2.39×)** |
-| **UPDATE encode** (91 B) | 500,000 | 78.99 ms (6.33M/s) | **69.13 ms** (7.23M/s) | 157.9 ns / **138.3 ns** | **RustyBGP (1.14×)** |
-| **RIB insert** (10k × 2 peers) | 20,000 | **1.80 ms** (11.09M/s) | 3.16 ms (6.33M/s) | **90.1 ns** / 157.9 ns | **BloodyBGP (1.75×)** |
-| **RIB withdraw** (2 peers) | 20,000 | **1.47 ms** (13.57M/s) | 3.46 ms (5.78M/s)\* | **73.7 ns** / 172.9 ns | **BloodyBGP (2.35×)\*** |
+| **IPv4 UPDATE decode** (91 B) | 500,000 | **79.21 ms** (6.31M/s) | 179.92 ms (2.78M/s) | **158.4 ns** / 359.8 ns | **BloodyBGP (2.27×)** |
+| **IPv4 UPDATE encode** (91 B) | 500,000 | 77.54 ms (6.45M/s) | **65.70 ms** (7.61M/s) | 155.0 ns / **131.4 ns** | **RustyBGP (1.18×)** |
+| **IPv4 RIB insert** (10k × 2 peers) | 20,000 | **1.63 ms** (12.28M/s) | 2.96 ms (6.76M/s) | **81.4 ns** / 147.9 ns | **BloodyBGP (1.82×)** |
+| **IPv4 RIB withdraw** (2 peers) | 20,000 | 1.37 ms (14.60M/s) | **1.22 ms** (16.37M/s) | 68.4 ns / **61.1 ns** | **RustyBGP (1.12×)** |
 
-<sub>\*RustyBGP's withdraw time varied between 1.27 ms and 3.46 ms across runs; treat it as roughly tied in the 1.2–1.5 ms tier.</sub>
+### IPv6 MP-BGP codec & RIB
+
+| Workload | Ops | BloodyBGP | RustyBGP | Per-op (Blood / Rust) | Faster |
+|---|---:|---:|---:|---:|---|
+| **IPv6 UPDATE decode** (131 / 132 B) | 500,000 | **101.96 ms** (4.90M/s) | 252.72 ms (1.98M/s) | **203.9 ns** / 505.4 ns | **BloodyBGP (2.48×)** |
+| **IPv6 UPDATE encode** (131 / 132 B) | 500,000 | 96.13 ms (5.20M/s) | **74.69 ms** (6.69M/s) | 192.2 ns / **149.4 ns** | **RustyBGP (1.29×)** |
+| **IPv6 RIB insert** (10k × 2 peers) | 20,000 | **1.80 ms** (11.12M/s) | 3.33 ms (6.01M/s) | **89.8 ns** / 166.4 ns | **BloodyBGP (1.85×)** |
+| **IPv6 RIB withdraw** (2 peers) | 20,000 | 1.71 ms (11.72M/s) | **1.13 ms** (17.71M/s) | 85.3 ns / **56.5 ns** | **RustyBGP (1.51×)** |
+
+### Policy-filtered RIB insert
+
+| Workload | Ops | BloodyBGP | RustyBGP | Per-op (Blood / Rust) | Faster |
+|---|---:|---:|---:|---:|---|
+| **Policy RIB insert** (11,808 kept) | 20,000 | **2.32 ms** (8.64M/s) | 5.66 ms (3.53M/s) | **115.7 ns** / 283.0 ns | **BloodyBGP (2.44×)** |
 
 ### Binary size & memory
 
 | Metric | BloodyBGP | RustyBGP | Lower |
 |---|---:|---:|---|
-| **Release binary size** | **197 KB** | 631 KB | **BloodyBGP (3.20×)** |
-| **Peak RSS** (`/usr/bin/time -l`) | **11.78 MB** | 23.59 MB | **BloodyBGP (2.00×)** |
+| **Release binary size** | **245 KB** | 2.07 MB | **BloodyBGP (8.65×)** |
+| **Peak RSS** (`/usr/bin/time -l`) | **21.59 MB** | 27.28 MB | **BloodyBGP (1.26×)** |
 
 ### What's behind the numbers
 
-- **Why decode is 2.39× faster:** BloodyBGP now runs RFC 7606 duplicate-attribute tracking with a **zero-alloc `u64` bitmask** (for attribute codes `< 64`) and canonical flag checks, adding only `~7 ns/op`. RustyBGP allocates an `FnvHashSet`, sorts/deduplicates `PathAttributes`, and wraps them in `Arc`.
-- **Why the RIB is faster:** Packing IPv4 prefixes into `u64` keys and mutating `Vec<Path>` entries in place (`Map.with_value_mut`, `Map.push_at`, `Vec.swap`, `Vec.swap_remove`) avoids string formatting and `Path` clones on new-peer inserts and peer drops.
-- **Why encode is so close:** Sequential byte writing compiles down to very similar ARM64 code under LLVM, even though Blood keeps checked integer overflow enabled in `--release`.
+- **Why decode is 2.27–2.48× faster:** BloodyBGP tracks duplicate attributes with a **zero-alloc `u64` bitmask** (codes `< 64`) and canonical flag checks. RustyBGP allocates an `FnvHashSet`, sorts/deduplicates `PathAttributes`, and wraps them in `Arc`.
+- **Why policy RIB insert is 2.44× faster (and 8.65× smaller binary):** BloodyBGP pre-compiles policies into flat integer/bitmask conditions and mutates `Path` fields directly with zero regex dependencies. RustyBGP links the `regex` crate (lifting its benchmark binary from `631 KB` to `2.07 MB`) and formats/matches communities with regexes alongside `IpLookupTable` prefix lookups.
+- **Why RustyBGP wins encode & peer-drop withdraw:** RustyBGP's sequential encoding avoids Blood's always-on `--release` checked integer overflow, and its per-peer indexed structures let peer-wide drops avoid scanning every prefix bucket in the table.
 
 ## Project layout
 
@@ -205,7 +238,9 @@ bloodybgp/
 └── src/
     ├── main.blood             # Entrypoint and env config
     ├── packet/codec.blood     # RFC 4271 wire codec, CIDR & 4-byte ASN helpers
-    ├── table/rib.blood        # u64-keyed Adj-RIB-In / Loc-RIB & best-path selection
+    ├── table/
+    │   ├── rib.blood          # Dual-stack Adj-RIB-In / Loc-RIB & best-path selection
+    │   └── policy.blood       # Route Policy Engine & pre-compiled chains
     ├── fsm/peer.blood         # Peer Finite State Machine
     ├── daemon/server.blood    # Shared state, concurrent TCP peering & timers
     ├── api/http.blood         # HTTP/JSON control API
@@ -215,7 +250,8 @@ bloodybgp/
         ├── fsm_tests.blood
         ├── api_tests.blood
         ├── peering_tests.blood
-        └── rfc_extensions_tests.blood
+        ├── rfc_extensions_tests.blood
+        └── policy_tests.blood
 ```
 
 ## Issues & license

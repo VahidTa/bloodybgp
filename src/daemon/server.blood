@@ -14,6 +14,8 @@ pub struct GlobalStatus {
     pub path_count: u64,
     pub v6_prefix_count: u64,
     pub v6_path_count: u64,
+    pub policy_count: u64,
+    pub prefix_set_count: u64,
 }
 
 /// JSON summary of a configured BGP peer.
@@ -35,6 +37,10 @@ pub struct PeerSummary {
     pub msg_out: u64,
     pub description: str,
     pub last_error: str,
+    pub import_policies: Vec<str> = [],
+    pub export_policies: Vec<str> = [],
+    pub default_import_accept: bool = true,
+    pub default_export_accept: bool = true,
 }
 
 /// JSON request body for `POST /peers`.
@@ -47,6 +53,319 @@ pub struct AddPeerRequest {
     pub passive: bool = true,
     pub rr_client: bool = false,
     pub description: str = "",
+    pub import_policies: Vec<str> = [],
+    pub export_policies: Vec<str> = [],
+    pub default_import_accept: bool = true,
+    pub default_export_accept: bool = true,
+}
+
+/// JSON representation of an IPv4 or IPv6 prefix match rule with optional `min_len`/`max_len`.
+@derive(std.Json, Eq, Show)
+pub struct PrefixRuleDto {
+    pub prefix: str,
+    pub min_len: Option<u8> = .None,
+    pub max_len: Option<u8> = .None,
+}
+
+/// JSON representation of a named dual-stack prefix set.
+@derive(std.Json, Eq, Show)
+pub struct PrefixSetDto {
+    pub name: str,
+    pub v4: Vec<PrefixRuleDto> = [],
+    pub v6: Vec<PrefixRuleDto> = [],
+}
+
+/// JSON representation of a single policy match condition.
+@derive(std.Json, Eq, Show)
+pub struct PolicyConditionDto {
+    pub kind: str,
+    pub prefix_set: Option<str> = .None,
+    pub option: str = "any",
+    pub neighbor: Option<str> = .None,
+    pub asn: Option<u32> = .None,
+    pub length: Option<u64> = .None,
+    pub communities: Vec<str> = [],
+    pub local_pref: Option<u32> = .None,
+    pub med: Option<u32> = .None,
+    pub origin: Option<str> = .None,
+    pub family: Option<str> = .None,
+}
+
+/// JSON representation of a community rewrite action.
+@derive(std.Json, Eq, Show)
+pub struct CommunityActionDto {
+    pub kind: str,
+    pub communities: Vec<str> = [],
+}
+
+/// JSON representation of route policy attribute rewrite actions.
+@derive(std.Json, Eq, Show)
+pub struct PolicyActionsDto {
+    pub local_pref: Option<u32> = .None,
+    pub med_set: Option<u32> = .None,
+    pub med_add: Option<i64> = .None,
+    pub origin: Option<str> = .None,
+    pub as_prepend_asn: Option<u32> = .None,
+    pub as_prepend_count: u8 = 0u8,
+    pub communities: Vec<CommunityActionDto> = [],
+    pub next_hop: Option<str> = .None,
+}
+
+/// JSON representation of a named policy statement.
+@derive(std.Json, Eq, Show)
+pub struct PolicyStatementDto {
+    pub name: str,
+    pub conditions: Vec<PolicyConditionDto> = [],
+    pub actions: Option<PolicyActionsDto> = .None,
+    pub disposition: str = "accept",
+}
+
+/// JSON representation of a named route policy.
+@derive(std.Json, Eq, Show)
+pub struct PolicyDto {
+    pub name: str,
+    pub statements: Vec<PolicyStatementDto> = [],
+}
+
+/// JSON request body for `POST /peers/{ip}/policy`.
+@derive(std.Json, Eq, Show)
+pub struct PeerPolicyAssignmentRequest {
+    pub import_policies: Vec<str> = [],
+    pub export_policies: Vec<str> = [],
+    pub default_import_accept: bool = true,
+    pub default_export_accept: bool = true,
+}
+
+pub fn prefix_set_to_dto(ps: PrefixSet) -> PrefixSetDto {
+    let v4: Vec<PrefixRuleDto> = Vec.with_capacity<PrefixRuleDto>(ps.v4.len())
+    for r in ps.v4 {
+        v4.push(PrefixRuleDto {
+            prefix: r.prefix.to_cidr(),
+            min_len: .Some(r.min_len),
+            max_len: .Some(r.max_len),
+        })
+    }
+    let v6: Vec<PrefixRuleDto> = Vec.with_capacity<PrefixRuleDto>(ps.v6.len())
+    for r in ps.v6 {
+        v6.push(PrefixRuleDto {
+            prefix: r.prefix.to_cidr(),
+            min_len: .Some(r.min_len),
+            max_len: .Some(r.max_len),
+        })
+    }
+    PrefixSetDto { name: ps.name.clone(), v4, v6 }
+}
+
+pub fn dto_to_prefix_set(dto: PrefixSetDto) -> PrefixSet fails { std.Malformed } {
+    if dto.name.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let v4: Vec<PrefixRule> = Vec.with_capacity<PrefixRule>(dto.v4.len())
+    for r in dto.v4 {
+        let pfx: Prefix = parse_prefix(r.prefix)?
+        let min_l: u8 = r.min_len ?? pfx.len
+        let max_l: u8 = r.max_len ?? pfx.len
+        v4.push(PrefixRule.new(pfx, min_l, max_l)?)
+    }
+    let v6: Vec<Ipv6PrefixRule> = Vec.with_capacity<Ipv6PrefixRule>(dto.v6.len())
+    for r in dto.v6 {
+        let pfx: Ipv6Prefix = parse_ipv6_prefix(r.prefix)?
+        let min_l: u8 = r.min_len ?? pfx.len
+        let max_l: u8 = r.max_len ?? pfx.len
+        v6.push(Ipv6PrefixRule.new(pfx, min_l, max_l)?)
+    }
+    PrefixSet { name: dto.name.clone(), v4, v6 }
+}
+
+fn format_comms(cs: Vec<u32>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(cs.len())
+    for c in cs {
+        out.push(format_community(c))
+    }
+    out
+}
+
+fn parse_comms(cs: Vec<str>) -> Vec<u32> fails { std.Malformed } {
+    let out: Vec<u32> = Vec.with_capacity<u32>(cs.len())
+    for s in cs {
+        out.push(parse_community(s)?)
+    }
+    out
+}
+
+pub fn policy_to_dto(pol: RoutePolicy) -> PolicyDto {
+    let stmts: Vec<PolicyStatementDto> = Vec.with_capacity<PolicyStatementDto>(pol.statements.len())
+    for st in pol.statements {
+        let conds: Vec<PolicyConditionDto> = Vec.with_capacity<PolicyConditionDto>(st.conditions.len())
+        for c in st.conditions {
+            let cdto: PolicyConditionDto = match c {
+                .PrefixSet { name, option } => PolicyConditionDto { kind: "prefix_set", prefix_set: .Some(name.clone()), option: option.to_name() },
+                .Neighbor(ip) => PolicyConditionDto { kind: "neighbor", neighbor: .Some(format_ipv4(ip)) },
+                .AsPath(.Contains(a)) => PolicyConditionDto { kind: "as_contains", asn: .Some(a) },
+                .AsPath(.LeftMost(a)) => PolicyConditionDto { kind: "as_leftmost", asn: .Some(a) },
+                .AsPath(.Origin(a)) => PolicyConditionDto { kind: "as_origin", asn: .Some(a) },
+                .AsPath(.Only(a)) => PolicyConditionDto { kind: "as_only", asn: .Some(a) },
+                .AsPath(.MinLen(l)) => PolicyConditionDto { kind: "as_min_len", length: .Some(l) },
+                .AsPath(.MaxLen(l)) => PolicyConditionDto { kind: "as_max_len", length: .Some(l) },
+                .Community { values, option } => PolicyConditionDto { kind: "community", communities: format_comms(values), option: option.to_name() },
+                .LocalPrefEq(lp) => PolicyConditionDto { kind: "local_pref", local_pref: .Some(lp) },
+                .MedEq(m) => PolicyConditionDto { kind: "med", med: .Some(m) },
+                .Origin(o) => PolicyConditionDto { kind: "origin", origin: .Some(o.to_name()) },
+                .Family(afi) => PolicyConditionDto { kind: "family", family: .Some(if afi == AFI_IPV6 { "ipv6" } else { "ipv4" }) },
+            }
+            conds.push(cdto)
+        }
+        let comm_acts: Vec<CommunityActionDto> = Vec.with_capacity<CommunityActionDto>(st.actions.community_actions.len())
+        for ca in st.actions.community_actions {
+            comm_acts.push(CommunityActionDto { kind: ca.kind.to_name(), communities: format_comms(ca.communities) })
+        }
+        let med_set: Option<u32> = match st.actions.med {
+            .Some(.Replace(v)) => .Some(v),
+            _ => .None,
+        }
+        let med_add: Option<i64> = match st.actions.med {
+            .Some(.Add(d)) => .Some(d),
+            _ => .None,
+        }
+        let orig_s: Option<str> = match st.actions.origin {
+            .Some(o) => .Some(o.to_name()),
+            .None => .None,
+        }
+        let nh_s: Option<str> = match st.actions.next_hop_v4 {
+            .Some(ip) => .Some(format_ipv4(ip)),
+            .None => match st.actions.next_hop_v6 {
+                .Some(ip6) => .Some(format_ipv6(ip6)),
+                .None => .None,
+            },
+        }
+        let has_actions: bool = st.actions.local_pref is .Some(_)
+            || st.actions.med is .Some(_)
+            || st.actions.origin is .Some(_)
+            || st.actions.as_prepend_asn is .Some(_)
+            || !comm_acts.is_empty()
+            || nh_s is .Some(_)
+        let acts_opt: Option<PolicyActionsDto> = if has_actions {
+            .Some(PolicyActionsDto {
+                local_pref: st.actions.local_pref,
+                med_set,
+                med_add,
+                origin: orig_s,
+                as_prepend_asn: st.actions.as_prepend_asn,
+                as_prepend_count: st.actions.as_prepend_count,
+                communities: comm_acts,
+                next_hop: nh_s,
+            })
+        } else {
+            .None
+        }
+        stmts.push(PolicyStatementDto {
+            name: st.name.clone(),
+            conditions: conds,
+            actions: acts_opt,
+            disposition: st.disposition.to_name(),
+        })
+    }
+    PolicyDto { name: pol.name.clone(), statements: stmts }
+}
+
+pub fn dto_to_policy(dto: PolicyDto) -> RoutePolicy fails { std.Malformed } {
+    if dto.name.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let stmts: Vec<PolicyStatement> = Vec.with_capacity<PolicyStatement>(dto.statements.len())
+    for sd in dto.statements {
+        let disp: PolicyDisposition = parse_policy_disposition(sd.disposition)?
+        let conds: Vec<PolicyCondition> = Vec.with_capacity<PolicyCondition>(sd.conditions.len())
+        for cd in sd.conditions {
+            let opt: MatchOption = parse_match_option(cd.option)?
+            if cd.kind == "prefix_set" {
+                let .Some(ps_name) = cd.prefix_set else { fail std.Malformed { at: 0u64 } }
+                if ps_name.is_empty() { fail std.Malformed { at: 0u64 } }
+                conds.push(.PrefixSet { name: ps_name.clone(), option: opt })
+            } else if cd.kind == "neighbor" {
+                let .Some(nip) = cd.neighbor else { fail std.Malformed { at: 0u64 } }
+                conds.push(.Neighbor(parse_ipv4(nip)?))
+            } else if cd.kind == "as_contains" {
+                let .Some(a) = cd.asn else { fail std.Malformed { at: 0u64 } }
+                conds.push(.AsPath(.Contains(a)))
+            } else if cd.kind == "as_leftmost" {
+                let .Some(a) = cd.asn else { fail std.Malformed { at: 0u64 } }
+                conds.push(.AsPath(.LeftMost(a)))
+            } else if cd.kind == "as_origin" {
+                let .Some(a) = cd.asn else { fail std.Malformed { at: 0u64 } }
+                conds.push(.AsPath(.Origin(a)))
+            } else if cd.kind == "as_only" {
+                let .Some(a) = cd.asn else { fail std.Malformed { at: 0u64 } }
+                conds.push(.AsPath(.Only(a)))
+            } else if cd.kind == "as_min_len" {
+                let .Some(l) = cd.length else { fail std.Malformed { at: 0u64 } }
+                conds.push(.AsPath(.MinLen(l)))
+            } else if cd.kind == "as_max_len" {
+                let .Some(l) = cd.length else { fail std.Malformed { at: 0u64 } }
+                conds.push(.AsPath(.MaxLen(l)))
+            } else if cd.kind == "community" {
+                conds.push(.Community { values: parse_comms(cd.communities)?, option: opt })
+            } else if cd.kind == "local_pref" {
+                let .Some(lp) = cd.local_pref else { fail std.Malformed { at: 0u64 } }
+                conds.push(.LocalPrefEq(lp))
+            } else if cd.kind == "med" {
+                let .Some(m) = cd.med else { fail std.Malformed { at: 0u64 } }
+                conds.push(.MedEq(m))
+            } else if cd.kind == "origin" {
+                let .Some(os) = cd.origin else { fail std.Malformed { at: 0u64 } }
+                conds.push(.Origin(parse_origin(os)?))
+            } else if cd.kind == "family" {
+                let .Some(fs) = cd.family else { fail std.Malformed { at: 0u64 } }
+                if fs == "ipv4" {
+                    conds.push(.Family(AFI_IPV4))
+                } else if fs == "ipv6" {
+                    conds.push(.Family(AFI_IPV6))
+                } else {
+                    fail std.Malformed { at: 0u64 }
+                }
+            } else {
+                fail std.Malformed { at: 0u64 }
+            }
+        }
+        let actions: PolicyActions = PolicyActions {}
+        if sd.actions is .Some(ad) {
+            actions.local_pref = ad.local_pref
+            if ad.med_set is .Some(v) {
+                actions.med = .Some(.Replace(v))
+            } else if ad.med_add is .Some(delta) {
+                actions.med = .Some(.Add(delta))
+            }
+            if ad.origin is .Some(os) {
+                actions.origin = .Some(parse_origin(os)?)
+            }
+            if ad.as_prepend_asn is .Some(asn) {
+                actions.as_prepend_asn = .Some(asn)
+                actions.as_prepend_count = if ad.as_prepend_count == 0u8 { 1u8 } else { ad.as_prepend_count }
+            }
+            let cacts: Vec<CommunityAction> = Vec.with_capacity<CommunityAction>(ad.communities.len())
+            for cad in ad.communities {
+                cacts.push(CommunityAction {
+                    kind: parse_community_action_kind(cad.kind)?,
+                    communities: parse_comms(cad.communities)?,
+                })
+            }
+            actions.community_actions = cacts
+            if ad.next_hop is .Some(nhs) {
+                if nhs.contains(":") {
+                    actions.next_hop_v6 = .Some(parse_ipv6(nhs)?)
+                } else {
+                    actions.next_hop_v4 = .Some(parse_ipv4(nhs)?)
+                }
+            }
+        }
+        stmts.push(PolicyStatement {
+            name: sd.name.clone(),
+            conditions: conds,
+            actions,
+            disposition: disp,
+        })
+    }
+    RoutePolicy { name: dto.name.clone(), statements: stmts }
 }
 
 /// JSON view of a Loc-RIB route entry (IPv4 or IPv6 unicast).
@@ -99,6 +418,9 @@ pub struct DaemonState {
     pub local: LocalConfig,
     pub rib: RibTable,
     pub peers: Vec<PeerSession>,
+    pub policy: PolicyEngine,
+    pub global_import: PolicyAssignment,
+    pub global_export: PolicyAssignment,
 }
 
 pub fn DaemonState.new(move local: LocalConfig) -> DaemonState {
@@ -106,6 +428,9 @@ pub fn DaemonState.new(move local: LocalConfig) -> DaemonState {
         local,
         rib: RibTable.new(),
         peers: [],
+        policy: PolicyEngine.new(),
+        global_import: PolicyAssignment {},
+        global_export: PolicyAssignment {},
     }
 }
 
@@ -128,6 +453,8 @@ pub fn DaemonState.status(d: DaemonState) -> GlobalStatus {
         path_count: d.rib.path_count(),
         v6_prefix_count: d.rib.v6_prefix_count(),
         v6_path_count: d.rib.v6_path_count(),
+        policy_count: d.policy.policies.len(),
+        prefix_set_count: d.policy.prefix_sets.len(),
     }
 }
 
@@ -149,6 +476,10 @@ fn peer_to_summary(p: PeerSession) -> PeerSummary {
         msg_out: p.fsm.msg_out,
         description: p.config.description.clone(),
         last_error: p.fsm.last_error.clone(),
+        import_policies: p.config.import_policies.clone(),
+        export_policies: p.config.export_policies.clone(),
+        default_import_accept: p.config.default_import_accept,
+        default_export_accept: p.config.default_export_accept,
     }
 }
 
@@ -288,6 +619,101 @@ pub fn DaemonState.list_routes(d: DaemonState) -> Vec<RouteView> {
     out
 }
 
+fn DaemonState.compile_peer_import(d: DaemonState, peer_idx: u64) -> Option<CompiledPolicyChain> {
+    let p_names: Vec<str> = d.peers[peer_idx].config.import_policies
+    let p_default: bool = d.peers[peer_idx].config.default_import_accept
+    if p_names.is_empty() && p_default {
+        if d.global_import.policy_names.is_empty() && d.global_import.default_action is .Accept {
+            return .None
+        }
+        return match (try d.policy.compile(d.global_import)) {
+            .Ok(c) => .Some(move c),
+            .Err(_) => .None,
+        }
+    }
+    let assign: PolicyAssignment = PolicyAssignment {
+        default_action: if p_default { .Accept } else { .Reject },
+        policy_names: p_names.clone(),
+    }
+    match (try d.policy.compile(assign)) {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+}
+
+fn DaemonState.compile_peer_export(d: DaemonState, peer_idx: u64) -> Option<CompiledPolicyChain> {
+    let p_names: Vec<str> = d.peers[peer_idx].config.export_policies
+    let p_default: bool = d.peers[peer_idx].config.default_export_accept
+    if p_names.is_empty() && p_default {
+        if d.global_export.policy_names.is_empty() && d.global_export.default_action is .Accept {
+            return .None
+        }
+        return match (try d.policy.compile(d.global_export)) {
+            .Ok(c) => .Some(move c),
+            .Err(_) => .None,
+        }
+    }
+    let assign: PolicyAssignment = PolicyAssignment {
+        default_action: if p_default { .Accept } else { .Reject },
+        policy_names: p_names.clone(),
+    }
+    match (try d.policy.compile(assign)) {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+}
+
+/// Update a peer's import/export policy assignments.
+/// If the peer is established, queues `ROUTE-REFRESH` (when supported) for import changes
+/// and re-advertises the Loc-RIB for export changes.
+pub fn DaemonState.set_peer_policy(
+    mut d: DaemonState,
+    peer_ip: u32,
+    import_policies: Vec<str>,
+    export_policies: Vec<str>,
+    default_import_accept: bool,
+    default_export_accept: bool,
+) -> Result<bool, str> {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return .Ok(false)
+    }
+    for pname in import_policies {
+        if !d.policy.has_policy(pname) {
+            return .Err("unknown import policy: $pname")
+        }
+    }
+    for pname in export_policies {
+        if !d.policy.has_policy(pname) {
+            return .Err("unknown export policy: $pname")
+        }
+    }
+    let import_changed: bool = d.peers[idx].config.import_policies != import_policies
+        || d.peers[idx].config.default_import_accept != default_import_accept
+    let export_changed: bool = d.peers[idx].config.export_policies != export_policies
+        || d.peers[idx].config.default_export_accept != default_export_accept
+    d.peers[idx].config.import_policies = import_policies.clone()
+    d.peers[idx].config.export_policies = export_policies.clone()
+    d.peers[idx].config.default_import_accept = default_import_accept
+    d.peers[idx].config.default_export_accept = default_export_accept
+
+    if d.peers[idx].fsm.state is .Established {
+        if import_changed && d.peers[idx].fsm.supports_route_refresh {
+            let _ = d.request_route_refresh(peer_ip, AFI_IPV4, SAFI_UNICAST)
+            if d.peers[idx].fsm.supports_ipv6 {
+                let _ = d.request_route_refresh(peer_ip, AFI_IPV6, SAFI_UNICAST)
+            }
+        }
+        if export_changed {
+            let dump_out: Vec<BgpMessage> = []
+            d.dump_rib_for_peer(idx, true, true, mut dump_out)
+            for m in move dump_out {
+                d.peers[idx].outbox.push(move m)
+            }
+        }
+    }
+    .Ok(true)
+}
+
 fn DaemonState.broadcast_path(mut d: DaemonState, path: Path) {
     let local_as: u32 = d.local.local_as
     let local_ip: u32 = d.local.router_id
@@ -296,7 +722,8 @@ fn DaemonState.broadcast_path(mut d: DaemonState, path: Path) {
             let pip: u32 = d.peers[i].config.peer_ip
             let is_ibgp: bool = d.peers[i].fsm.is_ibgp()
             let rr_client: bool = d.peers[i].config.rr_client
-            if build_update_for_peer_rr(local_as, local_ip, local_ip, pip, is_ibgp, rr_client, path) is .Some(upd) {
+            let exp: Option<CompiledPolicyChain> = d.compile_peer_export(i)
+            if build_update_for_peer_policy(local_as, local_ip, local_ip, pip, is_ibgp, rr_client, path, exp) is .Some(upd) {
                 d.peers[i].outbox.push(.Update(move upd))
             }
         }
@@ -311,7 +738,8 @@ fn DaemonState.broadcast_v6_path(mut d: DaemonState, path: Ipv6Path) {
             let pip: u32 = d.peers[i].config.peer_ip
             let is_ibgp: bool = d.peers[i].fsm.is_ibgp()
             let rr_client: bool = d.peers[i].config.rr_client
-            if build_v6_update_for_peer_rr(local_as, local_ip, pip, is_ibgp, rr_client, path) is .Some(upd) {
+            let exp: Option<CompiledPolicyChain> = d.compile_peer_export(i)
+            if build_v6_update_for_peer_policy(local_as, local_ip, pip, is_ibgp, rr_client, path, exp) is .Some(upd) {
                 d.peers[i].outbox.push(.Update(move upd))
             }
         }
@@ -440,10 +868,11 @@ fn DaemonState.dump_rib_for_peer(mut d: DaemonState, peer_idx: u64, send_v4: boo
     let rr_client: bool = d.peers[peer_idx].config.rr_client
     let local_as: u32 = d.local.local_as
     let local_ip: u32 = d.local.router_id
+    let exp: Option<CompiledPolicyChain> = d.compile_peer_export(peer_idx)
     if send_v4 {
         let bests: Vec<Path> = d.rib.loc_rib()
         for bp in bests {
-            if build_update_for_peer_rr(local_as, local_ip, local_ip, peer_ip, peer_is_ibgp, rr_client, bp) is .Some(upd) {
+            if build_update_for_peer_policy(local_as, local_ip, local_ip, peer_ip, peer_is_ibgp, rr_client, bp, exp) is .Some(upd) {
                 out.push(.Update(move upd))
             }
         }
@@ -451,7 +880,7 @@ fn DaemonState.dump_rib_for_peer(mut d: DaemonState, peer_idx: u64, send_v4: boo
     if send_v6 && d.peers[peer_idx].fsm.supports_ipv6 {
         let bests6: Vec<Ipv6Path> = d.rib.loc_rib_v6()
         for bp6 in bests6 {
-            if build_v6_update_for_peer_rr(local_as, local_ip, peer_ip, peer_is_ibgp, rr_client, bp6) is .Some(upd) {
+            if build_v6_update_for_peer_policy(local_as, local_ip, peer_ip, peer_is_ibgp, rr_client, bp6, exp) is .Some(upd) {
                 out.push(.Update(move upd))
             }
         }
@@ -472,7 +901,8 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
             },
             .ProcessUpdate(upd) => {
                 let rbgp_id: u32 = d.peers[peer_idx].fsm.remote_bgp_id
-                let delta4: UpdateDelta = d.rib.apply_update_rr(
+                let imp: Option<CompiledPolicyChain> = d.compile_peer_import(peer_idx)
+                let delta4: UpdateDelta = d.rib.apply_update_with_policy(
                     d.local.local_as,
                     local_id,
                     local_id,
@@ -482,6 +912,7 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                     from_rr_client,
                     now_ms,
                     upd.clone(),
+                    imp,
                 )
                 for adv in delta4.advertised {
                     d.broadcast_path(adv)
@@ -489,7 +920,7 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                 if !delta4.withdrawn.is_empty() {
                     d.broadcast_withdrawn(delta4.withdrawn, peer_ip)
                 }
-                let delta6: Ipv6UpdateDelta = d.rib.apply_v6_update_rr(
+                let delta6: Ipv6UpdateDelta = d.rib.apply_v6_update_with_policy(
                     d.local.local_as,
                     local_id,
                     local_id,
@@ -499,6 +930,7 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                     from_rr_client,
                     now_ms,
                     upd,
+                    imp,
                 )
                 for adv6 in delta6.advertised {
                     d.broadcast_v6_path(adv6)

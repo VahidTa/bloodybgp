@@ -43,6 +43,10 @@ pub struct PeerConfig {
     pub passive: bool,
     pub description: str,
     pub rr_client: bool = false,
+    pub import_policies: Vec<str> = [],
+    pub export_policies: Vec<str> = [],
+    pub default_import_accept: bool = true,
+    pub default_export_accept: bool = true,
 }
 
 /// Input event driving [[PeerFsm.step]].

@@ -99,7 +99,7 @@ pub fn format_ipv4(ip: u32) -> str {
 }
 
 /// Mask host bits of an IPv4 address to the given prefix length (`0..=32`).
-fn mask_ipv4(addr: u32, len: u8) -> u32 {
+pub fn mask_ipv4(addr: u32, len: u8) -> u32 {
     if len == 0u8 {
         0u32
     } else if len >= 32u8 {
@@ -325,7 +325,7 @@ pub fn format_ipv6(ip: Ipv6Addr) -> str {
     out
 }
 
-fn mask_ipv6(addr: Ipv6Addr, len: u8) -> Ipv6Addr {
+pub fn mask_ipv6(addr: Ipv6Addr, len: u8) -> Ipv6Addr {
     if len == 0u8 {
         Ipv6Addr { hi: 0u64, lo: 0u64 }
     } else if len < 64u8 {

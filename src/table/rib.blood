@@ -487,8 +487,9 @@ pub fn RibTable.all_paths(t: RibTable) -> Vec<Path> {
     out
 }
 
-/// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456).
-pub fn RibTable.apply_update_rr(
+/// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456)
+/// and an optional compiled import policy chain.
+pub fn RibTable.apply_update_with_policy(
     mut t: RibTable,
     local_as: u32,
     local_router_id: u32,
@@ -499,6 +500,7 @@ pub fn RibTable.apply_update_rr(
     from_rr_client: bool,
     now_ms: u64,
     upd: UpdateMessage,
+    import_policy: Option<CompiledPolicyChain>,
 ) -> UpdateDelta {
     let advertised: Vec<Path> = []
     let withdrawn: Vec<Prefix> = []
@@ -589,7 +591,29 @@ pub fn RibTable.apply_update_rr(
             originator_id,
             cluster_list: cluster_list.clone(),
         }
-        if t.insert_path(p.clone()) {
+        if import_policy is .Some(chain) {
+            let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut p, peer_ip)
+            if disp is .Reject {
+                let prev: Option<Path> = t.best_path(pfx)
+                if t.withdraw_prefix(pfx, peer_ip) {
+                    let next: Option<Path> = t.best_path(pfx)
+                    match next {
+                        .Some(np) => {
+                            let changed: bool = match prev {
+                                .Some(pp) => pp != np,
+                                .None => true,
+                            }
+                            if changed {
+                                advertised.push(move np)
+                            }
+                        },
+                        .None => withdrawn.push(pfx),
+                    }
+                }
+                continue
+            }
+        }
+        if t.insert_path(move p) {
             if t.best_path(pfx) is .Some(best) {
                 advertised.push(move best)
             }
@@ -597,6 +621,33 @@ pub fn RibTable.apply_update_rr(
     }
 
     UpdateDelta { advertised, withdrawn }
+}
+
+/// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456).
+pub fn RibTable.apply_update_rr(
+    mut t: RibTable,
+    local_as: u32,
+    local_router_id: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_bgp_id: u32,
+    is_ibgp: bool,
+    from_rr_client: bool,
+    now_ms: u64,
+    upd: UpdateMessage,
+) -> UpdateDelta {
+    t.apply_update_with_policy(
+        local_as,
+        local_router_id,
+        cluster_id,
+        peer_ip,
+        peer_bgp_id,
+        is_ibgp,
+        from_rr_client,
+        now_ms,
+        upd,
+        .None,
+    )
 }
 
 /// Apply an incoming IPv4 UPDATE message from a peer and return the Loc-RIB delta.
@@ -612,9 +663,9 @@ pub fn RibTable.apply_update(
     t.apply_update_rr(local_as, 0u32, 0u32, peer_ip, peer_bgp_id, is_ibgp, false, now_ms, upd)
 }
 
-/// Build an outbound IPv4 UPDATE for advertising `path`, applying split-horizon and
-/// Route Reflector rules (RFC 4456). Returns `None` if the route must not be sent.
-pub fn build_update_for_peer_rr(
+/// Build an outbound IPv4 UPDATE for advertising `path`, applying split-horizon,
+/// Route Reflector rules (RFC 4456), and an optional compiled export policy chain.
+pub fn build_update_for_peer_policy(
     local_as: u32,
     local_ip: u32,
     cluster_id: u32,
@@ -622,6 +673,7 @@ pub fn build_update_for_peer_rr(
     peer_is_ibgp: bool,
     peer_is_rr_client: bool,
     path: Path,
+    export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
     if path.peer_ip == peer_ip {
         return .None
@@ -633,36 +685,62 @@ pub fn build_update_for_peer_rr(
             return .None
         }
     }
-    let out_as_path: Vec<AsPathSegment> = if peer_is_ibgp {
-        path.as_path.clone()
-    } else {
-        prepend_as_path(path.as_path, local_as)
+    let work_path: Path = path.clone()
+    let nh_override: Option<u32> = .None
+    if export_policy is .Some(chain) {
+        let (disp, nh_ov): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut work_path, peer_ip)
+        if disp is .Reject {
+            return .None
+        }
+        nh_override = nh_ov
     }
-    let out_next_hop: u32 = if peer_is_ibgp { path.next_hop } else { local_ip }
+    let out_as_path: Vec<AsPathSegment> = if peer_is_ibgp {
+        work_path.as_path.clone()
+    } else {
+        prepend_as_path(work_path.as_path, local_as)
+    }
+    let out_next_hop: u32 = match nh_override {
+        .Some(nh) => nh,
+        .None => if peer_is_ibgp { work_path.next_hop } else { local_ip },
+    }
     let attrs: Vec<PathAttr> = [
-        .Origin(path.origin),
+        .Origin(work_path.origin),
         .AsPath(move out_as_path),
         .NextHop(out_next_hop),
     ]
     if peer_is_ibgp {
-        attrs.push(.LocalPref(path.local_pref))
+        attrs.push(.LocalPref(work_path.local_pref))
     }
-    if path.med is .Some(m) {
+    if work_path.med is .Some(m) {
         attrs.push(.Med(m))
     }
-    if !path.communities.is_empty() {
-        attrs.push(.Communities(path.communities.clone()))
+    if !work_path.communities.is_empty() {
+        attrs.push(.Communities(work_path.communities.clone()))
     }
     if reflecting {
-        let oid: u32 = path.originator_id ?? path.peer_bgp_id
+        let oid: u32 = work_path.originator_id ?? work_path.peer_bgp_id
         attrs.push(.OriginatorId(oid))
-        attrs.push(.ClusterList(prepend_cluster_id(path.cluster_list, cluster_id)))
+        attrs.push(.ClusterList(prepend_cluster_id(work_path.cluster_list, cluster_id)))
     }
     .Some(UpdateMessage {
         withdrawn: [],
         attrs,
-        nlri: [path.prefix],
+        nlri: [work_path.prefix],
     })
+}
+
+/// Build an outbound IPv4 UPDATE for advertising `path`, applying split-horizon and
+/// Route Reflector rules (RFC 4456). Returns `None` if the route must not be sent.
+pub fn build_update_for_peer_rr(
+    local_as: u32,
+    local_ip: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    peer_is_rr_client: bool,
+    path: Path,
+) -> Option<UpdateMessage> {
+    build_update_for_peer_policy(local_as, local_ip, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, path, .None)
 }
 
 /// Build an outbound UPDATE message for advertising `path` to a peer, applying split-horizon rules.
@@ -817,8 +895,9 @@ pub fn RibTable.loc_rib_v6(t: RibTable) -> Vec<Ipv6Path> {
     out
 }
 
-/// Apply MP-BGP IPv6 unicast `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes from `upd`.
-pub fn RibTable.apply_v6_update_rr(
+/// Apply MP-BGP IPv6 unicast `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes
+/// with an optional compiled import policy chain.
+pub fn RibTable.apply_v6_update_with_policy(
     mut t: RibTable,
     local_as: u32,
     local_router_id: u32,
@@ -829,6 +908,7 @@ pub fn RibTable.apply_v6_update_rr(
     from_rr_client: bool,
     now_ms: u64,
     upd: UpdateMessage,
+    import_policy: Option<CompiledPolicyChain>,
 ) -> Ipv6UpdateDelta {
     let advertised: Vec<Ipv6Path> = []
     let withdrawn: Vec<Ipv6Prefix> = []
@@ -933,7 +1013,29 @@ pub fn RibTable.apply_v6_update_rr(
             originator_id,
             cluster_list: cluster_list.clone(),
         }
-        if t.insert_v6_path(p.clone()) {
+        if import_policy is .Some(chain) {
+            let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut p, peer_ip)
+            if disp is .Reject {
+                let prev: Option<Ipv6Path> = t.best_v6_path(pfx)
+                if t.withdraw_v6_prefix(pfx, peer_ip) {
+                    let next: Option<Ipv6Path> = t.best_v6_path(pfx)
+                    match next {
+                        .Some(np) => {
+                            let changed: bool = match prev {
+                                .Some(pp) => pp != np,
+                                .None => true,
+                            }
+                            if changed {
+                                advertised.push(move np)
+                            }
+                        },
+                        .None => withdrawn.push(pfx),
+                    }
+                }
+                continue
+            }
+        }
+        if t.insert_v6_path(move p) {
             if t.best_v6_path(pfx) is .Some(best) {
                 advertised.push(move best)
             }
@@ -941,6 +1043,97 @@ pub fn RibTable.apply_v6_update_rr(
     }
 
     Ipv6UpdateDelta { advertised, withdrawn }
+}
+
+/// Apply MP-BGP IPv6 unicast `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes from `upd`.
+pub fn RibTable.apply_v6_update_rr(
+    mut t: RibTable,
+    local_as: u32,
+    local_router_id: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_bgp_id: u32,
+    is_ibgp: bool,
+    from_rr_client: bool,
+    now_ms: u64,
+    upd: UpdateMessage,
+) -> Ipv6UpdateDelta {
+    t.apply_v6_update_with_policy(
+        local_as,
+        local_router_id,
+        cluster_id,
+        peer_ip,
+        peer_bgp_id,
+        is_ibgp,
+        from_rr_client,
+        now_ms,
+        upd,
+        .None,
+    )
+}
+
+/// Build an outbound IPv6 unicast UPDATE (`MP_REACH_NLRI`) with split-horizon, RR rules,
+/// and an optional compiled export policy chain.
+pub fn build_v6_update_for_peer_policy(
+    local_as: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    peer_is_rr_client: bool,
+    path: Ipv6Path,
+    export_policy: Option<CompiledPolicyChain>,
+) -> Option<UpdateMessage> {
+    if path.peer_ip == peer_ip {
+        return .None
+    }
+    let reflecting: bool = path.is_ibgp && peer_is_ibgp
+    if reflecting && !path.from_rr_client && !peer_is_rr_client {
+        return .None
+    }
+    let work_path: Ipv6Path = path.clone()
+    let nh_override: Option<Ipv6Addr> = .None
+    if export_policy is .Some(chain) {
+        let (disp, nh_ov): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut work_path, peer_ip)
+        if disp is .Reject {
+            return .None
+        }
+        nh_override = nh_ov
+    }
+    let out_as_path: Vec<AsPathSegment> = if peer_is_ibgp {
+        work_path.as_path.clone()
+    } else {
+        prepend_as_path(work_path.as_path, local_as)
+    }
+    let out_nh: Ipv6Addr = nh_override ?? work_path.next_hop
+    let attrs: Vec<PathAttr> = [
+        .Origin(work_path.origin),
+        .AsPath(move out_as_path),
+        .MpReachNlri {
+            afi: AFI_IPV6,
+            safi: SAFI_UNICAST,
+            next_hop: out_nh.to_bytes(),
+            nlri: [work_path.prefix],
+        },
+    ]
+    if peer_is_ibgp {
+        attrs.push(.LocalPref(work_path.local_pref))
+    }
+    if work_path.med is .Some(m) {
+        attrs.push(.Med(m))
+    }
+    if !work_path.communities.is_empty() {
+        attrs.push(.Communities(work_path.communities.clone()))
+    }
+    if reflecting {
+        let oid: u32 = work_path.originator_id ?? work_path.peer_bgp_id
+        attrs.push(.OriginatorId(oid))
+        attrs.push(.ClusterList(prepend_cluster_id(work_path.cluster_list, cluster_id)))
+    }
+    .Some(UpdateMessage {
+        withdrawn: [],
+        attrs,
+        nlri: [],
+    })
 }
 
 /// Build an outbound IPv6 unicast UPDATE (`MP_REACH_NLRI`) with split-horizon & RR rules.
@@ -952,45 +1145,5 @@ pub fn build_v6_update_for_peer_rr(
     peer_is_rr_client: bool,
     path: Ipv6Path,
 ) -> Option<UpdateMessage> {
-    if path.peer_ip == peer_ip {
-        return .None
-    }
-    let reflecting: bool = path.is_ibgp && peer_is_ibgp
-    if reflecting && !path.from_rr_client && !peer_is_rr_client {
-        return .None
-    }
-    let out_as_path: Vec<AsPathSegment> = if peer_is_ibgp {
-        path.as_path.clone()
-    } else {
-        prepend_as_path(path.as_path, local_as)
-    }
-    let attrs: Vec<PathAttr> = [
-        .Origin(path.origin),
-        .AsPath(move out_as_path),
-        .MpReachNlri {
-            afi: AFI_IPV6,
-            safi: SAFI_UNICAST,
-            next_hop: path.next_hop.to_bytes(),
-            nlri: [path.prefix],
-        },
-    ]
-    if peer_is_ibgp {
-        attrs.push(.LocalPref(path.local_pref))
-    }
-    if path.med is .Some(m) {
-        attrs.push(.Med(m))
-    }
-    if !path.communities.is_empty() {
-        attrs.push(.Communities(path.communities.clone()))
-    }
-    if reflecting {
-        let oid: u32 = path.originator_id ?? path.peer_bgp_id
-        attrs.push(.OriginatorId(oid))
-        attrs.push(.ClusterList(prepend_cluster_id(path.cluster_list, cluster_id)))
-    }
-    .Some(UpdateMessage {
-        withdrawn: [],
-        attrs,
-        nlri: [],
-    })
+    build_v6_update_for_peer_policy(local_as, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, path, .None)
 }
