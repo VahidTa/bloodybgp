@@ -40,6 +40,7 @@ RustyBGP removes routes in 82 nanoseconds if all routes of a peer have the same 
 
 - The HTTP API does not have TLS.
 - The TLS package for the gRPC API is a pre-alpha version.
+- The gRPC API does not support TLS client certificates.
 - TCP MD5 passwords and TTL security operate only on Linux.
 
 ### Large tables

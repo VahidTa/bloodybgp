@@ -156,7 +156,7 @@ These are the benchmark programs, not the daemons. The full `bloodybgp` release 
 
 - **Control plane only:** no kernel routes, VRFs, or forwarding.
 - **The HTTP API has no TLS**, so its token crosses the network in the clear. Keep it on loopback or behind a TLS proxy. gRPC TLS uses Blood's own TLS package, which is an unaudited pre-alpha.
-- **The `gobgp` command cannot send a token**, so it only works with a daemon that has none, on loopback.
+- **No TLS client certificates.** The gRPC API accepts only a token as login.
 - **TCP MD5 and TTL security work on Linux only**, and TCP-AO is not supported.
 - **Rejected routes are not stored.** A new import policy asks the peer for its routes again; a peer without Route Refresh needs a session reset.
 - **Large tables:** each prefix is sent in its own `UPDATE`, and `max_prefixes` checks slow down as the RIB grows.
