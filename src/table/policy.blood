@@ -252,6 +252,7 @@ pub enum PolicyCondition {
     MedEq(u32),
     Origin(Origin),
     Family(u16),
+    Rpki(RpkiState),
 }
 
 /// Attribute rewrites executed when a [[PolicyStatement]] matches.
@@ -305,6 +306,7 @@ pub enum CompiledCondition {
     MedEq(u32),
     Origin(Origin),
     Family(u16),
+    Rpki(RpkiState),
 }
 
 @derive(Eq, Show)
@@ -590,6 +592,7 @@ fn statement_matches_v4(stmt: CompiledStatement, path: Path, match_peer_ip: u32)
             .MedEq(m) => path.med == .Some(m),
             .Origin(o) => path.origin == o,
             .Family(afi) => afi == AFI_IPV4,
+            .Rpki(state) => path.rpki_state == state,
         }
         if !ok {
             return false
@@ -611,6 +614,7 @@ fn statement_matches_v6(stmt: CompiledStatement, path: Ipv6Path, match_peer_ip: 
             .MedEq(m) => path.med == .Some(m),
             .Origin(o) => path.origin == o,
             .Family(afi) => afi == AFI_IPV6,
+            .Rpki(state) => path.rpki_state == state,
         }
         if !ok {
             return false
@@ -843,6 +847,7 @@ pub fn PolicyEngine.compile(e: PolicyEngine, assignment: PolicyAssignment) -> Co
                     .MedEq(m) => cconds.push(.MedEq(m)),
                     .Origin(o) => cconds.push(.Origin(o)),
                     .Family(afi) => cconds.push(.Family(afi)),
+                    .Rpki(state) => cconds.push(.Rpki(state)),
                 }
             }
             compiled_stmts.push(CompiledStatement {

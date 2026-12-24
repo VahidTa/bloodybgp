@@ -1,0 +1,475 @@
+/// Milestone 5 tests: RPKI/RTR (RFC 8210), BMP (RFC 7854), Prometheus metrics, and declarative config reload.
+namespace bloodybgp
+
+test "RPKI RoaTable validates IPv4/IPv6 routes per RFC 6811 and isolates sources" {
+    let t: RoaTable = RoaTable.new()
+    let p20: Prefix = parse_prefix("203.0.112.0/20")?
+    let p24: Prefix = parse_prefix("203.0.113.0/24")?
+    let p25: Prefix = parse_prefix("203.0.113.0/25")?
+    let p_miss: Prefix = parse_prefix("198.51.100.0/24")?
+
+    t.apply_v4([
+        RoaV4 { prefix: p20, max_len: 24u8, asn: 65002u32, source: ROA_SOURCE_STATIC },
+        RoaV4 { prefix: p24, max_len: 24u8, asn: 65003u32, source: ROA_SOURCE_RTR },
+        RoaV4 { prefix: p24, max_len: 24u8, asn: 65003u32, source: ROA_SOURCE_RTR }, // duplicate deduped
+    ], [])
+    assert t.v4.len() == 2u64
+    assert t.validate_v4(p24, .Some(65002u32)) == .Valid
+    assert t.validate_v4(p24, .Some(65003u32)) == .Valid
+    assert t.validate_v4(p24, .Some(65999u32)) == .Invalid
+    assert t.validate_v4(p25, .Some(65002u32)) == .Invalid // exceeds max_len 24
+    assert t.validate_v4(p24, .None) == .Invalid // trailing AS_SET while covered
+    assert t.validate_v4(p24, .Some(0u32)) == .Invalid // AS0 never valid
+    assert t.validate_v4(p_miss, .Some(65002u32)) == .NotFound
+
+    // Clearing RTR preserves static ROAs.
+    t.clear_source(ROA_SOURCE_RTR)
+    assert t.v4.len() == 1u64
+    assert t.validate_v4(p24, .Some(65003u32)) == .Invalid
+    assert t.validate_v4(p24, .Some(65002u32)) == .Valid
+
+    // IPv6 validation.
+    let p6_32: Ipv6Prefix = parse_ipv6_prefix("2001:db8::/32")?
+    let p6_48: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1::/48")?
+    let p6_64: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1::/64")?
+    t.apply_v6([RoaV6 { prefix: p6_32, max_len: 48u8, asn: 64500u32, source: ROA_SOURCE_STATIC }], [])
+    assert t.validate_v6(p6_48, .Some(64500u32)) == .Valid
+    assert t.validate_v6(p6_48, .Some(64501u32)) == .Invalid
+    assert t.validate_v6(p6_64, .Some(64500u32)) == .Invalid
+    assert t.validate_v6(parse_ipv6_prefix("2001:db9::/32")?, .Some(64500u32)) == .NotFound
+
+    // as_path_origin helper.
+    assert as_path_origin([], 65001u32) == .Some(65001u32)
+    assert as_path_origin([AsPathSegment { is_set: false, asns: [65002u32, 65009u32] }], 65001u32) == .Some(65009u32)
+    assert as_path_origin([AsPathSegment { is_set: true, asns: [65002u32] }], 65001u32) is .None
+}
+
+test "RTR v0/v1 PDU codec round-trip and RtrSession state machine" {
+    let pdus: Vec<RtrPdu> = [
+        .SerialNotify { session_id: 7u16, serial: 42u32 },
+        .SerialQuery { session_id: 7u16, serial: 41u32 },
+        .ResetQuery,
+        .CacheResponse { session_id: 7u16 },
+        .Ipv4Prefix { announce: true, prefix_len: 24u8, max_len: 24u8, addr: parse_ipv4("203.0.113.0")?, asn: 65002u32 },
+        .Ipv6Prefix { announce: false, prefix_len: 48u8, max_len: 48u8, addr: parse_ipv6("2001:db8:1::")?, asn: 65002u32 },
+        .EndOfData { session_id: 7u16, serial: 42u32, refresh: 1200u32, retry: 300u32, expire: 3600u32 },
+        .CacheReset,
+        .ErrorReport { code: 4u16, text: "unsupported version" },
+    ]
+    for pdu in pdus {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_rtr_pdu(1u8, pdu.clone(), mut b)
+        assert decode_rtr_pdu(b.view_of()) == .Pdu { pdu: pdu.clone(), version: 1u8, consumed: b.len() }
+    }
+    // Truncated / bad version handling.
+    assert decode_rtr_pdu([1u8, 2u8, 0u8]) == .Incomplete
+    assert decode_rtr_pdu([9u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8]) is .Error { .. }
+
+    // v0 EndOfData is 12 bytes.
+    let v0_eod: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rtr_pdu(0u8, .EndOfData { session_id: 3u16, serial: 99u32, refresh: 0u32, retry: 0u32, expire: 0u32 }, mut v0_eod)
+    assert v0_eod.len() == 12u64
+    assert decode_rtr_pdu(v0_eod.view_of()) is .Pdu { version: 0u8, consumed: 12u64, .. }
+
+    // Session lifecycle: ResetQuery -> Apply(reset=true) -> SerialQuery -> CacheReset -> Error v1->v0 downgrade.
+    let sess: RtrSession = RtrSession.new()
+    let q0: Vec<u8> = sess.query()
+    assert decode_rtr_pdu(q0.view_of()) is .Pdu { pdu: .ResetQuery, .. }
+    assert sess.on_pdu(.CacheResponse { session_id: 11u16 }, 100u64).is_empty()
+    assert sess.on_pdu(.Ipv4Prefix { announce: true, prefix_len: 24u8, max_len: 24u8, addr: parse_ipv4("203.0.113.0")?, asn: 65002u32 }, 100u64).is_empty()
+    let acts: Vec<RtrAction> = sess.on_pdu(.EndOfData { session_id: 11u16, serial: 5u32, refresh: 60u32, retry: 15u32, expire: 120u32 }, 1000u64)
+    assert acts.len() == 1u64
+    assert acts[0u64] is .Apply { reset: true, .. }
+    assert sess.serial == 5u32 && sess.has_data
+
+    let q1: Vec<u8> = sess.query()
+    assert decode_rtr_pdu(q1.view_of()) is .Pdu { pdu: .SerialQuery { session_id: 11u16, serial: 5u32 }, .. }
+    assert sess.is_expired(122_000u64)
+
+    let err_acts: Vec<RtrAction> = sess.on_pdu(.ErrorReport { code: 4u16, text: "use v0" }, 2000u64)
+    assert err_acts.len() == 1u64 && err_acts[0u64] is .Close { .. }
+    assert sess.version == 0u8
+}
+
+test "RPKI policy evaluation and HTTP /rpki endpoints revalidate live RIB" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let peer_ip: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig {
+        peer_ip,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: true,
+        description: "edge",
+    })
+    d.policy.upsert_policy(RoutePolicy {
+        name: "rpki-in",
+        statements: [
+            PolicyStatement {
+                name: "drop-inv",
+                conditions: [.Rpki(.Invalid)],
+                actions: PolicyActions {},
+                disposition: .Reject,
+            },
+            PolicyStatement {
+                name: "boost-val",
+                conditions: [.Rpki(.Valid)],
+                actions: PolicyActions { local_pref: .Some(250u32) },
+                disposition: .Accept,
+            },
+        ],
+    })?
+    assert d.set_peer_policy(peer_ip, ["rpki-in"], [], true, true) is .Ok(true)
+
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+    let raw_store: std.sync.Shared<std.sync.Mutex<DaemonState>> = store.share()
+    defer release_daemon_store(move raw_store)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
+        // Add static ROA: 203.0.113.0/24 AS65002 max_len 24.
+        let add_roa: http.Response = http.call(
+            http.Method.Post,
+            "/rpki/roas",
+            "Content-Type: application/json\r\n",
+            r#"{"prefix":"203.0.113.0/24","max_len":24,"asn":65002}"#,
+        )
+        assert add_roa.status == 201u16
+
+        // Validate endpoint.
+        let v_ok: RpkiValidateResponse = std.json.decode<RpkiValidateResponse>(std.bytes.to_str(http.call(http.Method.Get, "/rpki/validate?prefix=203.0.113.0%2F24&asn=65002").body.as_bytes())?)?
+        assert v_ok.state == "valid"
+        let v_bad: RpkiValidateResponse = std.json.decode<RpkiValidateResponse>(std.bytes.to_str(http.call(http.Method.Get, "/rpki/validate?prefix=203.0.113.0%2F24&asn=65999").body.as_bytes())?)?
+        assert v_bad.state == "invalid"
+        assert http.call(http.Method.Get, "/rpki/validate?prefix=203.0.113.0%2F24").status == 400u16
+
+        // Feed valid & invalid routes from peer 10.0.0.2 -> invalid rejected, valid boosted to local_pref 250.
+        std.sync.Shared.with_mutex(raw_store, { mut st =>
+            let _ = st.on_peer_connected(peer_ip, 10u64)
+            let _ = st.on_peer_message(peer_ip, .Open(OpenMessage.new(65002u32, 90u16, peer_ip)), 20u64)
+            let _ = st.on_peer_message(peer_ip, .Keepalive, 30u64)
+            let _ = st.on_peer_message(peer_ip, .Update(UpdateMessage {
+                withdrawn: [],
+                attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(peer_ip)],
+                nlri: [parse_prefix("203.0.113.0/24")?],
+            }), 40u64)
+            let _ = st.on_peer_message(peer_ip, .Update(UpdateMessage {
+                withdrawn: [],
+                attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65999u32] }]), .NextHop(peer_ip)],
+                nlri: [parse_prefix("203.0.113.128/25")?],
+            }), 50u64)
+        })
+
+        let routes: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(http.call(http.Method.Get, "/rib").body.as_bytes())?)?
+        assert routes.len() == 1u64
+        assert routes[0u64].prefix == "203.0.113.0/24"
+        assert routes[0u64].rpki_state == "valid"
+        assert routes[0u64].local_pref == 250u32
+
+        // Delete static ROA -> route revalidates to not-found.
+        let del_roa: http.Response = http.call(
+            http.Method.Delete,
+            "/rpki/roas",
+            "Content-Type: application/json\r\n",
+            r#"{"prefix":"203.0.113.0/24","max_len":24,"asn":65002}"#,
+        )
+        assert del_roa.status == 204u16
+        let routes_after: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(http.call(http.Method.Get, "/rib").body.as_bytes())?)?
+        assert routes_after[0u64].rpki_state == "not-found"
+    }
+}
+
+test "BMP v3 wire encoders produce valid headers for all message types" {
+    let meta: BmpPeerMeta = BmpPeerMeta {
+        peer_ip: parse_ipv4("10.0.0.2")?,
+        peer_as: 65002u32,
+        peer_bgp_id: parse_ipv4("2.2.2.2")?,
+    }
+    let b_init: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bmp_initiation("bloodybgp", "BloodyBGP 0.1.0", mut b_init)
+    assert decode_bmp_header(b_init.view_of()) == .Ok((3u8, b_init.len().to_u32(), BMP_TYPE_INITIATION))
+
+    let b_term: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bmp_termination(0u16, mut b_term)
+    assert decode_bmp_header(b_term.view_of()) == .Ok((3u8, b_term.len().to_u32(), BMP_TYPE_TERMINATION))
+
+    let b_up: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bmp_peer_up(
+        meta,
+        parse_ipv4("10.0.0.1")?,
+        1790u16,
+        1790u16,
+        OpenMessage.new(65001u32, 90u16, parse_ipv4("1.1.1.1")?),
+        OpenMessage.new(65002u32, 90u16, parse_ipv4("2.2.2.2")?),
+        1500u64,
+        mut b_up,
+    )
+    assert decode_bmp_header(b_up.view_of()) == .Ok((3u8, b_up.len().to_u32(), BMP_TYPE_PEER_UP))
+
+    let b_dn: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bmp_peer_down(meta, BMP_PEER_DOWN_LOCAL_NOTIF, .Some(NotificationMessage { code: ERR_CEASE, subcode: 4u8, data: [] }), 2000u64, mut b_dn)
+    assert decode_bmp_header(b_dn.view_of()) == .Ok((3u8, b_dn.len().to_u32(), BMP_TYPE_PEER_DOWN))
+
+    let b_rm: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bmp_route_monitoring(meta, true, UpdateMessage { withdrawn: [], attrs: [.Origin(.Igp)], nlri: [parse_prefix("203.0.113.0/24")?] }, WireOpts {}, 2500u64, mut b_rm)
+    assert decode_bmp_header(b_rm.view_of()) == .Ok((3u8, b_rm.len().to_u32(), BMP_TYPE_ROUTE_MONITORING))
+    assert b_rm.view_of()[7u64] == BMP_PEER_FLAG_POST_POLICY
+
+    let b_st: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bmp_stats_report(meta, 12u64, 10u64, 3000u64, mut b_st)
+    assert decode_bmp_header(b_st.view_of()) == .Ok((3u8, b_st.len().to_u32(), BMP_TYPE_STATS_REPORT))
+}
+
+test "Prometheus /metrics and declarative config atomic reload" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig {
+        peer_ip: ip_b,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: true,
+        description: "edge",
+    })
+    let _ = d.on_peer_connected(ip_b, 10u64)
+    let _ = d.on_peer_message(ip_b, .Open(OpenMessage.new(65002u32, 90u16, ip_b)), 20u64)
+    let _ = d.on_peer_message(ip_b, .Keepalive, 30u64)
+    assert d.status().established_count == 1u64
+
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
+        // Invalid reload (unknown policy) -> 400 and existing Established peer stays untouched.
+        let bad_cfg: http.Response = http.call(
+            http.Method.Post,
+            "/config/reload",
+            "Content-Type: application/json\r\n",
+            r#"{"peers":[{"peer_ip":"10.0.0.9","remote_as":65009,"import_policies":["missing"]}]}"#,
+        )
+        assert bad_cfg.status == 400u16
+        let g_still: GlobalStatus = std.json.decode<GlobalStatus>(std.bytes.to_str(http.call(http.Method.Get, "/global").body.as_bytes())?)?
+        assert g_still.peer_count == 1u64 && g_still.established_count == 1u64
+
+        // Valid inline reload: update peer 10.0.0.2 (must stay Established!), add peer 10.0.0.3, add policy & ROA.
+        let good_cfg: http.Response = http.call(
+            http.Method.Post,
+            "/config/reload",
+            "Content-Type: application/json\r\n",
+            r#"{"prefix_sets":[{"name":"ps1","v4":[{"prefix":"10.0.0.0/8","min_len":24,"max_len":24}]}],"policies":[{"name":"p1","statements":[{"name":"s1","conditions":[{"kind":"rpki","rpki":"invalid"}],"disposition":"reject"}]}],"peers":[{"peer_ip":"10.0.0.2","remote_as":65002,"description":"edge-reloaded","import_policies":["p1"]},{"peer_ip":"10.0.0.3","remote_as":65003,"description":"transit"}],"static_roas":[{"prefix":"198.51.100.0/24","max_len":24,"asn":65003}],"bmp_collectors":[{"address":"127.0.0.1","port":11019}]}"#,
+        )
+        assert good_cfg.status == 200u16
+        let sum: ReloadSummary = std.json.decode<ReloadSummary>(std.bytes.to_str(good_cfg.body.as_bytes())?)?
+        assert sum.peers_added == 1u64 && sum.peers_updated == 1u64 && sum.peers_removed == 0u64
+        assert sum.static_roas == 1u64 && sum.bmp_collectors == 1u64 && sum.reloads_total == 1u64
+
+        // Peer 10.0.0.2 remained Established with updated description!
+        let p2: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(http.call(http.Method.Get, "/peers/10.0.0.2").body.as_bytes())?)?
+        assert p2.state == "established"
+        assert p2.description == "edge-reloaded"
+
+        // GET /config round-trip.
+        let exported: DaemonConfig = std.json.decode<DaemonConfig>(std.bytes.to_str(http.call(http.Method.Get, "/config").body.as_bytes())?)?
+        assert exported.peers.len() == 2u64 && exported.static_roas.len() == 1u64
+
+        // GET /metrics exposes Prometheus text format.
+        let m_res: http.Response = http.call(http.Method.Get, "/metrics")
+        assert m_res.status == 200u16
+        let metrics: str = std.bytes.to_str(m_res.body.as_bytes())?
+        assert metrics.contains("bloodybgp_peers_total 2")
+        assert metrics.contains("bloodybgp_peers_established 1")
+        assert metrics.contains("bloodybgp_rpki_roas{family=\"ipv4\"} 1")
+        assert metrics.contains("bloodybgp_bmp_collectors_total 1")
+        assert metrics.contains("bloodybgp_config_reloads_total 1")
+    }
+}
+
+test "live loopback RTR v1 sync loads VRPs and validates RIB routes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        d.inject_route(Path {
+            prefix: parse_prefix("203.0.113.0/24")?,
+            peer_ip: parse_ipv4("10.0.0.2")?,
+            peer_bgp_id: parse_ipv4("10.0.0.2")?,
+            is_ibgp: false,
+            origin: .Igp,
+            as_path: [AsPathSegment { is_set: false, asns: [65002u32] }],
+            next_hop: parse_ipv4("10.0.0.2")?,
+            med: .None,
+            local_pref: 100u32,
+            communities: [],
+            received_at_ms: 0u64,
+        })
+        assert d.add_rtr_server(AddRtrRequest { address: "127.0.0.1", port }) is .Ok(_)
+
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+        defer release_daemon_store(move store)
+        let cancel_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+
+        scope {
+            let rtr_task = fork {
+                run_rtr_worker(store.share(), cancel_src.share(), 15i64)
+            }
+            defer std.tasks.Task.cancel(move rtr_task)
+            defer cancel_src.cancel()
+            // Mock RTR v1 server: wait for ResetQuery, send CacheResponse + IPv4 VRP + EndOfData.
+            let conn: std.os.Fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move conn)
+            let qbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            let _ = try std.sys.Net.recv_upto(conn, mut qbuf, 64u64)
+            assert decode_rtr_pdu(qbuf.view_of()) is .Pdu { pdu: .ResetQuery, .. }
+
+            let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rtr_pdu(1u8, .CacheResponse { session_id: 99u16 }, mut resp)
+            encode_rtr_pdu(1u8, .Ipv4Prefix { announce: true, prefix_len: 24u8, max_len: 24u8, addr: parse_ipv4("203.0.113.0")?, asn: 65002u32 }, mut resp)
+            encode_rtr_pdu(1u8, .EndOfData { session_id: 99u16, serial: 12u32, refresh: 3600u32, retry: 600u32, expire: 7200u32 }, mut resp)
+            std.sys.Net.send(conn, resp.view_of())?
+
+            // Poll briefly until worker applies EndOfData and revalidates RIB.
+            let synced: bool = false
+            for _ in 0u64..100u64 {
+                synced = std.sync.Shared.with_mutex(store, { st =>
+                    st.roas.v4.len() == 1u64 && st.rtr_servers[0u64].state == "established"
+                })
+                if synced { break }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+            assert synced
+            let valid_state: Option<RpkiState> = std.sync.Shared.with_mutex(store, { st =>
+                match st.rib.best_path(parse_prefix("203.0.113.0/24")?) {
+                    .Some(p) => .Some(p.rpki_state),
+                    .None => .None,
+                }
+            })
+            assert valid_state == .Some(.Valid)
+            cancel_src.cancel()
+        }
+    }
+}
+
+test "live loopback BMP collector receives Initiation and PeerUp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        let peer_ip: u32 = parse_ipv4("10.0.0.2")?
+        assert d.add_peer(PeerConfig {
+            peer_ip,
+            peer_port: 1790u16,
+            remote_as: 65002u32,
+            hold_time: 90u16,
+            passive: true,
+            description: "bmp-peer",
+        })
+        let _ = d.on_peer_connected(peer_ip, 10u64)
+        let _ = d.on_peer_message(peer_ip, .Open(OpenMessage.new(65002u32, 90u16, peer_ip)), 20u64)
+        let _ = d.on_peer_message(peer_ip, .Keepalive, 30u64)
+        assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port }) is .Ok(_)
+
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+        defer release_daemon_store(move store)
+        let cancel_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+
+        scope {
+            let bmp_task = fork {
+                run_bmp_worker(store.share(), cancel_src.share(), 15i64)
+            }
+            defer std.tasks.Task.cancel(move bmp_task)
+            defer cancel_src.cancel()
+            let conn: std.os.Fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move conn)
+            let _ = try std.sys.Net.set_nonblocking(conn, true)
+
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+            let saw_init: bool = false
+            let saw_peer_up: bool = false
+            for _ in 0u64..100u64 {
+                let _ = try std.sys.Net.recv_upto(conn, mut rx, 1024u64)
+                loop {
+                    match decode_bmp_header(rx.view_of()) {
+                        .Ok((_, total_len, msg_type)) => {
+                            if rx.len() < total_len.to_u64() { break }
+                            if msg_type == BMP_TYPE_INITIATION { saw_init = true }
+                            if msg_type == BMP_TYPE_PEER_UP { saw_peer_up = true }
+                            rx.consume(total_len.to_u64())
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                if saw_init && saw_peer_up { break }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+            assert saw_init
+            assert saw_peer_up
+            cancel_src.cancel()
+        }
+    }
+}
+
+test "bldctl CLI: rpki, bmp, metrics, and config commands" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/rpki/roas" },
+            200u16,
+            r#"[{"prefix":"203.0.113.0/24","max_len":24,"asn":65002,"source":"static"}]"#,
+        ),
+    )
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/rpki/validate" },
+            200u16,
+            r#"{"prefix":"203.0.113.0/24","asn":65002,"state":"valid"}"#,
+        ),
+    )
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/bmp" },
+            200u16,
+            r#"[{"address":"127.0.0.1","port":11019,"connected":true,"messages_sent":4,"queued":0,"last_error":""}]"#,
+        ),
+    )
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/metrics" },
+            200u16,
+            "bloodybgp_peers_total 1\n",
+        ),
+    )
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/config/reload" },
+            200u16,
+            r#"{"peers_added":1,"peers_updated":0,"peers_removed":0,"prefix_sets":1,"policies":1,"static_roas":1,"rtr_servers":0,"bmp_collectors":0,"reloads_total":2}"#,
+        ),
+    )
+
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, http.Client.Stub(move cfg) } {
+        assert run_bldctl(["rpki", "roa"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl(["rpki", "validate", "203.0.113.0/24", "65002"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl(["bmp"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl(["metrics"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl(["config", "reload"], "http://127.0.0.1:8080") == 0u8
+
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("203.0.113.0/24")
+        assert out.contains("AS65002: valid")
+        assert out.contains("127.0.0.1:11019")
+        assert out.contains("bloodybgp_peers_total 1")
+        assert out.contains("reloaded (#2): peers +1/~0/-0")
+    }
+}

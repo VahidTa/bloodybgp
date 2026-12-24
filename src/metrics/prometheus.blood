@@ -1,0 +1,130 @@
+/// Prometheus 0.0.4 text exposition renderer for `GET /metrics`.
+namespace bloodybgp
+
+fn prom_line(mut out: str, line: str) {
+    out.push(line)
+    out.push("\n")
+}
+
+/// Render current daemon, peer, RIB, RPKI/RTR, BMP, and config-reload metrics in Prometheus text format.
+pub fn render_prometheus_metrics(d: DaemonState) -> str {
+    let out: str = std.text.with_capacity(2048u64)
+    let rid: str = format_ipv4(d.local.router_id)
+    let est: u64 = 0u64
+    for p in d.peers {
+        if p.fsm.state is .Established {
+            est += 1u64
+        }
+    }
+
+    prom_line(mut out, "# HELP bloodybgp_info BloodyBGP daemon metadata.")
+    prom_line(mut out, "# TYPE bloodybgp_info gauge")
+    prom_line(mut out, "bloodybgp_info{local_as=\"${d.local.local_as}\",router_id=\"$rid\",version=\"0.1.0\"} 1")
+
+    prom_line(mut out, "# HELP bloodybgp_peers_total Total configured BGP peers.")
+    prom_line(mut out, "# TYPE bloodybgp_peers_total gauge")
+    prom_line(mut out, "bloodybgp_peers_total ${d.peers.len()}")
+
+    prom_line(mut out, "# HELP bloodybgp_peers_established Established BGP peers.")
+    prom_line(mut out, "# TYPE bloodybgp_peers_established gauge")
+    prom_line(mut out, "bloodybgp_peers_established $est")
+
+    prom_line(mut out, "# HELP bloodybgp_peer_up Whether a peer session is in Established state (1=up, 0=down).")
+    prom_line(mut out, "# TYPE bloodybgp_peer_up gauge")
+    prom_line(mut out, "# HELP bloodybgp_peer_messages_in_total Total BGP messages received from peer.")
+    prom_line(mut out, "# TYPE bloodybgp_peer_messages_in_total counter")
+    prom_line(mut out, "# HELP bloodybgp_peer_messages_out_total Total BGP messages sent to peer.")
+    prom_line(mut out, "# TYPE bloodybgp_peer_messages_out_total counter")
+    prom_line(mut out, "# HELP bloodybgp_peer_prefixes Live Adj-RIB-In prefixes learned from peer.")
+    prom_line(mut out, "# TYPE bloodybgp_peer_prefixes gauge")
+    for p in d.peers {
+        let pip_s: str = format_ipv4(p.config.peer_ip)
+        let ras: u32 = p.config.remote_as
+        let up: u8 = if p.fsm.state is .Established { 1u8 } else { 0u8 }
+        prom_line(mut out, "bloodybgp_peer_up{peer=\"$pip_s\",remote_as=\"$ras\"} $up")
+        prom_line(mut out, "bloodybgp_peer_messages_in_total{peer=\"$pip_s\",remote_as=\"$ras\"} ${p.fsm.msg_in}")
+        prom_line(mut out, "bloodybgp_peer_messages_out_total{peer=\"$pip_s\",remote_as=\"$ras\"} ${p.fsm.msg_out}")
+        let p4: u64 = d.rib.adj_rib_in_v4(p.config.peer_ip).len()
+        let p6: u64 = d.rib.adj_rib_in_v6(p.config.peer_ip).len()
+        prom_line(mut out, "bloodybgp_peer_prefixes{peer=\"$pip_s\",family=\"ipv4\"} $p4")
+        prom_line(mut out, "bloodybgp_peer_prefixes{peer=\"$pip_s\",family=\"ipv6\"} $p6")
+    }
+
+    prom_line(mut out, "# HELP bloodybgp_rib_prefixes Loc-RIB unique prefixes.")
+    prom_line(mut out, "# TYPE bloodybgp_rib_prefixes gauge")
+    prom_line(mut out, "bloodybgp_rib_prefixes{family=\"ipv4\"} ${d.rib.prefix_count()}")
+    prom_line(mut out, "bloodybgp_rib_prefixes{family=\"ipv6\"} ${d.rib.v6_prefix_count()}")
+
+    prom_line(mut out, "# HELP bloodybgp_rib_paths Total Adj-RIB-In paths.")
+    prom_line(mut out, "# TYPE bloodybgp_rib_paths gauge")
+    prom_line(mut out, "bloodybgp_rib_paths{family=\"ipv4\"} ${d.rib.path_count()}")
+    prom_line(mut out, "bloodybgp_rib_paths{family=\"ipv6\"} ${d.rib.v6_path_count()}")
+
+    prom_line(mut out, "# HELP bloodybgp_rpki_roas Loaded RPKI ROA/VRP entries.")
+    prom_line(mut out, "# TYPE bloodybgp_rpki_roas gauge")
+    prom_line(mut out, "bloodybgp_rpki_roas{family=\"ipv4\"} ${d.roas.v4.len()}")
+    prom_line(mut out, "bloodybgp_rpki_roas{family=\"ipv6\"} ${d.roas.v6.len()}")
+
+    let v4_valid: u64 = 0u64
+    let v4_invalid: u64 = 0u64
+    let v4_not_found: u64 = 0u64
+    for rp in d.rib.loc_rib() {
+        match rp.rpki_state {
+            .Valid => v4_valid += 1u64,
+            .Invalid => v4_invalid += 1u64,
+            .NotFound => v4_not_found += 1u64,
+        }
+    }
+    let v6_valid: u64 = 0u64
+    let v6_invalid: u64 = 0u64
+    let v6_not_found: u64 = 0u64
+    for rp6 in d.rib.loc_rib_v6() {
+        match rp6.rpki_state {
+            .Valid => v6_valid += 1u64,
+            .Invalid => v6_invalid += 1u64,
+            .NotFound => v6_not_found += 1u64,
+        }
+    }
+    prom_line(mut out, "# HELP bloodybgp_rpki_routes Loc-RIB routes grouped by RFC 6811 origin validation state.")
+    prom_line(mut out, "# TYPE bloodybgp_rpki_routes gauge")
+    prom_line(mut out, "bloodybgp_rpki_routes{family=\"ipv4\",state=\"valid\"} $v4_valid")
+    prom_line(mut out, "bloodybgp_rpki_routes{family=\"ipv4\",state=\"invalid\"} $v4_invalid")
+    prom_line(mut out, "bloodybgp_rpki_routes{family=\"ipv4\",state=\"not-found\"} $v4_not_found")
+    prom_line(mut out, "bloodybgp_rpki_routes{family=\"ipv6\",state=\"valid\"} $v6_valid")
+    prom_line(mut out, "bloodybgp_rpki_routes{family=\"ipv6\",state=\"invalid\"} $v6_invalid")
+    prom_line(mut out, "bloodybgp_rpki_routes{family=\"ipv6\",state=\"not-found\"} $v6_not_found")
+
+    prom_line(mut out, "# HELP bloodybgp_rtr_servers_total Total configured RPKI/RTR cache servers.")
+    prom_line(mut out, "# TYPE bloodybgp_rtr_servers_total gauge")
+    prom_line(mut out, "bloodybgp_rtr_servers_total ${d.rtr_servers.len()}")
+    prom_line(mut out, "# HELP bloodybgp_rtr_server_connected Whether the RTR server session is established.")
+    prom_line(mut out, "# TYPE bloodybgp_rtr_server_connected gauge")
+    prom_line(mut out, "# HELP bloodybgp_rtr_serial Latest RTR serial number received from cache.")
+    prom_line(mut out, "# TYPE bloodybgp_rtr_serial gauge")
+    for rs in d.rtr_servers {
+        let addr_label: str = "${rs.address}:${rs.port}"
+        let up: u8 = if rs.state == "established" { 1u8 } else { 0u8 }
+        prom_line(mut out, "bloodybgp_rtr_server_connected{address=\"$addr_label\"} $up")
+        prom_line(mut out, "bloodybgp_rtr_serial{address=\"$addr_label\"} ${rs.session.serial}")
+    }
+
+    prom_line(mut out, "# HELP bloodybgp_bmp_collectors_total Total configured BMP collectors.")
+    prom_line(mut out, "# TYPE bloodybgp_bmp_collectors_total gauge")
+    prom_line(mut out, "bloodybgp_bmp_collectors_total ${d.bmp_collectors.len()}")
+    prom_line(mut out, "# HELP bloodybgp_bmp_collector_connected Whether the BMP collector TCP session is connected.")
+    prom_line(mut out, "# TYPE bloodybgp_bmp_collector_connected gauge")
+    prom_line(mut out, "# HELP bloodybgp_bmp_messages_sent_total Total BMP messages sent to collector.")
+    prom_line(mut out, "# TYPE bloodybgp_bmp_messages_sent_total counter")
+    for bc in d.bmp_collectors {
+        let addr_label: str = "${bc.address}:${bc.port}"
+        let up: u8 = if bc.connected { 1u8 } else { 0u8 }
+        prom_line(mut out, "bloodybgp_bmp_collector_connected{address=\"$addr_label\"} $up")
+        prom_line(mut out, "bloodybgp_bmp_messages_sent_total{address=\"$addr_label\"} ${bc.messages_sent}")
+    }
+
+    prom_line(mut out, "# HELP bloodybgp_config_reloads_total Total successful declarative config reloads.")
+    prom_line(mut out, "# TYPE bloodybgp_config_reloads_total counter")
+    prom_line(mut out, "bloodybgp_config_reloads_total ${d.config_reloads}")
+
+    out
+}

@@ -1,0 +1,349 @@
+/// RPKI Route Origin Authorization (ROA) table and RFC 6811 origin validation.
+namespace bloodybgp
+
+/// RFC 6811 route origin validation state.
+@derive(Copy, Eq, Show)
+pub enum RpkiState {
+    NotFound,
+    Valid,
+    Invalid,
+}
+
+pub fn RpkiState.to_name(s: RpkiState) -> str {
+    match s {
+        .NotFound => "not-found",
+        .Valid => "valid",
+        .Invalid => "invalid",
+    }
+}
+
+/// One-letter GoBGP-style marker (`N`, `V`, `I`).
+pub fn RpkiState.marker(s: RpkiState) -> str {
+    match s {
+        .NotFound => "N",
+        .Valid => "V",
+        .Invalid => "I",
+    }
+}
+
+pub fn parse_rpki_state(s: str) -> RpkiState fails { std.Malformed } {
+    if s == "valid" {
+        .Valid
+    } else if s == "invalid" {
+        .Invalid
+    } else if s == "not-found" || s == "notfound" || s == "not_found" {
+        .NotFound
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+/// ROA learned from static configuration.
+pub const ROA_SOURCE_STATIC: u8 = 0u8;
+/// ROA learned from an RPKI-to-Router (RFC 8210) cache.
+pub const ROA_SOURCE_RTR: u8 = 1u8;
+
+/// IPv4 Validated ROA Payload (VRP).
+@derive(Copy, Eq, Show)
+pub struct RoaV4 {
+    pub prefix: Prefix,
+    pub max_len: u8,
+    pub asn: u32,
+    pub source: u8 = ROA_SOURCE_STATIC,
+}
+
+/// IPv6 Validated ROA Payload (VRP).
+@derive(Copy, Eq, Show)
+pub struct RoaV6 {
+    pub prefix: Ipv6Prefix,
+    pub max_len: u8,
+    pub asn: u32,
+    pub source: u8 = ROA_SOURCE_STATIC,
+}
+
+/// Dual-stack VRP table kept sorted by `(prefix, asn, max_len, source)` for
+/// `O(len × log n)` covering-ROA lookups.
+@derive(Eq, Show)
+pub struct RoaTable {
+    pub v4: Vec<RoaV4>,
+    pub v6: Vec<RoaV6>,
+}
+
+pub fn RoaTable.new() -> RoaTable {
+    RoaTable { v4: [], v6: [] }
+}
+
+pub fn RoaTable.len(t: RoaTable) -> u64 {
+    t.v4.len() + t.v6.len()
+}
+
+pub fn RoaTable.is_empty(t: RoaTable) -> bool {
+    t.v4.is_empty() && t.v6.is_empty()
+}
+
+pub fn RoaTable.count_source(t: RoaTable, source: u8) -> u64 {
+    let n: u64 = 0u64
+    for r in t.v4 {
+        if r.source == source { n += 1u64 }
+    }
+    for r in t.v6 {
+        if r.source == source { n += 1u64 }
+    }
+    n
+}
+
+fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+fn roa_v4_cmp(a: RoaV4, b: RoaV4) -> Ordering {
+    let k: Ordering = cmp_u64(a.prefix.to_key(), b.prefix.to_key())
+    if !(k is .Equal) { return k }
+    let s: Ordering = cmp_u64(a.asn.to_u64(), b.asn.to_u64())
+    if !(s is .Equal) { return s }
+    let m: Ordering = cmp_u64(a.max_len.to_u64(), b.max_len.to_u64())
+    if !(m is .Equal) { return m }
+    cmp_u64(a.source.to_u64(), b.source.to_u64())
+}
+
+fn v6_prefix_cmp(a: Ipv6Prefix, b: Ipv6Prefix) -> Ordering {
+    let h: Ordering = cmp_u64(a.addr.hi, b.addr.hi)
+    if !(h is .Equal) { return h }
+    let l: Ordering = cmp_u64(a.addr.lo, b.addr.lo)
+    if !(l is .Equal) { return l }
+    cmp_u64(a.len.to_u64(), b.len.to_u64())
+}
+
+fn roa_v6_cmp(a: RoaV6, b: RoaV6) -> Ordering {
+    let k: Ordering = v6_prefix_cmp(a.prefix, b.prefix)
+    if !(k is .Equal) { return k }
+    let s: Ordering = cmp_u64(a.asn.to_u64(), b.asn.to_u64())
+    if !(s is .Equal) { return s }
+    let m: Ordering = cmp_u64(a.max_len.to_u64(), b.max_len.to_u64())
+    if !(m is .Equal) { return m }
+    cmp_u64(a.source.to_u64(), b.source.to_u64())
+}
+
+/// First index whose prefix key is `>= key`.
+fn lower_bound_v4(v: Vec<RoaV4>, key: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if v[mid].prefix.to_key() < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn lower_bound_v6(v: Vec<RoaV6>, key: Ipv6Prefix) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if v6_prefix_cmp(v[mid].prefix, key) is .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Apply an IPv4 batch: remove `withdraw` entries, add `announce` entries, keep the table sorted and unique.
+pub fn RoaTable.apply_v4(mut t: RoaTable, announce: Vec<RoaV4>, withdraw: Vec<RoaV4>) {
+    if !withdraw.is_empty() {
+        let drop: Vec<bool> = Vec.with_capacity<bool>(t.v4.len())
+        for _ in 0u64..t.v4.len() {
+            drop.push(false)
+        }
+        for w in withdraw {
+            let i: u64 = lower_bound_v4(t.v4, w.prefix.to_key())
+            while i < t.v4.len() && t.v4[i].prefix == w.prefix {
+                if t.v4[i] == w {
+                    drop[i] = true
+                }
+                i += 1u64
+            }
+        }
+        let kept: Vec<RoaV4> = Vec.with_capacity<RoaV4>(t.v4.len())
+        for i in 0u64..t.v4.len() {
+            if !drop[i] {
+                kept.push(t.v4[i])
+            }
+        }
+        t.v4 = kept
+    }
+    if !announce.is_empty() {
+        for a in announce {
+            t.v4.push(a)
+        }
+        t.v4.sort_by { a, b => roa_v4_cmp(a, b) }
+        let uniq: Vec<RoaV4> = Vec.with_capacity<RoaV4>(t.v4.len())
+        for i in 0u64..t.v4.len() {
+            if i == 0u64 || t.v4[i] != t.v4[i - 1u64] {
+                uniq.push(t.v4[i])
+            }
+        }
+        t.v4 = uniq
+    }
+}
+
+/// Apply an IPv6 batch: remove `withdraw` entries, add `announce` entries, keep the table sorted and unique.
+pub fn RoaTable.apply_v6(mut t: RoaTable, announce: Vec<RoaV6>, withdraw: Vec<RoaV6>) {
+    if !withdraw.is_empty() {
+        let drop: Vec<bool> = Vec.with_capacity<bool>(t.v6.len())
+        for _ in 0u64..t.v6.len() {
+            drop.push(false)
+        }
+        for w in withdraw {
+            let i: u64 = lower_bound_v6(t.v6, w.prefix)
+            while i < t.v6.len() && t.v6[i].prefix == w.prefix {
+                if t.v6[i] == w {
+                    drop[i] = true
+                }
+                i += 1u64
+            }
+        }
+        let kept: Vec<RoaV6> = Vec.with_capacity<RoaV6>(t.v6.len())
+        for i in 0u64..t.v6.len() {
+            if !drop[i] {
+                kept.push(t.v6[i])
+            }
+        }
+        t.v6 = kept
+    }
+    if !announce.is_empty() {
+        for a in announce {
+            t.v6.push(a)
+        }
+        t.v6.sort_by { a, b => roa_v6_cmp(a, b) }
+        let uniq: Vec<RoaV6> = Vec.with_capacity<RoaV6>(t.v6.len())
+        for i in 0u64..t.v6.len() {
+            if i == 0u64 || t.v6[i] != t.v6[i - 1u64] {
+                uniq.push(t.v6[i])
+            }
+        }
+        t.v6 = uniq
+    }
+}
+
+/// Drop every ROA learned from `source`.
+pub fn RoaTable.clear_source(mut t: RoaTable, source: u8) {
+    let k4: Vec<RoaV4> = Vec.with_capacity<RoaV4>(t.v4.len())
+    for r in t.v4 {
+        if r.source != source { k4.push(r) }
+    }
+    t.v4 = k4
+    let k6: Vec<RoaV6> = Vec.with_capacity<RoaV6>(t.v6.len())
+    for r in t.v6 {
+        if r.source != source { k6.push(r) }
+    }
+    t.v6 = k6
+}
+
+/// RFC 6811 validation of an IPv4 route originated by `origin` (`None` = AS_SET / unknown origin).
+pub fn RoaTable.validate_v4(t: RoaTable, p: Prefix, origin: Option<u32>) -> RpkiState {
+    if t.v4.is_empty() {
+        return .NotFound
+    }
+    let covered: bool = false
+    for l in 0u8..=p.len {
+        let key: u64 = (mask_ipv4(p.addr, l).to_u64() << 8u64) | l.to_u64()
+        let i: u64 = lower_bound_v4(t.v4, key)
+        while i < t.v4.len() && t.v4[i].prefix.to_key() == key {
+            covered = true
+            if origin is .Some(o) {
+                if t.v4[i].asn == o && o != 0u32 && p.len <= t.v4[i].max_len {
+                    return .Valid
+                }
+            }
+            i += 1u64
+        }
+    }
+    if covered { .Invalid } else { .NotFound }
+}
+
+/// RFC 6811 validation of an IPv6 route originated by `origin` (`None` = AS_SET / unknown origin).
+pub fn RoaTable.validate_v6(t: RoaTable, p: Ipv6Prefix, origin: Option<u32>) -> RpkiState {
+    if t.v6.is_empty() {
+        return .NotFound
+    }
+    let covered: bool = false
+    for l in 0u8..=p.len {
+        let key: Ipv6Prefix = Ipv6Prefix { addr: mask_ipv6(p.addr, l), len: l }
+        let i: u64 = lower_bound_v6(t.v6, key)
+        while i < t.v6.len() && t.v6[i].prefix == key {
+            covered = true
+            if origin is .Some(o) {
+                if t.v6[i].asn == o && o != 0u32 && p.len <= t.v6[i].max_len {
+                    return .Valid
+                }
+            }
+            i += 1u64
+        }
+    }
+    if covered { .Invalid } else { .NotFound }
+}
+
+/// Origin AS of an AS_PATH per RFC 6811 §2: the rightmost AS of a trailing AS_SEQUENCE.
+/// An empty path is locally originated (`local_as`); a trailing AS_SET yields `None`.
+pub fn as_path_origin(segs: Vec<AsPathSegment>, local_as: u32) -> Option<u32> {
+    if segs.is_empty() {
+        return .Some(local_as)
+    }
+    let last: AsPathSegment = segs[segs.len() - 1u64]
+    if last.is_set || last.asns.is_empty() {
+        return .None
+    }
+    .Some(last.asns[last.asns.len() - 1u64])
+}
+
+/// JSON view of a VRP used by the control API and config file.
+@derive(std.Json, Eq, Show)
+pub struct RoaDto {
+    pub prefix: str,
+    pub max_len: Option<u8> = .None,
+    pub asn: u32,
+    pub source: str = "static",
+}
+
+pub fn roa_v4_to_dto(r: RoaV4) -> RoaDto {
+    RoaDto {
+        prefix: r.prefix.to_cidr(),
+        max_len: .Some(r.max_len),
+        asn: r.asn,
+        source: if r.source == ROA_SOURCE_RTR { "rtr" } else { "static" },
+    }
+}
+
+pub fn roa_v6_to_dto(r: RoaV6) -> RoaDto {
+    RoaDto {
+        prefix: r.prefix.to_cidr(),
+        max_len: .Some(r.max_len),
+        asn: r.asn,
+        source: if r.source == ROA_SOURCE_RTR { "rtr" } else { "static" },
+    }
+}
+
+/// Parse a static ROA DTO into either an IPv4 or IPv6 VRP.
+pub fn dto_to_roa(dto: RoaDto) -> (Option<RoaV4>, Option<RoaV6>) fails { std.Malformed } {
+    if dto.prefix.contains(":") {
+        let p: Ipv6Prefix = parse_ipv6_prefix(dto.prefix)?
+        let ml: u8 = dto.max_len ?? p.len
+        if ml < p.len || ml > 128u8 {
+            fail std.Malformed { at: 0u64 }
+        }
+        (.None, .Some(RoaV6 { prefix: p, max_len: ml, asn: dto.asn, source: ROA_SOURCE_STATIC }))
+    } else {
+        let p: Prefix = parse_prefix(dto.prefix)?
+        let ml: u8 = dto.max_len ?? p.len
+        if ml < p.len || ml > 32u8 {
+            fail std.Malformed { at: 0u64 }
+        }
+        (.Some(RoaV4 { prefix: p, max_len: ml, asn: dto.asn, source: ROA_SOURCE_STATIC }), .None)
+    }
+}

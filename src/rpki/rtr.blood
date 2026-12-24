@@ -1,0 +1,387 @@
+/// RPKI-to-Router protocol (RFC 8210, version 1 with RFC 6810 version 0 fallback):
+/// PDU codec and a pure, socket-free client session state machine.
+namespace bloodybgp
+
+pub const RTR_PDU_SERIAL_NOTIFY: u8 = 0u8;
+pub const RTR_PDU_SERIAL_QUERY: u8 = 1u8;
+pub const RTR_PDU_RESET_QUERY: u8 = 2u8;
+pub const RTR_PDU_CACHE_RESPONSE: u8 = 3u8;
+pub const RTR_PDU_IPV4_PREFIX: u8 = 4u8;
+pub const RTR_PDU_IPV6_PREFIX: u8 = 6u8;
+pub const RTR_PDU_END_OF_DATA: u8 = 7u8;
+pub const RTR_PDU_CACHE_RESET: u8 = 8u8;
+pub const RTR_PDU_ROUTER_KEY: u8 = 9u8;
+pub const RTR_PDU_ERROR_REPORT: u8 = 10u8;
+pub const RTR_MAX_PDU_LEN: u64 = 65536u64;
+
+/// Decoded RPKI-to-Router PDU.
+@derive(Eq, Show)
+pub enum RtrPdu {
+    SerialNotify { session_id: u16, serial: u32 },
+    SerialQuery { session_id: u16, serial: u32 },
+    ResetQuery,
+    CacheResponse { session_id: u16 },
+    Ipv4Prefix { announce: bool, prefix_len: u8, max_len: u8, addr: u32, asn: u32 },
+    Ipv6Prefix { announce: bool, prefix_len: u8, max_len: u8, addr: Ipv6Addr, asn: u32 },
+    EndOfData { session_id: u16, serial: u32, refresh: u32, retry: u32, expire: u32 },
+    CacheReset,
+    ErrorReport { code: u16, text: str },
+    /// PDU types the router does not use (Router Key, ASPA, ...), skipped by length.
+    Ignored { pdu_type: u8 },
+}
+
+/// Result of decoding one PDU from the front of a buffer.
+@derive(Eq, Show)
+pub enum RtrDecoded {
+    Pdu { pdu: RtrPdu, version: u8, consumed: u64 },
+    Incomplete,
+    Error { reason: str },
+}
+
+fn rd_u16(raw: [u8], at: u64) -> u16 {
+    (raw[at].to_u64() << 8u64 | raw[at + 1u64].to_u64()).to_u16()
+}
+
+fn rd_u32(raw: [u8], at: u64) -> u32 {
+    ((raw[at].to_u64() << 24u64)
+        | (raw[at + 1u64].to_u64() << 16u64)
+        | (raw[at + 2u64].to_u64() << 8u64)
+        | raw[at + 3u64].to_u64()).to_u32()
+}
+
+fn rd_u64(raw: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = (v << 8u64) | raw[at + i].to_u64()
+    }
+    v
+}
+
+fn push_header(mut out: std.bytes.Bytes, version: u8, pdu_type: u8, field: u16, len: u32) {
+    out.push_byte(version)
+    out.push_byte(pdu_type)
+    out.push_u16_be(field)
+    out.push_u32_be(len)
+}
+
+/// Encode `pdu` as RTR wire bytes for protocol `version` (0 or 1).
+pub fn encode_rtr_pdu(version: u8, pdu: RtrPdu, mut out: std.bytes.Bytes) {
+    match pdu {
+        .SerialNotify { session_id, serial } => {
+            push_header(mut out, version, RTR_PDU_SERIAL_NOTIFY, session_id, 12u32)
+            out.push_u32_be(serial)
+        },
+        .SerialQuery { session_id, serial } => {
+            push_header(mut out, version, RTR_PDU_SERIAL_QUERY, session_id, 12u32)
+            out.push_u32_be(serial)
+        },
+        .ResetQuery => push_header(mut out, version, RTR_PDU_RESET_QUERY, 0u16, 8u32),
+        .CacheResponse { session_id } => push_header(mut out, version, RTR_PDU_CACHE_RESPONSE, session_id, 8u32),
+        .Ipv4Prefix { announce, prefix_len, max_len, addr, asn } => {
+            push_header(mut out, version, RTR_PDU_IPV4_PREFIX, 0u16, 20u32)
+            out.push_byte(if announce { 1u8 } else { 0u8 })
+            out.push_byte(prefix_len)
+            out.push_byte(max_len)
+            out.push_byte(0u8)
+            out.push_u32_be(addr)
+            out.push_u32_be(asn)
+        },
+        .Ipv6Prefix { announce, prefix_len, max_len, addr, asn } => {
+            push_header(mut out, version, RTR_PDU_IPV6_PREFIX, 0u16, 32u32)
+            out.push_byte(if announce { 1u8 } else { 0u8 })
+            out.push_byte(prefix_len)
+            out.push_byte(max_len)
+            out.push_byte(0u8)
+            out.push_u64_be(addr.hi)
+            out.push_u64_be(addr.lo)
+            out.push_u32_be(asn)
+        },
+        .EndOfData { session_id, serial, refresh, retry, expire } => {
+            if version == 0u8 {
+                push_header(mut out, version, RTR_PDU_END_OF_DATA, session_id, 12u32)
+                out.push_u32_be(serial)
+            } else {
+                push_header(mut out, version, RTR_PDU_END_OF_DATA, session_id, 24u32)
+                out.push_u32_be(serial)
+                out.push_u32_be(refresh)
+                out.push_u32_be(retry)
+                out.push_u32_be(expire)
+            }
+        },
+        .CacheReset => push_header(mut out, version, RTR_PDU_CACHE_RESET, 0u16, 8u32),
+        .ErrorReport { code, text } => {
+            let len: u64 = 8u64 + 4u64 + 4u64 + text.len()
+            push_header(mut out, version, RTR_PDU_ERROR_REPORT, code, len.to_u32())
+            out.push_u32_be(0u32)
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        },
+        .Ignored { .. } => (),
+    }
+}
+
+/// Decode one RTR PDU from the front of `raw`.
+pub fn decode_rtr_pdu(raw: [u8]) -> RtrDecoded {
+    if raw.len() < 8u64 {
+        return .Incomplete
+    }
+    let version: u8 = raw[0u64]
+    if version > 1u8 {
+        return .Error { reason: "unsupported RTR version $version" }
+    }
+    let pdu_type: u8 = raw[1u64]
+    let field: u16 = rd_u16(raw, 2u64)
+    let len: u64 = rd_u32(raw, 4u64).to_u64()
+    if len < 8u64 || len > RTR_MAX_PDU_LEN {
+        return .Error { reason: "bad RTR PDU length $len" }
+    }
+    if raw.len() < len {
+        return .Incomplete
+    }
+    let bad_len: str = "bad length $len for RTR PDU type $pdu_type"
+    let pdu: RtrPdu = if pdu_type == RTR_PDU_SERIAL_NOTIFY {
+        if len != 12u64 { return .Error { reason: bad_len } }
+        .SerialNotify { session_id: field, serial: rd_u32(raw, 8u64) }
+    } else if pdu_type == RTR_PDU_SERIAL_QUERY {
+        if len != 12u64 { return .Error { reason: bad_len } }
+        .SerialQuery { session_id: field, serial: rd_u32(raw, 8u64) }
+    } else if pdu_type == RTR_PDU_RESET_QUERY {
+        if len != 8u64 { return .Error { reason: bad_len } }
+        .ResetQuery
+    } else if pdu_type == RTR_PDU_CACHE_RESPONSE {
+        if len != 8u64 { return .Error { reason: bad_len } }
+        .CacheResponse { session_id: field }
+    } else if pdu_type == RTR_PDU_IPV4_PREFIX {
+        if len != 20u64 { return .Error { reason: bad_len } }
+        let plen: u8 = raw[9u64]
+        let mlen: u8 = raw[10u64]
+        if plen > 32u8 || mlen > 32u8 || mlen < plen {
+            return .Error { reason: "corrupt IPv4 prefix PDU" }
+        }
+        .Ipv4Prefix {
+            announce: (raw[8u64] & 1u8) == 1u8,
+            prefix_len: plen,
+            max_len: mlen,
+            addr: rd_u32(raw, 12u64),
+            asn: rd_u32(raw, 16u64),
+        }
+    } else if pdu_type == RTR_PDU_IPV6_PREFIX {
+        if len != 32u64 { return .Error { reason: bad_len } }
+        let plen6: u8 = raw[9u64]
+        let mlen6: u8 = raw[10u64]
+        if plen6 > 128u8 || mlen6 > 128u8 || mlen6 < plen6 {
+            return .Error { reason: "corrupt IPv6 prefix PDU" }
+        }
+        .Ipv6Prefix {
+            announce: (raw[8u64] & 1u8) == 1u8,
+            prefix_len: plen6,
+            max_len: mlen6,
+            addr: Ipv6Addr { hi: rd_u64(raw, 12u64), lo: rd_u64(raw, 20u64) },
+            asn: rd_u32(raw, 28u64),
+        }
+    } else if pdu_type == RTR_PDU_END_OF_DATA {
+        if version == 0u8 {
+            if len != 12u64 { return .Error { reason: bad_len } }
+            .EndOfData { session_id: field, serial: rd_u32(raw, 8u64), refresh: 3600u32, retry: 600u32, expire: 7200u32 }
+        } else {
+            if len != 24u64 { return .Error { reason: bad_len } }
+            .EndOfData {
+                session_id: field,
+                serial: rd_u32(raw, 8u64),
+                refresh: rd_u32(raw, 12u64),
+                retry: rd_u32(raw, 16u64),
+                expire: rd_u32(raw, 20u64),
+            }
+        }
+    } else if pdu_type == RTR_PDU_CACHE_RESET {
+        if len != 8u64 { return .Error { reason: bad_len } }
+        .CacheReset
+    } else if pdu_type == RTR_PDU_ERROR_REPORT {
+        if len < 16u64 { return .Error { reason: bad_len } }
+        let enc_len: u64 = rd_u32(raw, 8u64).to_u64()
+        let text_at: u64 = 12u64 + enc_len
+        if text_at + 4u64 > len { return .Error { reason: bad_len } }
+        let text_len: u64 = rd_u32(raw, text_at).to_u64()
+        if text_at + 4u64 + text_len > len { return .Error { reason: bad_len } }
+        let text: str = match (try std.text.from_utf8_slice(raw[(text_at + 4u64)..(text_at + 4u64 + text_len)])) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        .ErrorReport { code: field, text }
+    } else {
+        .Ignored { pdu_type }
+    }
+    .Pdu { pdu, version, consumed: len }
+}
+
+/// Side effect emitted by [[RtrSession]].
+@derive(Eq, Show)
+pub enum RtrAction {
+    /// Write these bytes to the cache.
+    Send(Vec<u8>),
+    /// Apply a completed transfer to the ROA table (`reset` drops every RTR-learned VRP first).
+    Apply { reset: bool, add_v4: Vec<RoaV4>, withdraw_v4: Vec<RoaV4>, add_v6: Vec<RoaV6>, withdraw_v6: Vec<RoaV6> },
+    /// Close the transport (and reconnect after `retry_s`).
+    Close { reason: str },
+}
+
+/// Pure RFC 8210 router-side session state. Survives reconnects so incremental
+/// Serial Queries resume from the last `serial` of the same `session_id`.
+@derive(Eq, Show)
+pub struct RtrSession {
+    pub version: u8 = 1u8,
+    pub session_id: u16 = 0u16,
+    pub serial: u32 = 0u32,
+    pub has_data: bool = false,
+    pub in_transfer: bool = false,
+    pub reset_pending: bool = false,
+    pub refresh_s: u32 = 3600u32,
+    pub retry_s: u32 = 600u32,
+    pub expire_s: u32 = 7200u32,
+    pub last_eod_ms: u64 = 0u64,
+    pub add_v4: Vec<RoaV4> = [],
+    pub withdraw_v4: Vec<RoaV4> = [],
+    pub add_v6: Vec<RoaV6> = [],
+    pub withdraw_v6: Vec<RoaV6> = [],
+    pub last_error: str = "",
+}
+
+pub fn RtrSession.new() -> RtrSession {
+    RtrSession {}
+}
+
+fn rtr_bytes(version: u8, pdu: RtrPdu) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    encode_rtr_pdu(version, pdu, mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The query to send when a transport (re)connects or the refresh timer fires.
+pub fn RtrSession.query(mut s: RtrSession) -> Vec<u8> {
+    if s.has_data {
+        rtr_bytes(s.version, .SerialQuery { session_id: s.session_id, serial: s.serial })
+    } else {
+        s.reset_pending = true
+        rtr_bytes(s.version, .ResetQuery)
+    }
+}
+
+/// Called when the transport drops mid-transfer: discard partial state.
+pub fn RtrSession.on_disconnected(mut s: RtrSession) {
+    s.in_transfer = false
+    s.add_v4.clear()
+    s.withdraw_v4.clear()
+    s.add_v6.clear()
+    s.withdraw_v6.clear()
+}
+
+/// RFC 8210 §6: the cache data expires `expire_s` after the last End of Data.
+pub fn RtrSession.is_expired(s: RtrSession, now_ms: u64) -> bool {
+    s.has_data && now_ms > s.last_eod_ms + s.expire_s.to_u64() * 1_000u64
+}
+
+/// Drive the session with one decoded PDU.
+pub fn RtrSession.on_pdu(mut s: RtrSession, pdu: RtrPdu, now_ms: u64) -> Vec<RtrAction> {
+    let out: Vec<RtrAction> = []
+    match pdu {
+        .SerialNotify { .. } => {
+            if !s.in_transfer {
+                out.push(.Send(s.query()))
+            }
+        },
+        .CacheResponse { session_id } => {
+            if s.has_data && session_id != s.session_id && !s.reset_pending {
+                // Session ID changed under us: start from scratch.
+                s.has_data = false
+                out.push(.Send(s.query()))
+                return out
+            }
+            s.session_id = session_id
+            s.in_transfer = true
+            s.add_v4.clear()
+            s.withdraw_v4.clear()
+            s.add_v6.clear()
+            s.withdraw_v6.clear()
+        },
+        .Ipv4Prefix { announce, prefix_len, max_len, addr, asn } => {
+            if s.in_transfer {
+                let roa: RoaV4 = RoaV4 {
+                    prefix: Prefix { addr: mask_ipv4(addr, prefix_len), len: prefix_len },
+                    max_len,
+                    asn,
+                    source: ROA_SOURCE_RTR,
+                }
+                if announce { s.add_v4.push(roa) } else { s.withdraw_v4.push(roa) }
+            }
+        },
+        .Ipv6Prefix { announce, prefix_len, max_len, addr, asn } => {
+            if s.in_transfer {
+                let roa6: RoaV6 = RoaV6 {
+                    prefix: Ipv6Prefix { addr: mask_ipv6(addr, prefix_len), len: prefix_len },
+                    max_len,
+                    asn,
+                    source: ROA_SOURCE_RTR,
+                }
+                if announce { s.add_v6.push(roa6) } else { s.withdraw_v6.push(roa6) }
+            }
+        },
+        .EndOfData { session_id, serial, refresh, retry, expire } => {
+            if !s.in_transfer {
+                return out
+            }
+            s.in_transfer = false
+            s.session_id = session_id
+            s.serial = serial
+            s.has_data = true
+            s.refresh_s = if refresh == 0u32 { 3600u32 } else { refresh }
+            s.retry_s = if retry == 0u32 { 600u32 } else { retry }
+            s.expire_s = if expire == 0u32 { 7200u32 } else { expire }
+            s.last_eod_ms = now_ms
+            let reset: bool = s.reset_pending
+            s.reset_pending = false
+            out.push(.Apply {
+                reset,
+                add_v4: std.mem.take(mut s.add_v4),
+                withdraw_v4: std.mem.take(mut s.withdraw_v4),
+                add_v6: std.mem.take(mut s.add_v6),
+                withdraw_v6: std.mem.take(mut s.withdraw_v6),
+            })
+        },
+        .CacheReset => {
+            s.has_data = false
+            s.in_transfer = false
+            out.push(.Send(s.query()))
+        },
+        .ErrorReport { code, text } => {
+            if code == 4u16 && s.version == 1u8 {
+                s.version = 0u8
+            }
+            s.last_error = "cache error $code: $text"
+            s.on_disconnected()
+            out.push(.Close { reason: s.last_error.clone() })
+        },
+        .SerialQuery { .. } | .ResetQuery => {
+            s.last_error = "unexpected router-only PDU from cache"
+            out.push(.Close { reason: s.last_error.clone() })
+        },
+        .Ignored { .. } => (),
+    }
+    out
+}
+
+/// Live status of one configured RTR cache server.
+@derive(std.Json, Eq, Show)
+pub struct RtrStatus {
+    pub address: str,
+    pub port: u16,
+    pub state: str = "idle",
+    pub version: u8 = 1u8,
+    pub session_id: u16 = 0u16,
+    pub serial: u32 = 0u32,
+    pub refresh_s: u32 = 3600u32,
+    pub roas_v4: u64 = 0u64,
+    pub roas_v6: u64 = 0u64,
+    pub transfers: u64 = 0u64,
+    pub last_update_ms: u64 = 0u64,
+    pub last_error: str = "",
+}

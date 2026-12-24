@@ -306,7 +306,7 @@ test "HTTP control API: policy CRUD, peer assignment, error codes, and ROUTE-REF
     daemon.peers[pi].fsm.supports_ipv6 = true
 
     let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move daemon)
-    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
         // Invalid prefix-set range -> 400
         assert http.call(
             http.Method.Post,

@@ -24,6 +24,7 @@ pub struct Path {
     pub stale: bool = false,
     pub ext_communities: Vec<ExtCommunity> = [],
     pub large_communities: Vec<LargeCommunity> = [],
+    pub rpki_state: RpkiState = .NotFound,
 }
 
 /// A single received or locally injected BGP IPv6 unicast path entry (RFC 4760).
@@ -47,6 +48,7 @@ pub struct Ipv6Path {
     pub stale: bool = false,
     pub ext_communities: Vec<ExtCommunity> = [],
     pub large_communities: Vec<LargeCommunity> = [],
+    pub rpki_state: RpkiState = .NotFound,
 }
 
 /// Result of applying an IPv6 UPDATE delta to a [[RibTable]].
@@ -692,9 +694,31 @@ pub fn RibTable.all_paths(t: RibTable) -> Vec<Path> {
     out
 }
 
-/// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456)
-/// and an optional compiled import policy chain.
-pub fn RibTable.apply_update_with_policy(
+/// Re-evaluate RPKI origin validation state (RFC 6811) for every IPv4 and IPv6 path in the RIB.
+pub fn RibTable.revalidate_rpki(mut t: RibTable, roas: RoaTable, local_as: u32) {
+    let n4: u64 = t.entries.len()
+    for idx in 0u64..n4 {
+        t.entries.with_value_mut(idx) { mut ps =>
+            for i in 0u64..ps.len() {
+                let origin: Option<u32> = as_path_origin(ps[i].as_path, local_as)
+                ps[i].rpki_state = roas.validate_v4(ps[i].prefix, origin)
+            }
+        }
+    }
+    let n6: u64 = t.v6_entries.len()
+    for idx in 0u64..n6 {
+        t.v6_entries.with_value_mut(idx) { mut ps =>
+            for i in 0u64..ps.len() {
+                let origin: Option<u32> = as_path_origin(ps[i].as_path, local_as)
+                ps[i].rpki_state = roas.validate_v6(ps[i].prefix, origin)
+            }
+        }
+    }
+}
+
+/// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456),
+/// an optional compiled import policy chain, and optional RPKI origin validation.
+pub fn RibTable.apply_update_with_policy_rpki(
     mut t: RibTable,
     local_as: u32,
     local_router_id: u32,
@@ -706,6 +730,7 @@ pub fn RibTable.apply_update_with_policy(
     now_ms: u64,
     upd: UpdateMessage,
     import_policy: Option<CompiledPolicyChain>,
+    roas: Option<RoaTable>,
 ) -> UpdateDelta {
     let advertised: Vec<Path> = []
     let withdrawn: Vec<Prefix> = []
@@ -807,6 +832,10 @@ pub fn RibTable.apply_update_with_policy(
             stale: false,
             ext_communities: ext_communities.clone(),
             large_communities: large_communities.clone(),
+            rpki_state: match roas {
+                .Some(table) => table.validate_v4(pfx, as_path_origin(as_path, local_as)),
+                .None => .NotFound,
+            },
         }
         if import_policy is .Some(chain) {
             let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut p, peer_ip)
@@ -838,6 +867,36 @@ pub fn RibTable.apply_update_with_policy(
     }
 
     UpdateDelta { advertised, withdrawn }
+}
+
+/// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456)
+/// and an optional compiled import policy chain.
+pub fn RibTable.apply_update_with_policy(
+    mut t: RibTable,
+    local_as: u32,
+    local_router_id: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_bgp_id: u32,
+    is_ibgp: bool,
+    from_rr_client: bool,
+    now_ms: u64,
+    upd: UpdateMessage,
+    import_policy: Option<CompiledPolicyChain>,
+) -> UpdateDelta {
+    t.apply_update_with_policy_rpki(
+        local_as,
+        local_router_id,
+        cluster_id,
+        peer_ip,
+        peer_bgp_id,
+        is_ibgp,
+        from_rr_client,
+        now_ms,
+        upd,
+        import_policy,
+        .None,
+    )
 }
 
 /// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456).
@@ -1271,8 +1330,8 @@ pub fn RibTable.loc_rib_v6(t: RibTable) -> Vec<Ipv6Path> {
 }
 
 /// Apply MP-BGP IPv6 unicast `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes
-/// with an optional compiled import policy chain.
-pub fn RibTable.apply_v6_update_with_policy(
+/// with an optional compiled import policy chain and optional RPKI origin validation.
+pub fn RibTable.apply_v6_update_with_policy_rpki(
     mut t: RibTable,
     local_as: u32,
     local_router_id: u32,
@@ -1284,6 +1343,7 @@ pub fn RibTable.apply_v6_update_with_policy(
     now_ms: u64,
     upd: UpdateMessage,
     import_policy: Option<CompiledPolicyChain>,
+    roas: Option<RoaTable>,
 ) -> Ipv6UpdateDelta {
     let advertised: Vec<Ipv6Path> = []
     let withdrawn: Vec<Ipv6Prefix> = []
@@ -1399,6 +1459,10 @@ pub fn RibTable.apply_v6_update_with_policy(
             stale: false,
             ext_communities: ext_communities.clone(),
             large_communities: large_communities.clone(),
+            rpki_state: match roas {
+                .Some(table) => table.validate_v6(pfx, as_path_origin(as_path, local_as)),
+                .None => .NotFound,
+            },
         }
         if import_policy is .Some(chain) {
             let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut p, peer_ip)
@@ -1430,6 +1494,36 @@ pub fn RibTable.apply_v6_update_with_policy(
     }
 
     Ipv6UpdateDelta { advertised, withdrawn }
+}
+
+/// Apply MP-BGP IPv6 unicast `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes
+/// with an optional compiled import policy chain.
+pub fn RibTable.apply_v6_update_with_policy(
+    mut t: RibTable,
+    local_as: u32,
+    local_router_id: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_bgp_id: u32,
+    is_ibgp: bool,
+    from_rr_client: bool,
+    now_ms: u64,
+    upd: UpdateMessage,
+    import_policy: Option<CompiledPolicyChain>,
+) -> Ipv6UpdateDelta {
+    t.apply_v6_update_with_policy_rpki(
+        local_as,
+        local_router_id,
+        cluster_id,
+        peer_ip,
+        peer_bgp_id,
+        is_ibgp,
+        from_rr_client,
+        now_ms,
+        upd,
+        import_policy,
+        .None,
+    )
 }
 
 /// Apply MP-BGP IPv6 unicast `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes from `upd`.

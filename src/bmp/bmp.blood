@@ -1,0 +1,204 @@
+/// BGP Monitoring Protocol (BMP, RFC 7854) v3 wire encoders and collector state.
+namespace bloodybgp
+
+pub const BMP_VERSION: u8 = 3u8;
+pub const BMP_TYPE_ROUTE_MONITORING: u8 = 0u8;
+pub const BMP_TYPE_STATS_REPORT: u8 = 1u8;
+pub const BMP_TYPE_PEER_DOWN: u8 = 2u8;
+pub const BMP_TYPE_PEER_UP: u8 = 3u8;
+pub const BMP_TYPE_INITIATION: u8 = 4u8;
+pub const BMP_TYPE_TERMINATION: u8 = 5u8;
+
+pub const BMP_PEER_FLAG_POST_POLICY: u8 = 0x40u8;
+
+pub const BMP_PEER_DOWN_LOCAL_NOTIF: u8 = 1u8;
+pub const BMP_PEER_DOWN_REMOTE_NOTIF: u8 = 3u8;
+pub const BMP_PEER_DOWN_REMOTE_CLOSE: u8 = 4u8;
+
+pub const BMP_DEFAULT_PORT: u16 = 11019u16;
+pub const BMP_MAX_OUTBOX: u64 = 4096u64;
+
+/// Per-peer metadata encoded into the 42-byte BMP Per-Peer Header (RFC 7854 §4.2).
+@derive(Copy, Eq, Show)
+pub struct BmpPeerMeta {
+    pub peer_ip: u32,
+    pub peer_as: u32,
+    pub peer_bgp_id: u32,
+}
+
+/// JSON request body for `POST /bmp`.
+@derive(std.Json, Eq, Show)
+pub struct AddBmpRequest {
+    pub address: str,
+    pub port: u16 = 11019u16,
+}
+
+/// Live status of one configured BMP collector.
+@derive(std.Json, Eq, Show)
+pub struct BmpCollectorStatus {
+    pub address: str,
+    pub port: u16,
+    pub connected: bool = false,
+    pub messages_sent: u64 = 0u64,
+    pub queued: u64 = 0u64,
+    pub last_error: str = "",
+}
+
+/// Runtime state of a configured BMP collector.
+@derive(Eq, Show)
+pub struct BmpCollectorEntry {
+    pub ip: u32,
+    pub address: str,
+    pub port: u16,
+    pub connected: bool = false,
+    pub messages_sent: u64 = 0u64,
+    pub outbox: Vec<Vec<u8>> = [],
+    pub last_error: str = "",
+}
+
+fn push_bmp_common_header(msg_type: u8, payload_len: u64, mut out: std.bytes.Bytes) {
+    let total_len: u32 = (6u64 + payload_len).to_u32()
+    out.push_byte(BMP_VERSION)
+    out.push_u32_be(total_len)
+    out.push_byte(msg_type)
+}
+
+fn push_bmp_tlv_str(tlv_type: u16, val: str, mut out: std.bytes.Bytes) {
+    out.push_u16_be(tlv_type)
+    out.push_u16_be(val.len().to_u16())
+    out.push_str(val)
+}
+
+fn push_bmp_ipv4_as_v6(ip: u32, mut out: std.bytes.Bytes) {
+    out.push_u64_be(0u64)
+    out.push_u32_be(0u32)
+    out.push_u32_be(ip)
+}
+
+/// Append the 42-byte RFC 7854 §4.2 Per-Peer Header (Global Instance Peer, IPv4).
+fn push_bmp_per_peer_header(peer: BmpPeerMeta, post_policy: bool, ts_ms: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(0u8) // Peer Type: Global Instance Peer
+    out.push_byte(if post_policy { BMP_PEER_FLAG_POST_POLICY } else { 0u8 })
+    out.push_u64_be(0u64) // Peer Distinguisher
+    push_bmp_ipv4_as_v6(peer.peer_ip, mut out)
+    out.push_u32_be(peer.peer_as)
+    out.push_u32_be(peer.peer_bgp_id)
+    out.push_u32_be((ts_ms / 1000u64).to_u32())
+    out.push_u32_be(((ts_ms % 1000u64) * 1000u64).to_u32())
+}
+
+/// Encode a BMP Initiation message (RFC 7854 §4.3).
+pub fn encode_bmp_initiation(sys_name: str, sys_descr: str, mut out: std.bytes.Bytes) {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sys_name.len() + sys_descr.len() + 16u64)
+    push_bmp_tlv_str(2u16, sys_name, mut payload)
+    push_bmp_tlv_str(1u16, sys_descr, mut payload)
+    push_bmp_common_header(BMP_TYPE_INITIATION, payload.len(), mut out)
+    out.push_bytes(payload.view_of())
+}
+
+/// Encode a BMP Termination message (RFC 7854 §4.5).
+pub fn encode_bmp_termination(reason: u16, mut out: std.bytes.Bytes) {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    payload.push_u16_be(1u16) // Reason TLV
+    payload.push_u16_be(2u16)
+    payload.push_u16_be(reason)
+    push_bmp_common_header(BMP_TYPE_TERMINATION, payload.len(), mut out)
+    out.push_bytes(payload.view_of())
+}
+
+/// Encode a BMP Peer Up Notification message (RFC 7854 §4.10).
+pub fn encode_bmp_peer_up(
+    peer: BmpPeerMeta,
+    local_ip: u32,
+    local_port: u16,
+    remote_port: u16,
+    sent_open: OpenMessage,
+    recv_open: OpenMessage,
+    ts_ms: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    push_bmp_per_peer_header(peer, false, ts_ms, mut payload)
+    push_bmp_ipv4_as_v6(local_ip, mut payload)
+    payload.push_u16_be(local_port)
+    payload.push_u16_be(remote_port)
+    encode_message(.Open(sent_open.clone()), true, mut payload)
+    encode_message(.Open(recv_open.clone()), true, mut payload)
+    push_bmp_common_header(BMP_TYPE_PEER_UP, payload.len(), mut out)
+    out.push_bytes(payload.view_of())
+}
+
+/// Encode a BMP Peer Down Notification message (RFC 7854 §4.9).
+pub fn encode_bmp_peer_down(
+    peer: BmpPeerMeta,
+    reason: u8,
+    notif: Option<NotificationMessage>,
+    ts_ms: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    push_bmp_per_peer_header(peer, false, ts_ms, mut payload)
+    payload.push_byte(reason)
+    if notif is .Some(n) {
+        encode_message(.Notification(n.clone()), true, mut payload)
+    }
+    push_bmp_common_header(BMP_TYPE_PEER_DOWN, payload.len(), mut out)
+    out.push_bytes(payload.view_of())
+}
+
+/// Encode a BMP Route Monitoring message (RFC 7854 §4.6).
+pub fn encode_bmp_route_monitoring(
+    peer: BmpPeerMeta,
+    post_policy: bool,
+    upd: UpdateMessage,
+    opts: WireOpts,
+    ts_ms: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    push_bmp_per_peer_header(peer, post_policy, ts_ms, mut payload)
+    encode_message_with_opts(.Update(upd.clone()), opts, mut payload)
+    push_bmp_common_header(BMP_TYPE_ROUTE_MONITORING, payload.len(), mut out)
+    out.push_bytes(payload.view_of())
+}
+
+/// Encode a BMP Statistics Report message (RFC 7854 §4.8).
+pub fn encode_bmp_stats_report(
+    peer: BmpPeerMeta,
+    adj_in_count: u64,
+    loc_rib_count: u64,
+    ts_ms: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    push_bmp_per_peer_header(peer, false, ts_ms, mut payload)
+    payload.push_u32_be(2u32) // 2 stats TLVs
+    payload.push_u16_be(7u16) // Stat Type 7: Adj-RIB-In routes
+    payload.push_u16_be(8u16)
+    payload.push_u64_be(adj_in_count)
+    payload.push_u16_be(8u16) // Stat Type 8: Loc-RIB routes
+    payload.push_u16_be(8u16)
+    payload.push_u64_be(loc_rib_count)
+    push_bmp_common_header(BMP_TYPE_STATS_REPORT, payload.len(), mut out)
+    out.push_bytes(payload.view_of())
+}
+
+/// Decode the 6-byte BMP common header: returns `(version, total_len, msg_type)`.
+pub fn decode_bmp_header(raw: [u8]) -> Result<(u8, u32, u8), str> {
+    if raw.len() < 6u64 {
+        return .Err("BMP header truncated")
+    }
+    let version: u8 = raw[0u64]
+    let total_len: u32 = ((raw[1u64].to_u64() << 24u64)
+        | (raw[2u64].to_u64() << 16u64)
+        | (raw[3u64].to_u64() << 8u64)
+        | raw[4u64].to_u64()).to_u32()
+    let msg_type: u8 = raw[5u64]
+    if version != BMP_VERSION {
+        return .Err("unsupported BMP version $version")
+    }
+    if total_len < 6u32 {
+        return .Err("invalid BMP length $total_len")
+    }
+    .Ok((version, total_len, msg_type))
+}

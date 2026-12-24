@@ -1,0 +1,377 @@
+/// Declarative JSON daemon configuration and atomic live reload.
+namespace bloodybgp
+
+/// Global BGP speaker configuration section.
+@derive(std.Json, Eq, Show)
+pub struct GlobalConfigDto {
+    pub local_as: u32 = 65001u32,
+    pub router_id: str = "1.1.1.1",
+    pub listen_addr: str = "127.0.0.1",
+    pub bgp_port: u16 = 1790u16,
+    pub http_port: u16 = 8080u16,
+}
+
+/// JSON request body for `POST /rpki/rtr`.
+@derive(std.Json, Eq, Show)
+pub struct AddRtrRequest {
+    pub address: str,
+    pub port: u16 = 3323u16,
+}
+
+/// Declarative configuration document loaded at boot or via `POST /config/reload`.
+@derive(std.Json, Eq, Show)
+pub struct DaemonConfig {
+    pub global: GlobalConfigDto = GlobalConfigDto {},
+    pub prefix_sets: Vec<PrefixSetDto> = [],
+    pub policies: Vec<PolicyDto> = [],
+    pub global_import_policies: Vec<str> = [],
+    pub global_export_policies: Vec<str> = [],
+    pub default_import_accept: bool = true,
+    pub default_export_accept: bool = true,
+    pub peers: Vec<AddPeerRequest> = [],
+    pub static_roas: Vec<RoaDto> = [],
+    pub rtr_servers: Vec<AddRtrRequest> = [],
+    pub bmp_collectors: Vec<AddBmpRequest> = [],
+}
+
+/// Summary returned by `POST /config/reload`.
+@derive(std.Json, Eq, Show)
+pub struct ReloadSummary {
+    pub peers_added: u64,
+    pub peers_updated: u64,
+    pub peers_removed: u64,
+    pub prefix_sets: u64,
+    pub policies: u64,
+    pub static_roas: u64,
+    pub rtr_servers: u64,
+    pub bmp_collectors: u64,
+    pub reloads_total: u64,
+}
+
+/// Export the live daemon state as a declarative [[DaemonConfig]] document.
+pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
+    let prefix_sets: Vec<PrefixSetDto> = Vec.with_capacity<PrefixSetDto>(d.policy.prefix_sets.len())
+    for ps in d.policy.prefix_sets {
+        prefix_sets.push(prefix_set_to_dto(ps))
+    }
+    let policies: Vec<PolicyDto> = Vec.with_capacity<PolicyDto>(d.policy.policies.len())
+    for pol in d.policy.policies {
+        policies.push(policy_to_dto(pol))
+    }
+    let peers: Vec<AddPeerRequest> = Vec.with_capacity<AddPeerRequest>(d.peers.len())
+    for p in d.peers {
+        peers.push(AddPeerRequest {
+            peer_ip: format_ipv4(p.config.peer_ip),
+            remote_as: p.config.remote_as,
+            peer_port: p.config.peer_port,
+            hold_time: p.config.hold_time,
+            passive: p.config.passive,
+            rr_client: p.config.rr_client,
+            description: p.config.description.clone(),
+            import_policies: p.config.import_policies.clone(),
+            export_policies: p.config.export_policies.clone(),
+            default_import_accept: p.config.default_import_accept,
+            default_export_accept: p.config.default_export_accept,
+            gr_enabled: p.config.gr_enabled,
+            gr_restart_time: p.config.gr_restart_time,
+            add_path_send: p.config.add_path_send,
+            add_path_recv: p.config.add_path_recv,
+            add_path_max_paths: p.config.add_path_max_paths,
+            max_prefixes: p.config.max_prefixes,
+            admin_down: p.config.admin_down,
+        })
+    }
+    let static_roas: Vec<RoaDto> = []
+    for r4 in d.roas.v4 {
+        if r4.source == ROA_SOURCE_STATIC {
+            static_roas.push(roa_v4_to_dto(r4))
+        }
+    }
+    for r6 in d.roas.v6 {
+        if r6.source == ROA_SOURCE_STATIC {
+            static_roas.push(roa_v6_to_dto(r6))
+        }
+    }
+    let rtr_servers: Vec<AddRtrRequest> = Vec.with_capacity<AddRtrRequest>(d.rtr_servers.len())
+    for rs in d.rtr_servers {
+        rtr_servers.push(AddRtrRequest { address: rs.address.clone(), port: rs.port })
+    }
+    let bmp_collectors: Vec<AddBmpRequest> = Vec.with_capacity<AddBmpRequest>(d.bmp_collectors.len())
+    for bc in d.bmp_collectors {
+        bmp_collectors.push(AddBmpRequest { address: bc.address.clone(), port: bc.port })
+    }
+    DaemonConfig {
+        global: GlobalConfigDto {
+            local_as: d.local.local_as,
+            router_id: format_ipv4(d.local.router_id),
+            listen_addr: d.local.listen_addr.clone(),
+            bgp_port: d.local.bgp_port,
+            http_port: d.local.http_port,
+        },
+        prefix_sets,
+        policies,
+        global_import_policies: d.global_import.policy_names.clone(),
+        global_export_policies: d.global_export.policy_names.clone(),
+        default_import_accept: d.global_import.default_action is .Accept,
+        default_export_accept: d.global_export.default_action is .Accept,
+        peers,
+        static_roas,
+        rtr_servers,
+        bmp_collectors,
+    }
+}
+
+/// Atomically validate and reconcile a declarative [[DaemonConfig]] against live [[DaemonState]].
+/// Returns `.Err(...)` without modifying `d` if any field fails validation.
+pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -> Result<ReloadSummary, str> {
+    // Phase 1: Validate every section before mutating DaemonState.
+    let next_engine: PolicyEngine = PolicyEngine.new()
+    for ps_dto in cfg.prefix_sets {
+        let ps: PrefixSet = match (try dto_to_prefix_set(ps_dto)) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("invalid prefix set: ${ps_dto.name}"),
+        }
+        next_engine.upsert_prefix_set(move ps)
+    }
+    for pol_dto in cfg.policies {
+        let pol: RoutePolicy = match (try dto_to_policy(pol_dto)) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("invalid policy: ${pol_dto.name}"),
+        }
+        if (try next_engine.upsert_policy(move pol)) is .Err(_) {
+            return .Err("policy references unknown prefix set: ${pol_dto.name}")
+        }
+    }
+    for pname in cfg.global_import_policies {
+        if !next_engine.has_policy(pname) {
+            return .Err("unknown global import policy: $pname")
+        }
+    }
+    for pname in cfg.global_export_policies {
+        if !next_engine.has_policy(pname) {
+            return .Err("unknown global export policy: $pname")
+        }
+    }
+
+    let parsed_peers: Vec<(PeerConfig, bool)> = Vec.with_capacity<(PeerConfig, bool)>(cfg.peers.len())
+    let seen_peer_ips: Vec<u32> = []
+    for pr in cfg.peers {
+        let pip: u32 = match (try parse_ipv4(pr.peer_ip)) {
+            .Ok(ip) => ip,
+            .Err(_) => return .Err("invalid peer IP: ${pr.peer_ip}"),
+        }
+        if pr.remote_as == 0u32 {
+            return .Err("peer remote_as must be > 0 for ${pr.peer_ip}")
+        }
+        for prev_ip in seen_peer_ips {
+            if prev_ip == pip {
+                return .Err("duplicate peer IP: ${pr.peer_ip}")
+            }
+        }
+        seen_peer_ips.push(pip)
+        for pname in pr.import_policies {
+            if !next_engine.has_policy(pname) {
+                return .Err("peer ${pr.peer_ip} references unknown import policy: $pname")
+            }
+        }
+        for pname in pr.export_policies {
+            if !next_engine.has_policy(pname) {
+                return .Err("peer ${pr.peer_ip} references unknown export policy: $pname")
+            }
+        }
+        let pcfg: PeerConfig = PeerConfig {
+            peer_ip: pip,
+            peer_port: pr.peer_port,
+            remote_as: pr.remote_as,
+            hold_time: pr.hold_time,
+            passive: pr.passive,
+            description: pr.description.clone(),
+            rr_client: pr.rr_client,
+            import_policies: pr.import_policies.clone(),
+            export_policies: pr.export_policies.clone(),
+            default_import_accept: pr.default_import_accept,
+            default_export_accept: pr.default_export_accept,
+            gr_enabled: pr.gr_enabled,
+            gr_restart_time: pr.gr_restart_time,
+            add_path_send: pr.add_path_send,
+            add_path_recv: pr.add_path_recv,
+            add_path_max_paths: pr.add_path_max_paths,
+            max_prefixes: pr.max_prefixes,
+            admin_down: pr.admin_down,
+        }
+        parsed_peers.push((move pcfg, pr.admin_down))
+    }
+
+    let roas_v4: Vec<RoaV4> = []
+    let roas_v6: Vec<RoaV6> = []
+    for rdto in cfg.static_roas {
+        match (try dto_to_roa(rdto)) {
+            .Ok((o4, o6)) => {
+                if o4 is .Some(r4) { roas_v4.push(r4) }
+                if o6 is .Some(r6) { roas_v6.push(r6) }
+            },
+            .Err(_) => return .Err("invalid static ROA: ${rdto.prefix}"),
+        }
+    }
+
+    let parsed_rtr: Vec<(u32, str, u16)> = Vec.with_capacity<(u32, str, u16)>(cfg.rtr_servers.len())
+    for rr in cfg.rtr_servers {
+        let rip: u32 = match (try parse_ipv4(rr.address)) {
+            .Ok(ip) => ip,
+            .Err(_) => return .Err("invalid RTR server IP: ${rr.address}"),
+        }
+        if rr.port == 0u16 {
+            return .Err("RTR server port must be > 0 for ${rr.address}")
+        }
+        parsed_rtr.push((rip, rr.address.clone(), rr.port))
+    }
+
+    let parsed_bmp: Vec<(u32, str, u16)> = Vec.with_capacity<(u32, str, u16)>(cfg.bmp_collectors.len())
+    for br in cfg.bmp_collectors {
+        let bip: u32 = match (try parse_ipv4(br.address)) {
+            .Ok(ip) => ip,
+            .Err(_) => return .Err("invalid BMP collector IP: ${br.address}"),
+        }
+        if br.port == 0u16 {
+            return .Err("BMP collector port must be > 0 for ${br.address}")
+        }
+        parsed_bmp.push((bip, br.address.clone(), br.port))
+    }
+
+    // Phase 2: Reconcile live state (all validation succeeded).
+    let ps_count: u64 = next_engine.prefix_sets.len()
+    let pol_count: u64 = next_engine.policies.len()
+    d.policy = move next_engine
+    d.global_import = PolicyAssignment {
+        default_action: if cfg.default_import_accept { .Accept } else { .Reject },
+        policy_names: cfg.global_import_policies.clone(),
+    }
+    d.global_export = PolicyAssignment {
+        default_action: if cfg.default_export_accept { .Accept } else { .Reject },
+        policy_names: cfg.global_export_policies.clone(),
+    }
+
+    // Remove peers omitted from config.
+    let to_remove: Vec<u32> = []
+    for existing in d.peers {
+        let keep: bool = false
+        for target_ip in seen_peer_ips {
+            if existing.config.peer_ip == target_ip {
+                keep = true
+                break
+            }
+        }
+        if !keep {
+            to_remove.push(existing.config.peer_ip)
+        }
+    }
+    let peers_removed: u64 = 0u64
+    for rip in to_remove {
+        if d.remove_peer(rip) {
+            peers_removed += 1u64
+        }
+    }
+
+    // Add new peers and update existing peers in place (preserving Established sessions).
+    let peers_added: u64 = 0u64
+    let peers_updated: u64 = 0u64
+    for (pcfg, want_admin_down) in parsed_peers {
+        let pip: u32 = pcfg.peer_ip
+        match d.find_peer_index(pip) {
+            .Some(idx) => {
+                let was_admin_down: bool = d.peers[idx].config.admin_down
+                d.peers[idx].config.description = pcfg.description.clone()
+                d.peers[idx].config.hold_time = pcfg.hold_time
+                d.peers[idx].config.passive = pcfg.passive
+                d.peers[idx].config.rr_client = pcfg.rr_client
+                d.peers[idx].config.max_prefixes = pcfg.max_prefixes
+                d.peers[idx].config.gr_enabled = pcfg.gr_enabled
+                d.peers[idx].config.gr_restart_time = pcfg.gr_restart_time
+                d.peers[idx].config.add_path_max_paths = pcfg.add_path_max_paths
+                if want_admin_down && !was_admin_down {
+                    let _ = d.disable_peer(pip, now_ms)
+                } else if !want_admin_down && was_admin_down {
+                    let _ = d.enable_peer(pip)
+                }
+                let _ = d.set_peer_policy(
+                    pip,
+                    pcfg.import_policies.clone(),
+                    pcfg.export_policies.clone(),
+                    pcfg.default_import_accept,
+                    pcfg.default_export_accept,
+                )
+                peers_updated += 1u64
+            },
+            .None => {
+                if d.add_peer(pcfg.clone()) {
+                    peers_added += 1u64
+                }
+            },
+        }
+    }
+
+    // Reconcile static ROAs and revalidate RIB (preserving RTR-learned VRPs).
+    let roa_count: u64 = roas_v4.len() + roas_v6.len()
+    d.roas.clear_source(ROA_SOURCE_STATIC)
+    d.roas.apply_v4(roas_v4, [])
+    d.roas.apply_v6(roas_v6, [])
+    d.revalidate_rpki()
+
+    // Reconcile RTR servers.
+    let next_rtr: Vec<RtrServerEntry> = Vec.with_capacity<RtrServerEntry>(parsed_rtr.len())
+    for (rip, raddr, rport) in parsed_rtr {
+        let kept: Option<RtrServerEntry> = .None
+        for existing in d.rtr_servers {
+            if existing.ip == rip && existing.port == rport {
+                kept = .Some(existing.clone())
+                break
+            }
+        }
+        match kept {
+            .Some(entry) => next_rtr.push(move entry),
+            .None => next_rtr.push(RtrServerEntry {
+                ip: rip,
+                address: raddr.clone(),
+                port: rport,
+                session: RtrSession.new(),
+            }),
+        }
+    }
+    let rtr_count: u64 = next_rtr.len()
+    d.rtr_servers = next_rtr
+
+    // Reconcile BMP collectors.
+    let next_bmp: Vec<BmpCollectorEntry> = Vec.with_capacity<BmpCollectorEntry>(parsed_bmp.len())
+    for (bip, baddr, bport) in parsed_bmp {
+        let kept: Option<BmpCollectorEntry> = .None
+        for existing in d.bmp_collectors {
+            if existing.ip == bip && existing.port == bport {
+                kept = .Some(existing.clone())
+                break
+            }
+        }
+        match kept {
+            .Some(entry) => next_bmp.push(move entry),
+            .None => next_bmp.push(BmpCollectorEntry {
+                ip: bip,
+                address: baddr.clone(),
+                port: bport,
+            }),
+        }
+    }
+    let bmp_count: u64 = next_bmp.len()
+    d.bmp_collectors = next_bmp
+
+    d.config_reloads += 1u64
+    .Ok(ReloadSummary {
+        peers_added,
+        peers_updated,
+        peers_removed,
+        prefix_sets: ps_count,
+        policies: pol_count,
+        static_roas: roa_count,
+        rtr_servers: rtr_count,
+        bmp_collectors: bmp_count,
+        reloads_total: d.config_reloads,
+    })
+}

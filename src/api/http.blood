@@ -65,7 +65,7 @@ fn query_param(req: http.Request, key: str) -> Option<str> {
     .None
 }
 
-fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: http.Request, now_ms: u64) -> http.Response {
+fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: http.Request, now_ms: u64) -> http.Response needs { std.sys.Fs } {
     if http.unmatched_response(req) is .Some(res) {
         return res
     }
@@ -76,6 +76,9 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 version: "0.1.0",
                 endpoints: [
                     "GET /health",
+                    "GET /metrics",
+                    "GET /config",
+                    "POST /config/reload",
                     "GET /global",
                     "GET /peers",
                     "GET /peers/{ip}",
@@ -88,6 +91,16 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                     "GET /peers/{ip}/adj-in",
                     "GET /peers/{ip}/adj-out",
                     "POST /peers/{ip}/policy",
+                    "GET /rpki/roas",
+                    "POST /rpki/roas",
+                    "DELETE /rpki/roas",
+                    "GET /rpki/rtr",
+                    "POST /rpki/rtr",
+                    "DELETE /rpki/rtr/{addr}",
+                    "GET /rpki/validate",
+                    "GET /bmp",
+                    "POST /bmp",
+                    "DELETE /bmp/{addr}",
                     "GET /rib",
                     "POST /rib",
                     "DELETE /rib",
@@ -596,6 +609,169 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
             let h: HealthStatus = std.sync.Shared.with_mutex(store, { d => d.health() })
             http.Response.json(200u16, h)
         },
+        23u32 => {
+            let text: str = std.sync.Shared.with_mutex(store, { d => render_prometheus_metrics(d) })
+            http.Response.text(200u16, text).with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        },
+        24u32 => {
+            let cfg: DaemonConfig = std.sync.Shared.with_mutex(store, { d => export_daemon_config(d) })
+            http.Response.json(200u16, cfg)
+        },
+        25u32 => {
+            let cfg: DaemonConfig = if req.body_bytes().len() > 0u64 {
+                try {
+                    req.json<DaemonConfig>()?
+                } catch {
+                    http.Answered { answer } => return answer,
+                }
+            } else {
+                let path_opt: Option<str> = std.sync.Shared.with_mutex(store, { d => d.config_path.clone() })
+                let .Some(path) = path_opt else {
+                    return http.Response.error_json(400u16, "no_config_path", "no config file configured; supply JSON body or start with --config")
+                }
+                let raw: str = try {
+                    std.sys.Fs.read_text(path)?
+                } catch {
+                    _ => return http.Response.error_json(400u16, "read_error", "failed to read config file: $path"),
+                }
+                match (try std.json.decode<DaemonConfig>(raw)) {
+                    .Ok(c) => c,
+                    .Err(_) => return http.Response.error_json(422u16, "invalid_json", "invalid config JSON in $path"),
+                }
+            }
+            let res: Result<ReloadSummary, str> = std.sync.Shared.with_mutex(store, { mut d =>
+                apply_daemon_config(mut d, cfg, now_ms)
+            })
+            match res {
+                .Ok(sum) => http.Response.json(200u16, sum),
+                .Err(msg) => http.Response.error_json(400u16, "invalid_config", msg),
+            }
+        },
+        26u32 => {
+            let family: str = query_param(req, "family") ?? ""
+            let res: Result<Vec<RoaDto>, str> = std.sync.Shared.with_mutex(store, { d => d.list_roas(family) })
+            match res {
+                .Ok(list) => http.Response.json(200u16, list),
+                .Err(msg) => http.Response.error_json(400u16, "invalid_query", msg),
+            }
+        },
+        27u32 => {
+            if req.body_bytes().len() == 0u64 {
+                return http.Response.error_json(400u16, "empty_body", "request body is required")
+            }
+            let payload: RoaDto = try {
+                req.json<RoaDto>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            let res: Result<RoaDto, str> = std.sync.Shared.with_mutex(store, { mut d => d.add_static_roa(payload) })
+            match res {
+                .Ok(v) => http.Response.json(201u16, v),
+                .Err(msg) => http.Response.error_json(400u16, "invalid_roa", msg),
+            }
+        },
+        28u32 => {
+            if req.body_bytes().len() == 0u64 {
+                return http.Response.error_json(400u16, "empty_body", "request body is required")
+            }
+            let payload: RoaDto = try {
+                req.json<RoaDto>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            let res: Result<bool, str> = std.sync.Shared.with_mutex(store, { mut d => d.remove_static_roa(payload) })
+            match res {
+                .Ok(true) => http.Response.no_content(),
+                .Ok(false) => http.Response.error_json(404u16, "not_found", "static ROA not found"),
+                .Err(msg) => http.Response.error_json(400u16, "invalid_roa", msg),
+            }
+        },
+        29u32 => {
+            let list: Vec<RtrStatus> = std.sync.Shared.with_mutex(store, { d => d.list_rtr_servers() })
+            http.Response.json(200u16, list)
+        },
+        30u32 => {
+            if req.body_bytes().len() == 0u64 {
+                return http.Response.error_json(400u16, "empty_body", "request body is required")
+            }
+            let payload: AddRtrRequest = try {
+                req.json<AddRtrRequest>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            let res: Result<RtrStatus, str> = std.sync.Shared.with_mutex(store, { mut d => d.add_rtr_server(payload) })
+            match res {
+                .Ok(st) => http.Response.json(201u16, st),
+                .Err(msg) => if msg == "exists" {
+                    http.Response.error_json(409u16, "rtr_exists", "RTR server already configured")
+                } else {
+                    http.Response.error_json(400u16, "invalid_rtr", msg)
+                },
+            }
+        },
+        31u32 => {
+            let addr: str = url_decode_param(req.param(0u64) ?? "")
+            let removed: bool = std.sync.Shared.with_mutex(store, { mut d => d.remove_rtr_server(addr) })
+            if removed {
+                http.Response.no_content()
+            } else {
+                http.Response.error_json(404u16, "not_found", "RTR server not found")
+            }
+        },
+        32u32 => {
+            let prefix_s: str = query_param(req, "prefix") ?? ""
+            let asn_s: str = query_param(req, "asn") ?? ""
+            if prefix_s.is_empty() || asn_s.is_empty() {
+                return http.Response.error_json(400u16, "invalid_query", "prefix and asn query parameters are required")
+            }
+            let asn_u64: u64 = try {
+                std.num.parse_u64(asn_s)?
+            } catch {
+                _ => return http.Response.error_json(400u16, "invalid_asn", "asn must be a valid u32"),
+            }
+            if asn_u64 > std.u32.MAX.to_u64() {
+                return http.Response.error_json(400u16, "invalid_asn", "asn must fit in u32")
+            }
+            let res: Result<RpkiValidateResponse, str> = std.sync.Shared.with_mutex(store, { d =>
+                d.validate_rpki(prefix_s, asn_u64.to_u32())
+            })
+            match res {
+                .Ok(v) => http.Response.json(200u16, v),
+                .Err(msg) => http.Response.error_json(400u16, "invalid_query", msg),
+            }
+        },
+        33u32 => {
+            let list: Vec<BmpCollectorStatus> = std.sync.Shared.with_mutex(store, { d => d.list_bmp_collectors() })
+            http.Response.json(200u16, list)
+        },
+        34u32 => {
+            if req.body_bytes().len() == 0u64 {
+                return http.Response.error_json(400u16, "empty_body", "request body is required")
+            }
+            let payload: AddBmpRequest = try {
+                req.json<AddBmpRequest>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            let res: Result<BmpCollectorStatus, str> = std.sync.Shared.with_mutex(store, { mut d => d.add_bmp_collector(payload) })
+            match res {
+                .Ok(st) => http.Response.json(201u16, st),
+                .Err(msg) => if msg == "exists" {
+                    http.Response.error_json(409u16, "bmp_exists", "BMP collector already configured")
+                } else {
+                    http.Response.error_json(400u16, "invalid_bmp", msg)
+                },
+            }
+        },
+        35u32 => {
+            let addr: str = url_decode_param(req.param(0u64) ?? "")
+            let removed: bool = std.sync.Shared.with_mutex(store, { mut d => d.remove_bmp_collector(addr) })
+            if removed {
+                http.Response.no_content()
+            } else {
+                http.Response.error_json(404u16, "not_found", "BMP collector not found")
+            }
+        },
         _ => http.Response.error_json(404u16, "not_found", "route not found"),
     }
 }
@@ -605,7 +781,7 @@ fn release_daemon_store(move s: std.sync.Shared<std.sync.Mutex<DaemonState>>) {
 }
 
 /// HTTP control API layer implementing `http.App`.
-pub layer ApiApp(move store: std.sync.Shared<std.sync.Mutex<DaemonState>>): http.App needs { std.sys.Clock } {
+pub layer ApiApp(move store: std.sync.Shared<std.sync.Mutex<DaemonState>>): http.App needs { std.sys.Clock, std.sys.Fs } {
     defer release_daemon_store(move store)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -632,6 +808,19 @@ pub layer ApiApp(move store: std.sync.Shared<std.sync.Mutex<DaemonState>>): http
         b.add(http.Method.Get, "/peers/{ip}/adj-in", 20u32)?
         b.add(http.Method.Get, "/peers/{ip}/adj-out", 21u32)?
         b.add(http.Method.Get, "/health", 22u32)?
+        b.add(http.Method.Get, "/metrics", 23u32)?
+        b.add(http.Method.Get, "/config", 24u32)?
+        b.add(http.Method.Post, "/config/reload", 25u32)?
+        b.add(http.Method.Get, "/rpki/roas", 26u32)?
+        b.add(http.Method.Post, "/rpki/roas", 27u32)?
+        b.add(http.Method.Delete, "/rpki/roas", 28u32)?
+        b.add(http.Method.Get, "/rpki/rtr", 29u32)?
+        b.add(http.Method.Post, "/rpki/rtr", 30u32)?
+        b.add(http.Method.Delete, "/rpki/rtr/{addr}", 31u32)?
+        b.add(http.Method.Get, "/rpki/validate", 32u32)?
+        b.add(http.Method.Get, "/bmp", 33u32)?
+        b.add(http.Method.Post, "/bmp", 34u32)?
+        b.add(http.Method.Delete, "/bmp/{addr}", 35u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

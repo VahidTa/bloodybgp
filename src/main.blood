@@ -44,21 +44,86 @@ fn env_ipv4(name: str, default_ip: str) -> u32 needs { std.sys.Env } {
     }
 }
 
+fn find_config_path() -> Option<str> needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if (a == "-c" || a == "--config") && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    std.sys.Env.var("BLOODYBGP_CONFIG")
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let local_as: u32 = env_u32("BLOODYBGP_AS", 65001u32)
-        let router_id: u32 = env_ipv4("BLOODYBGP_ROUTER_ID", "1.1.1.1")
-        let bgp_port: u16 = env_u16("BLOODYBGP_PORT", BGP_DEFAULT_PORT)
-        let http_port: u16 = env_u16("BLOODYBGP_HTTP_PORT", 8080u16)
+        let cfg_path_opt: Option<str> = find_config_path()
+        let loaded_cfg: Option<DaemonConfig> = .None
+        if cfg_path_opt is .Some(path) {
+            let raw: str = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bloodybgp: failed to read config file: $path")
+                    return 1u8
+                },
+            }
+            match (try std.json.decode<DaemonConfig>(raw)) {
+                .Ok(c) => loaded_cfg = .Some(move c),
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("bloodybgp: invalid JSON in config file: $path")
+                    return 1u8
+                },
+            }
+        }
+
+        let def_as: u32 = match loaded_cfg {
+            .Some(c) => c.global.local_as,
+            .None => 65001u32,
+        }
+        let def_rid: str = match loaded_cfg {
+            .Some(c) => c.global.router_id.clone(),
+            .None => "1.1.1.1",
+        }
+        let def_bgp_port: u16 = match loaded_cfg {
+            .Some(c) => c.global.bgp_port,
+            .None => BGP_DEFAULT_PORT,
+        }
+        let def_http_port: u16 = match loaded_cfg {
+            .Some(c) => c.global.http_port,
+            .None => 8080u16,
+        }
+        let listen_addr: str = match loaded_cfg {
+            .Some(c) => c.global.listen_addr.clone(),
+            .None => "127.0.0.1",
+        }
+
+        let local_as: u32 = env_u32("BLOODYBGP_AS", def_as)
+        let router_id: u32 = env_ipv4("BLOODYBGP_ROUTER_ID", def_rid)
+        let bgp_port: u16 = env_u16("BLOODYBGP_PORT", def_bgp_port)
+        let http_port: u16 = env_u16("BLOODYBGP_HTTP_PORT", def_http_port)
 
         let cfg: LocalConfig = LocalConfig {
             local_as,
             router_id,
-            listen_addr: "127.0.0.1",
+            listen_addr,
             bgp_port,
             http_port,
         }
-        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(DaemonState.new(move cfg))
+        let initial_state: DaemonState = DaemonState.new(move cfg)
+        if cfg_path_opt is .Some(p) {
+            initial_state.config_path = .Some(p.clone())
+        }
+        if loaded_cfg is .Some(dc) {
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            if apply_daemon_config(mut initial_state, dc, now_ms) is .Err(msg) {
+                std.sys.Stdio.eprintln("bloodybgp: invalid config: $msg")
+                return 1u8
+            }
+        }
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move initial_state)
 
         let listener_res: Result<std.os.Fd, std.sys.IoError> = try {
             std.sys.Net.listen(std.sys.SocketAddr.localhost(bgp_port), std.sys.ListenOptions {})?

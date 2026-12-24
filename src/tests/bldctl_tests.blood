@@ -58,7 +58,7 @@ test "Control API: health, peer detail, disable/enable, reset" {
     assert a.rib.prefix_count() == 1u64
 
     let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move a)
-    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
         // GET /health
         let h_res: http.Response = http.call(http.Method.Get, "/health")
         assert h_res.status == 200u16
@@ -152,7 +152,7 @@ test "Control API: POST /peers/{ip}/reset queues Cease/4 and withdraws GR peer r
     let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move a)
     let check_store: std.sync.Shared<std.sync.Mutex<DaemonState>> = store.share()
     defer release_daemon_store(move check_store)
-    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
         let rst: http.Response = http.call(http.Method.Post, "/peers/10.0.0.2/reset")
         assert rst.status == 202u16
         let pd: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(http.call(http.Method.Get, "/peers/10.0.0.2").body.as_bytes())?)?
@@ -280,7 +280,7 @@ test "Control API: RIB query filters and peer adj-in / adj-out with export polic
     establish_pair(mut a, ip_a, mut b, ip_b, 100u64)
 
     let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move a)
-    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
         // GET /rib?family=ipv4
         let v4_res: http.Response = http.call(http.Method.Get, "/rib?family=ipv4")
         assert v4_res.status == 200u16
@@ -379,7 +379,7 @@ test "bldctl CLI: help, version, errors, and stubbed command formatting" {
         ),
     )
 
-    provide { std.sys.Stdio.Capture, http.Client.Stub(move cfg) } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, http.Client.Stub(move cfg) } {
         assert run_bldctl(["--help"], "http://127.0.0.1:8080") == 0u8
         let help_out: str = std.sys.Stdio.Capture.stdout_text()?
         assert help_out.contains("bldctl — CLI for bloodybgp")

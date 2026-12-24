@@ -1,0 +1,64 @@
+{
+  "global": {
+    "local_as": 65001,
+    "router_id": "1.1.1.1",
+    "listen_addr": "127.0.0.1",
+    "bgp_port": 1790,
+    "http_port": 8080
+  },
+  "prefix_sets": [
+    {
+      "name": "deny-bogon",
+      "v4": [
+        { "prefix": "10.0.0.0/12", "min_len": 24, "max_len": 24 }
+      ],
+      "v6": []
+    }
+  ],
+  "policies": [
+    {
+      "name": "rpki-filter",
+      "statements": [
+        {
+          "name": "reject-invalid",
+          "conditions": [
+            { "kind": "rpki", "rpki": "invalid" }
+          ],
+          "disposition": "reject"
+        },
+        {
+          "name": "prefer-valid",
+          "conditions": [
+            { "kind": "rpki", "rpki": "valid" }
+          ],
+          "actions": { "local_pref": 250 },
+          "disposition": "accept"
+        }
+      ]
+    }
+  ],
+  "global_import_policies": [],
+  "global_export_policies": [],
+  "default_import_accept": true,
+  "default_export_accept": true,
+  "peers": [
+    {
+      "peer_ip": "10.0.0.2",
+      "remote_as": 65002,
+      "peer_port": 1790,
+      "hold_time": 90,
+      "passive": true,
+      "rr_client": false,
+      "description": "edge-peer",
+      "import_policies": ["rpki-filter"],
+      "gr_enabled": true,
+      "gr_restart_time": 120,
+      "max_prefixes": 10000
+    }
+  ],
+  "static_roas": [
+    { "prefix": "203.0.113.0/24", "max_len": 24, "asn": 65002, "source": "static" }
+  ],
+  "rtr_servers": [],
+  "bmp_collectors": []
+}

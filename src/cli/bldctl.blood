@@ -87,9 +87,16 @@ fn print_routes_table(routes: Vec<RouteView>) needs { std.sys.Stdio } {
         out_line("Network not in table")
         return
     }
-    out_line("   Network             Next Hop            AS_PATH           Age/Flags  LocPrf MED   Origin     Communities")
+    out_line("RPKI Network             Next Hop            AS_PATH           Age/Flags  LocPrf MED   Origin     Communities")
     for r in routes {
-        let mark: str = if r.stale { "S> " } else { "*> " }
+        let rpki_ch: str = if r.rpki_state == "valid" {
+            "V"
+        } else if r.rpki_state == "invalid" {
+            "I"
+        } else {
+            "N"
+        }
+        let mark: str = if r.stale { "$rpki_ch S> " } else { "$rpki_ch *> " }
         let med_s: str = match r.med {
             .Some(m) => "$m",
             .None => "-",
@@ -193,11 +200,25 @@ fn print_usage() needs { std.sys.Stdio } {
     out_line("  policy prefix del <name>")
     out_line("  policy")
     out_line("  policy add <name> --stmt <stmt> [--prefix-set PS] [--community AA:NN] [--as-origin ASN]")
+    out_line("             [--rpki valid|invalid|not-found]")
     out_line("             [--set-local-pref N] [--set-med N] [--prepend-as ASN [--prepend-count N]]")
     out_line("             [--add-community AA:NN] [--action accept|reject|pass]")
     out_line("  policy del <name>")
     out_line("  policy assign <ip> [--import p1,p2] [--export p1,p2]")
     out_line("                [--default-import accept|reject] [--default-export accept|reject]")
+    out_line("  rpki roa [-a ipv4|ipv6]")
+    out_line("  rpki roa add <prefix> <asn> [--max-len N]")
+    out_line("  rpki roa del <prefix> <asn> [--max-len N]")
+    out_line("  rpki rtr")
+    out_line("  rpki rtr add <ip> [--port P]")
+    out_line("  rpki rtr del <addr>")
+    out_line("  rpki validate <prefix> <asn>")
+    out_line("  bmp")
+    out_line("  bmp add <ip> [--port P]")
+    out_line("  bmp del <addr>")
+    out_line("  metrics")
+    out_line("  config show")
+    out_line("  config reload [<file.json>]")
 }
 
 fn check_http(status: u16, body: str) -> u8 needs { std.sys.Stdio } {
@@ -838,6 +859,9 @@ fn handle_policy(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.
                 }
                 conds.push(PolicyConditionDto { kind: "as_origin", asn: .Some(asn.to_u32()) })
                 i += 2u64
+            } else if a == "--rpki" && i + 1u64 < args.len() {
+                conds.push(PolicyConditionDto { kind: "rpki", rpki: .Some(args[i + 1u64].clone()) })
+                i += 2u64
             } else if a == "--set-local-pref" && i + 1u64 < args.len() {
                 let .Some(lp) = parse_u64_arg(args[i + 1u64].clone()) else {
                     err_line("invalid --set-local-pref")
@@ -1002,8 +1026,379 @@ fn handle_policy(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.
     }
 }
 
+fn handle_rpki(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.is_empty() {
+        err_line("usage: bldctl rpki roa|rtr|validate ...")
+        return 2u8
+    }
+    let sub: str = args[0u64].clone()
+    if sub == "roa" {
+        if args.len() == 1u64 || (args[1u64] != "add" && args[1u64] != "del") {
+            let family: str = ""
+            let i: u64 = 1u64
+            while i < args.len() {
+                if (args[i] == "-a" || args[i] == "--family") && i + 1u64 < args.len() {
+                    family = args[i + 1u64].clone()
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let url: str = if family.is_empty() { "$base/rpki/roas" } else { "$base/rpki/roas?family=$family" }
+            let (status, body): (u16, str) = match exec_req(http.ClientRequest.get(url)) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    err_line("connection error: $e")
+                    return 1u8
+                },
+            }
+            let rc: u8 = check_http(status, body)
+            if rc != 0u8 { return rc }
+            if json_mode {
+                out_line(body)
+                return 0u8
+            }
+            match (try std.json.decode<Vec<RoaDto>>(body)) {
+                .Ok(list) => {
+                    if list.is_empty() {
+                        out_line("No ROAs loaded")
+                        return 0u8
+                    }
+                    out_line("Prefix                 MaxLen  ASN         Source")
+                    for r in list {
+                        let ml: str = match r.max_len {
+                            .Some(v) => "$v",
+                            .None => "-",
+                        }
+                        out_line("${pad_right(r.prefix, 23u64)}${pad_right(ml, 8u64)}${pad_right("${r.asn}", 12u64)}${r.source}")
+                    }
+                    0u8
+                },
+                .Err(_) => {
+                    err_line("failed to decode ROA list")
+                    1u8
+                },
+            }
+        } else {
+            let is_add: bool = args[1u64] == "add"
+            if args.len() < 4u64 {
+                err_line("usage: bldctl rpki roa ${args[1u64]} <prefix> <asn> [--max-len N]")
+                return 2u8
+            }
+            let prefix: str = args[2u64].clone()
+            let .Some(asn_u64) = parse_u64_arg(args[3u64].clone()) else {
+                err_line("invalid ASN: ${args[3u64]}")
+                return 2u8
+            }
+            let max_len: Option<u8> = .None
+            let i: u64 = 4u64
+            while i < args.len() {
+                if args[i] == "--max-len" && i + 1u64 < args.len() {
+                    let .Some(ml) = parse_u64_arg(args[i + 1u64].clone()) else {
+                        err_line("invalid --max-len")
+                        return 2u8
+                    }
+                    max_len = .Some(ml.to_u8())
+                    i += 2u64
+                } else {
+                    err_line("unknown argument: ${args[i]}")
+                    return 2u8
+                }
+            }
+            let payload: RoaDto = RoaDto { prefix: prefix.clone(), max_len, asn: asn_u64.to_u32(), source: "static" }
+            let req: http.ClientRequest = if is_add {
+                http.ClientRequest.post("$base/rpki/roas").with_json<RoaDto>(payload)
+            } else {
+                http.ClientRequest.delete("$base/rpki/roas").with_json<RoaDto>(payload)
+            }
+            let (status, body): (u16, str) = match exec_req(req) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    err_line("connection error: $e")
+                    return 1u8
+                },
+            }
+            let rc: u8 = check_http(status, body)
+            if rc != 0u8 { return rc }
+            if json_mode && !body.is_empty() {
+                out_line(body)
+            } else if is_add {
+                out_line("added ROA $prefix AS$asn_u64")
+            } else {
+                out_line("deleted ROA $prefix AS$asn_u64")
+            }
+            0u8
+        }
+    } else if sub == "rtr" {
+        if args.len() == 1u64 {
+            let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/rpki/rtr")) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    err_line("connection error: $e")
+                    return 1u8
+                },
+            }
+            let rc: u8 = check_http(status, body)
+            if rc != 0u8 { return rc }
+            if json_mode {
+                out_line(body)
+                return 0u8
+            }
+            match (try std.json.decode<Vec<RtrStatus>>(body)) {
+                .Ok(list) => {
+                    if list.is_empty() {
+                        out_line("No RTR servers configured")
+                        return 0u8
+                    }
+                    out_line("Server                 State        Serial      V4/V6    Transfers")
+                    for rs in list {
+                        out_line("${pad_right("${rs.address}:${rs.port}", 23u64)}${pad_right(rs.state, 13u64)}${pad_right("${rs.serial}", 12u64)}${pad_right("${rs.roas_v4}/${rs.roas_v6}", 9u64)}${rs.transfers}")
+                    }
+                    0u8
+                },
+                .Err(_) => {
+                    err_line("failed to decode RTR list")
+                    1u8
+                },
+            }
+        } else if args[1u64] == "add" {
+            if args.len() < 3u64 {
+                err_line("usage: bldctl rpki rtr add <ip> [--port P]")
+                return 2u8
+            }
+            let addr: str = args[2u64].clone()
+            let port: u16 = 3323u16
+            let i: u64 = 3u64
+            while i < args.len() {
+                if args[i] == "--port" && i + 1u64 < args.len() {
+                    let .Some(p) = parse_u64_arg(args[i + 1u64].clone()) else {
+                        err_line("invalid --port")
+                        return 2u8
+                    }
+                    port = p.to_u16()
+                    i += 2u64
+                } else {
+                    err_line("unknown argument: ${args[i]}")
+                    return 2u8
+                }
+            }
+            let req: http.ClientRequest = http.ClientRequest.post("$base/rpki/rtr").with_json<AddRtrRequest>(AddRtrRequest { address: addr.clone(), port })
+            let (status, body): (u16, str) = match exec_req(req) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    err_line("connection error: $e")
+                    return 1u8
+                },
+            }
+            let rc: u8 = check_http(status, body)
+            if rc != 0u8 { return rc }
+            if json_mode { out_line(body) } else { out_line("added RTR server $addr:$port") }
+            0u8
+        } else if args[1u64] == "del" {
+            if args.len() < 3u64 {
+                err_line("usage: bldctl rpki rtr del <addr>")
+                return 2u8
+            }
+            let enc: str = url_encode_query(args[2u64].clone())
+            let (status, body): (u16, str) = match exec_req(http.ClientRequest.delete("$base/rpki/rtr/$enc")) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    err_line("connection error: $e")
+                    return 1u8
+                },
+            }
+            let rc: u8 = check_http(status, body)
+            if rc != 0u8 { return rc }
+            out_line("deleted RTR server ${args[2u64]}")
+            0u8
+        } else {
+            err_line("unknown rpki rtr subcommand: ${args[1u64]}")
+            2u8
+        }
+    } else if sub == "validate" {
+        if args.len() < 3u64 {
+            err_line("usage: bldctl rpki validate <prefix> <asn>")
+            return 2u8
+        }
+        let enc_pfx: str = url_encode_query(args[1u64].clone())
+        let asn_s: str = args[2u64].clone()
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/rpki/validate?prefix=$enc_pfx&asn=$asn_s")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        match (try std.json.decode<RpkiValidateResponse>(body)) {
+            .Ok(r) => {
+                out_line("${r.prefix} AS${r.asn}: ${r.state}")
+                0u8
+            },
+            .Err(_) => {
+                err_line("failed to decode validation response")
+                1u8
+            },
+        }
+    } else {
+        err_line("unknown rpki command: $sub")
+        2u8
+    }
+}
+
+fn handle_bmp(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.is_empty() {
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/bmp")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        match (try std.json.decode<Vec<BmpCollectorStatus>>(body)) {
+            .Ok(list) => {
+                if list.is_empty() {
+                    out_line("No BMP collectors configured")
+                    return 0u8
+                }
+                out_line("Collector              Connected  Sent      Queued")
+                for bc in list {
+                    let conn_s: str = if bc.connected { "yes" } else { "no" }
+                    out_line("${pad_right("${bc.address}:${bc.port}", 23u64)}${pad_right(conn_s, 11u64)}${pad_right("${bc.messages_sent}", 10u64)}${bc.queued}")
+                }
+                0u8
+            },
+            .Err(_) => {
+                err_line("failed to decode BMP collector list")
+                1u8
+            },
+        }
+    } else if args[0u64] == "add" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl bmp add <ip> [--port P]")
+            return 2u8
+        }
+        let addr: str = args[1u64].clone()
+        let port: u16 = 11019u16
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--port" && i + 1u64 < args.len() {
+                let .Some(p) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --port")
+                    return 2u8
+                }
+                port = p.to_u16()
+                i += 2u64
+            } else {
+                err_line("unknown argument: ${args[i]}")
+                return 2u8
+            }
+        }
+        let req: http.ClientRequest = http.ClientRequest.post("$base/bmp").with_json<AddBmpRequest>(AddBmpRequest { address: addr.clone(), port })
+        let (status, body): (u16, str) = match exec_req(req) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode { out_line(body) } else { out_line("added BMP collector $addr:$port") }
+        0u8
+    } else if args[0u64] == "del" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl bmp del <addr>")
+            return 2u8
+        }
+        let enc: str = url_encode_query(args[1u64].clone())
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.delete("$base/bmp/$enc")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        out_line("deleted BMP collector ${args[1u64]}")
+        0u8
+    } else {
+        err_line("unknown bmp command: ${args[0u64]}")
+        2u8
+    }
+}
+
+fn handle_config(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } {
+    if args.is_empty() || args[0u64] == "show" {
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/config")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        out_line(body)
+        0u8
+    } else if args[0u64] == "reload" {
+        let req: http.ClientRequest = if args.len() >= 2u64 {
+            let path: str = args[1u64].clone()
+            let raw: str = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                _ => {
+                    err_line("failed to read config file: $path")
+                    return 1u8
+                },
+            }
+            http.ClientRequest.post("$base/config/reload").with_json_body(raw)
+        } else {
+            http.ClientRequest.post("$base/config/reload")
+        }
+        let (status, body): (u16, str) = match exec_req(req) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        match (try std.json.decode<ReloadSummary>(body)) {
+            .Ok(s) => {
+                out_line("reloaded (#${s.reloads_total}): peers +${s.peers_added}/~${s.peers_updated}/-${s.peers_removed}, policies=${s.policies}, roas=${s.static_roas}, rtr=${s.rtr_servers}, bmp=${s.bmp_collectors}")
+                0u8
+            },
+            .Err(_) => {
+                out_line(body)
+                0u8
+            },
+        }
+    } else {
+        err_line("unknown config command: ${args[0u64]}")
+        2u8
+    }
+}
+
 /// Execute `bldctl` CLI commands against the configured `bloodybgp` HTTP control API.
-pub fn run_bldctl(argv: Vec<str>, default_addr: str) -> u8 needs { http.Client, std.sys.Stdio } {
+pub fn run_bldctl(argv: Vec<str>, default_addr: str) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } {
     let addr: str = default_addr.clone()
     let json_mode: bool = false
     let pos: Vec<str> = []
@@ -1106,6 +1501,24 @@ pub fn run_bldctl(argv: Vec<str>, default_addr: str) -> u8 needs { http.Client, 
         handle_neighbor(base, rest, json_mode)
     } else if cmd == "policy" {
         handle_policy(base, rest, json_mode)
+    } else if cmd == "rpki" {
+        handle_rpki(base, rest, json_mode)
+    } else if cmd == "bmp" {
+        handle_bmp(base, rest, json_mode)
+    } else if cmd == "config" {
+        handle_config(base, rest, json_mode)
+    } else if cmd == "metrics" {
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/metrics")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        out_line(body)
+        0u8
     } else {
         err_line("unknown command: $cmd (run `bldctl --help`)")
         2u8

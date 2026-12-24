@@ -13,7 +13,7 @@ fn mk_test_daemon(asn: u32, router_id: str) -> DaemonState fails { std.Malformed
 
 test "HTTP control API: global, peers CRUD, RIB inject/list/withdraw, and error codes" {
     let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "1.1.1.1")?)
-    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
         // GET /
         let idx: http.Response = http.call(http.Method.Get, "/")
         assert idx.status == 200u16
