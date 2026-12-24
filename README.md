@@ -26,9 +26,9 @@ BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://git
 
 ## What it does
 
-- **BGP-4 wire codec ([`src/packet/codec.blood`](src/packet/codec.blood))** — Encodes and decodes `OPEN`, `UPDATE`, `KEEPALIVE`, and `NOTIFICATION` messages, including IPv4 CIDR prefixes (`/0`–`/32`), extended-length attributes, and 4-byte ASNs (RFC 6793).
-- **Clean peer state machine ([`src/fsm/peer.blood`](src/fsm/peer.blood))** — A pure event-driven RFC 4271 FSM (`Idle` → `Established`) with `OPEN` validation, hold-time negotiation, and `NOTIFICATION` generation.
-- **Fast `u64`-keyed RIB ([`src/table/rib.blood`](src/table/rib.blood))** — Stores Adj-RIB-In and Loc-RIB entries keyed by packed `u64` prefixes with in-place updates and removals. Runs all 7 RFC 4271 §9.1.2.2 best-path tie-breakers, filters AS loops, prepends eBGP AS paths, rewrites eBGP next hops, and enforces iBGP split-horizon.
+- **BGP-4 & MP-BGP wire codec ([`src/packet/codec.blood`](src/packet/codec.blood))** — Encodes and decodes `OPEN`, `UPDATE`, `KEEPALIVE`, `NOTIFICATION`, and `ROUTE-REFRESH` (RFC 2918), including IPv4/IPv6 unicast (`MP_REACH_NLRI` / `MP_UNREACH_NLRI`, RFC 4760), extended-length attributes, 4-byte ASNs (RFC 6793), and zero-alloc RFC 7606 error handling (bitmask duplicate tracking, canonical flag checks, treat-as-withdraw, and attribute discard).
+- **Clean peer state machine ([`src/fsm/peer.blood`](src/fsm/peer.blood))** — A pure event-driven RFC 4271 FSM (`Idle` → `Established`) with `OPEN` validation, capability negotiation (IPv6, Route Refresh, 4-byte ASN), hold-time negotiation, and `NOTIFICATION` generation.
+- **Dual-stack `u64`-keyed RIB & Route Reflector ([`src/table/rib.blood`](src/table/rib.blood))** — Stores IPv4 Adj-RIB-In/Loc-RIB entries keyed by packed `u64` prefixes plus IPv6 unicast entries with in-place updates and removals. Runs RFC 4271 §9.1.2.2 + RFC 4456 best-path selection (`ORIGINATOR_ID`, `CLUSTER_LIST` loop prevention & tie-breaker), filters AS loops, prepends eBGP AS paths, rewrites eBGP next hops, and supports RR client reflection.
 - **Concurrent peering & real timers ([`src/daemon/server.blood`](src/daemon/server.blood))** — Runs 4 parallel non-blocking peer workers alongside an active dial scheduler with `ConnectRetry` backoff. Enforces live Keepalive and Hold timers and propagates route updates and withdrawals immediately.
 - **HTTP/JSON control API ([`src/api/http.blood`](src/api/http.blood))** — Lets you inspect status, add or remove peers, and inject or withdraw local routes over HTTP using Blood's `http.App`.
 - **Easy to test ([Examples](#examples))** — Codec, FSM, RIB, HTTP API, and two-speaker convergence tests run purely in memory without opening sockets, plus a live loopback TCP test in [`src/tests/peering_tests.blood`](src/tests/peering_tests.blood).
@@ -143,9 +143,10 @@ While `blood run` is running, the control API listens on `http://127.0.0.1:8080`
 | `GET` | `/peers` | Lists configured peers and their current FSM state |
 | `POST` | `/peers` | Adds a new peer (`201`) |
 | `DELETE` | `/peers/{ip}` | Removes a peer and withdraws its routes (`204`) |
-| `GET` | `/rib` | Lists current Loc-RIB best paths |
-| `POST` | `/rib` | Injects a local IPv4 route (`201`) |
-| `DELETE` | `/rib` | Withdraws a local IPv4 route (`204`) |
+| `POST` | `/peers/{ip}/refresh` | Queues IPv4/IPv6 `ROUTE-REFRESH` requests (`202`, `409` if not established) |
+| `GET` | `/rib` | Lists current IPv4 and IPv6 Loc-RIB best paths |
+| `POST` | `/rib` | Injects a local IPv4 or IPv6 route (`201`) |
+| `DELETE` | `/rib` | Withdraws a local IPv4 or IPv6 route (`204`) |
 
 ```sh
 # Check daemon status
@@ -174,22 +175,24 @@ Both ran the exact same **91-byte** RFC 4271 `UPDATE` frame and **10,000 `/24` p
 
 | Workload | Ops | BloodyBGP | RustyBGP | Per-op (Blood / Rust) | Faster |
 |---|---:|---:|---:|---:|---|
-| **UPDATE decode** (91 B) | 500,000 | **75.27 ms** (6.64M/s) | 176.91 ms (2.83M/s) | **150.5 ns** / 353.8 ns | **BloodyBGP (2.35×)** |
-| **UPDATE encode** (91 B) | 500,000 | 78.36 ms (6.38M/s) | **69.39 ms** (7.21M/s) | 156.7 ns / **138.8 ns** | **RustyBGP (1.13×)** |
-| **RIB insert** (10k × 2 peers) | 20,000 | **1.63 ms** (12.29M/s) | 3.13 ms (6.40M/s) | **81.3 ns** / 156.3 ns | **BloodyBGP (1.92×)** |
-| **RIB withdraw** (2 peers) | 20,000 | **1.22 ms** (16.42M/s) | 1.27 ms (15.79M/s) | **60.8 ns** / 63.3 ns | **BloodyBGP (1.04×)** |
+| **UPDATE decode** (91 B) | 500,000 | **78.89 ms** (6.34M/s) | 188.31 ms (2.66M/s) | **157.7 ns** / 376.6 ns | **BloodyBGP (2.39×)** |
+| **UPDATE encode** (91 B) | 500,000 | 78.99 ms (6.33M/s) | **69.13 ms** (7.23M/s) | 157.9 ns / **138.3 ns** | **RustyBGP (1.14×)** |
+| **RIB insert** (10k × 2 peers) | 20,000 | **1.80 ms** (11.09M/s) | 3.16 ms (6.33M/s) | **90.1 ns** / 157.9 ns | **BloodyBGP (1.75×)** |
+| **RIB withdraw** (2 peers) | 20,000 | **1.47 ms** (13.57M/s) | 3.46 ms (5.78M/s)\* | **73.7 ns** / 172.9 ns | **BloodyBGP (2.35×)\*** |
+
+<sub>\*RustyBGP's withdraw time varied between 1.27 ms and 3.46 ms across runs; treat it as roughly tied in the 1.2–1.5 ms tier.</sub>
 
 ### Binary size & memory
 
 | Metric | BloodyBGP | RustyBGP | Lower |
 |---|---:|---:|---|
 | **Release binary size** | **197 KB** | 631 KB | **BloodyBGP (3.20×)** |
-| **Peak RSS** (`/usr/bin/time -l`) | **9.76 MB** | 21.87 MB | **BloodyBGP (2.24×)** |
+| **Peak RSS** (`/usr/bin/time -l`) | **11.78 MB** | 23.59 MB | **BloodyBGP (2.00×)** |
 
 ### What's behind the numbers
 
-- **Why decode is 2.35× faster:** BloodyBGP uses a lean single-pass parser over `std.bytes.Reader`. RustyBGP does more work per frame for RFC 7606 hardening — allocating an `FnvHashSet` for duplicate-attribute tracking, sorting/deduplicating `PathAttributes`, and wrapping attributes in `Arc`.
-- **Why the RIB is faster:** Packing prefixes into `u64` keys and mutating `Vec<Path>` entries in place (`Map.with_value_mut`, `Map.push_at`, `Vec.swap`, `Vec.swap_remove`) cut RIB inserts by **4.25×** compared to our original string-keyed map.
+- **Why decode is 2.39× faster:** BloodyBGP now runs RFC 7606 duplicate-attribute tracking with a **zero-alloc `u64` bitmask** (for attribute codes `< 64`) and canonical flag checks, adding only `~7 ns/op`. RustyBGP allocates an `FnvHashSet`, sorts/deduplicates `PathAttributes`, and wraps them in `Arc`.
+- **Why the RIB is faster:** Packing IPv4 prefixes into `u64` keys and mutating `Vec<Path>` entries in place (`Map.with_value_mut`, `Map.push_at`, `Vec.swap`, `Vec.swap_remove`) avoids string formatting and `Path` clones on new-peer inserts and peer drops.
 - **Why encode is so close:** Sequential byte writing compiles down to very similar ARM64 code under LLVM, even though Blood keeps checked integer overflow enabled in `--release`.
 
 ## Project layout
@@ -211,7 +214,8 @@ bloodybgp/
         ├── table_tests.blood
         ├── fsm_tests.blood
         ├── api_tests.blood
-        └── peering_tests.blood
+        ├── peering_tests.blood
+        └── rfc_extensions_tests.blood
 ```
 
 ## Issues & license

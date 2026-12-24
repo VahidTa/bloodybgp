@@ -7,11 +7,17 @@ pub const BGP_VERSION: u8 = 4u8
 pub const BGP_DEFAULT_PORT: u16 = 1790u16
 pub const AS_TRANS: u16 = 23456u16
 
-// Message type codes (RFC 4271 §4.1)
+// Message type codes (RFC 4271 §4.1, RFC 2918)
 pub const MSG_OPEN: u8 = 1u8
 pub const MSG_UPDATE: u8 = 2u8
 pub const MSG_NOTIFICATION: u8 = 3u8
 pub const MSG_KEEPALIVE: u8 = 4u8
+pub const MSG_ROUTE_REFRESH: u8 = 5u8
+
+// Address Family Identifiers (RFC 4760)
+pub const AFI_IPV4: u16 = 1u16
+pub const AFI_IPV6: u16 = 2u16
+pub const SAFI_UNICAST: u8 = 1u8
 
 // OPEN optional parameter and capability codes (RFC 5492, RFC 6793)
 pub const OPT_PARAM_CAPABILITY: u8 = 2u8
@@ -29,7 +35,7 @@ pub const ATTR_FLAG_TRANSITIVE: u8 = 0x40u8
 pub const ATTR_FLAG_PARTIAL: u8 = 0x20u8
 pub const ATTR_FLAG_EXTENDED: u8 = 0x10u8
 
-// Path attribute type codes (RFC 4271 §5.1, RFC 1997)
+// Path attribute type codes (RFC 4271 §5.1, RFC 1997, RFC 4456, RFC 4760)
 pub const ATTR_ORIGIN: u8 = 1u8
 pub const ATTR_AS_PATH: u8 = 2u8
 pub const ATTR_NEXT_HOP: u8 = 3u8
@@ -37,6 +43,10 @@ pub const ATTR_MED: u8 = 4u8
 pub const ATTR_LOCAL_PREF: u8 = 5u8
 pub const ATTR_ATOMIC_AGGREGATE: u8 = 6u8
 pub const ATTR_COMMUNITIES: u8 = 8u8
+pub const ATTR_ORIGINATOR_ID: u8 = 9u8
+pub const ATTR_CLUSTER_LIST: u8 = 10u8
+pub const ATTR_MP_REACH_NLRI: u8 = 14u8
+pub const ATTR_MP_UNREACH_NLRI: u8 = 15u8
 
 // NOTIFICATION error codes (RFC 4271 §4.5)
 pub const ERR_HEADER: u8 = 1u8
@@ -148,6 +158,231 @@ pub fn Prefix.to_key(p: Prefix) -> u64 {
     (p.addr.to_u64() << 8u64) | p.len.to_u64()
 }
 
+/// 128-bit IPv6 address stored in big-endian halves (`hi` = upper 64 bits, `lo` = lower 64 bits).
+@derive(Copy, Eq, Hash, Show)
+pub struct Ipv6Addr {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub fn Ipv6Addr.from_bytes(raw: [u8]) -> Ipv6Addr fails { std.Malformed } {
+    if raw.len() != 16u64 {
+        fail std.Malformed { at: raw.len() }
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(raw)
+    let hi: u64 = r.u64_be() ?? 0u64
+    let lo: u64 = r.u64_be() ?? 0u64
+    Ipv6Addr { hi, lo }
+}
+
+pub fn Ipv6Addr.push_bytes(ip: Ipv6Addr, mut out: std.bytes.Bytes) {
+    out.push_u64_be(ip.hi)
+    out.push_u64_be(ip.lo)
+}
+
+pub fn Ipv6Addr.to_bytes(ip: Ipv6Addr) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    ip.push_bytes(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn parse_hex_group(s: str) -> u16 fails { std.Malformed } {
+    if s.is_empty() || s.len() > 4u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let val: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            fail std.Malformed { at: i }
+        }
+        val = (val << 4u32) | d
+    }
+    val.to_u16()
+}
+
+fn push_hex_u16_lower(v: u16, mut out: str) {
+    let digits: str = "0123456789abcdef"
+    if v == 0u16 {
+        out.push("0")
+        return
+    }
+    let started: bool = false
+    for shift_i in 0u64..4u64 {
+        let shift: u32 = ((3u64 - shift_i) * 4u64).to_u32()
+        let nib: u64 = ((v.to_u32() >> shift) & 0xfu32).to_u64()
+        if nib != 0u64 || started {
+            started = true
+            let b: u8 = digits.byte(nib)
+            let s: str = std.text.from_utf8_slice([b]) ?? "0"
+            out.push(s)
+        }
+    }
+}
+
+/// Parse an IPv6 address (full 8-group or `::` compressed notation).
+pub fn parse_ipv6(s: str) -> Ipv6Addr fails { std.Malformed } {
+    if s.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let groups: [u16; 8] = [0u16; 8]
+    if s == "::" {
+        return Ipv6Addr { hi: 0u64, lo: 0u64 }
+    }
+    let split_parts: Vec<str> = s.split("::")
+    if split_parts.len() > 2u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    if split_parts.len() == 2u64 {
+        let left_s: str = split_parts[0u64].clone()
+        let right_s: str = split_parts[1u64].clone()
+        let left: Vec<str> = if left_s.is_empty() { [] } else { left_s.split(":") }
+        let right: Vec<str> = if right_s.is_empty() { [] } else { right_s.split(":") }
+        if left.len() + right.len() >= 8u64 {
+            fail std.Malformed { at: 0u64 }
+        }
+        for i in 0u64..left.len() {
+            groups[i] = parse_hex_group(left[i].clone())?
+        }
+        let rstart: u64 = 8u64 - right.len()
+        for i in 0u64..right.len() {
+            groups[rstart + i] = parse_hex_group(right[i].clone())?
+        }
+    } else {
+        let parts: Vec<str> = s.split(":")
+        if parts.len() != 8u64 {
+            fail std.Malformed { at: 0u64 }
+        }
+        for i in 0u64..8u64 {
+            groups[i] = parse_hex_group(parts[i].clone())?
+        }
+    }
+    let hi: u64 = (groups[0u64].to_u64() << 48u64)
+        | (groups[1u64].to_u64() << 32u64)
+        | (groups[2u64].to_u64() << 16u64)
+        | groups[3u64].to_u64()
+    let lo: u64 = (groups[4u64].to_u64() << 48u64)
+        | (groups[5u64].to_u64() << 32u64)
+        | (groups[6u64].to_u64() << 16u64)
+        | groups[7u64].to_u64()
+    Ipv6Addr { hi, lo }
+}
+
+/// Format an [[Ipv6Addr]] using RFC 5952 canonical zero compression.
+pub fn format_ipv6(ip: Ipv6Addr) -> str {
+    let groups: [u16; 8] = [
+        ((ip.hi >> 48u64) & 0xffffu64).to_u16(),
+        ((ip.hi >> 32u64) & 0xffffu64).to_u16(),
+        ((ip.hi >> 16u64) & 0xffffu64).to_u16(),
+        (ip.hi & 0xffffu64).to_u16(),
+        ((ip.lo >> 48u64) & 0xffffu64).to_u16(),
+        ((ip.lo >> 32u64) & 0xffffu64).to_u16(),
+        ((ip.lo >> 16u64) & 0xffffu64).to_u16(),
+        (ip.lo & 0xffffu64).to_u16(),
+    ]
+    // Find longest run of zeroes of length >= 2.
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    for i in 0u64..8u64 {
+        if groups[i] == 0u16 {
+            if cur_len == 0u64 {
+                cur_start = i
+            }
+            cur_len += 1u64
+            if cur_len > best_len && cur_len >= 2u64 {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0u64
+        }
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if i == best_start && best_len >= 2u64 {
+            out.push("::")
+            i += best_len
+            if i >= 8u64 {
+                break
+            }
+        } else {
+            if i > 0u64 && !(best_len >= 2u64 && i == best_start + best_len) {
+                out.push(":")
+            }
+            push_hex_u16_lower(groups[i], mut out)
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn mask_ipv6(addr: Ipv6Addr, len: u8) -> Ipv6Addr {
+    if len == 0u8 {
+        Ipv6Addr { hi: 0u64, lo: 0u64 }
+    } else if len < 64u8 {
+        let shift: u64 = (64u8 - len).to_u64()
+        Ipv6Addr { hi: (addr.hi >> shift) << shift, lo: 0u64 }
+    } else if len == 64u8 {
+        Ipv6Addr { hi: addr.hi, lo: 0u64 }
+    } else if len < 128u8 {
+        let shift: u64 = (128u8 - len).to_u64()
+        Ipv6Addr { hi: addr.hi, lo: (addr.lo >> shift) << shift }
+    } else {
+        addr
+    }
+}
+
+/// Canonical IPv6 CIDR prefix with masked host bits.
+@derive(Copy, Eq, Hash, Show)
+pub struct Ipv6Prefix {
+    pub addr: Ipv6Addr,
+    pub len: u8,
+}
+
+pub fn Ipv6Prefix.new(addr: Ipv6Addr, len: u8) -> Ipv6Prefix fails { std.Malformed } {
+    if len > 128u8 {
+        fail std.Malformed { at: len.to_u64() }
+    }
+    Ipv6Prefix { addr: mask_ipv6(addr, len), len }
+}
+
+pub fn parse_ipv6_prefix(s: str) -> Ipv6Prefix fails { std.Malformed } {
+    let parts: Vec<str> = s.split("/")
+    if parts.len() != 2u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let ip_s: str = parts[0u64].clone()
+    let len_s: str = parts[1u64].clone()
+    let addr: Ipv6Addr = parse_ipv6(ip_s)?
+    if len_s.is_empty() {
+        fail std.Malformed { at: ip_s.len() }
+    }
+    let plen: u64 = try {
+        std.num.parse_u64(len_s)?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: ip_s.len() },
+        std.Overflow => fail std.Malformed { at: ip_s.len() },
+    }
+    if plen > 128u64 {
+        fail std.Malformed { at: plen }
+    }
+    Ipv6Prefix.new(addr, plen.to_u8())?
+}
+
+pub fn Ipv6Prefix.to_cidr(p: Ipv6Prefix) -> str {
+    let ip_s: str = format_ipv6(p.addr)
+    "$ip_s/${p.len}"
+}
+
 pub fn format_community(c: u32) -> str {
     let hi: u32 = (c >> 16u32) & 0xffffu32
     let lo: u32 = c & 0xffffu32
@@ -257,11 +492,30 @@ pub fn OpenMessage.effective_as(m: OpenMessage) -> u32 {
     m.my_as.to_u32()
 }
 
-/// Build an OPEN message announcing standard BGP-4 capabilities including 4-byte ASN.
+pub fn OpenMessage.supports_ipv6(m: OpenMessage) -> bool {
+    for cap in m.capabilities {
+        if cap is .MultiProtocol { afi, safi } && afi == AFI_IPV6 && safi == SAFI_UNICAST {
+            return true
+        }
+    }
+    false
+}
+
+pub fn OpenMessage.supports_route_refresh(m: OpenMessage) -> bool {
+    for cap in m.capabilities {
+        if cap is .RouteRefresh {
+            return true
+        }
+    }
+    false
+}
+
+/// Build an OPEN message announcing IPv4/IPv6 unicast, Route Refresh, and 4-byte ASN capabilities.
 pub fn OpenMessage.new(local_as: u32, hold_time: u16, bgp_id: u32) -> OpenMessage {
     let my_as: u16 = if local_as > 65535u32 { AS_TRANS } else { local_as.to_u16() }
     let caps: Vec<Capability> = [
-        .MultiProtocol { afi: 1u16, safi: 1u8 },
+        .MultiProtocol { afi: AFI_IPV4, safi: SAFI_UNICAST },
+        .MultiProtocol { afi: AFI_IPV6, safi: SAFI_UNICAST },
         .RouteRefresh,
         .FourOctetAs { asn: local_as },
     ]
@@ -274,7 +528,14 @@ pub fn OpenMessage.new(local_as: u32, hold_time: u16, bgp_id: u32) -> OpenMessag
     }
 }
 
-/// BGP path attribute (RFC 4271 §5.1).
+/// Outcome of RFC 7606 UPDATE error handling.
+@derive(Copy, Eq, Show)
+pub enum UpdateAction {
+    Normal,
+    TreatAsWithdraw,
+}
+
+/// BGP path attribute (RFC 4271 §5.1, RFC 4456, RFC 4760).
 @derive(Eq, Show)
 pub enum PathAttr {
     Origin(Origin),
@@ -284,15 +545,29 @@ pub enum PathAttr {
     LocalPref(u32),
     AtomicAggregate,
     Communities(Vec<u32>),
+    OriginatorId(u32),
+    ClusterList(Vec<u32>),
+    MpReachNlri { afi: u16, safi: u8, next_hop: Vec<u8>, nlri: Vec<Ipv6Prefix> },
+    MpUnreachNlri { afi: u16, safi: u8, withdrawn: Vec<Ipv6Prefix> },
     Unknown { flags: u8, code: u8, data: Vec<u8> },
 }
 
-/// BGP UPDATE message (RFC 4271 §4.3).
+/// BGP UPDATE message (RFC 4271 §4.3, RFC 7606).
 @derive(Eq, Show)
 pub struct UpdateMessage {
     pub withdrawn: Vec<Prefix>,
     pub attrs: Vec<PathAttr>,
     pub nlri: Vec<Prefix>,
+    pub rfc7606_action: UpdateAction = .Normal,
+    pub discarded_attrs: u8 = 0u8,
+}
+
+/// BGP ROUTE-REFRESH message (RFC 2918).
+@derive(Copy, Eq, Show)
+pub struct RouteRefreshMessage {
+    pub afi: u16,
+    pub reserved: u8 = 0u8,
+    pub safi: u8,
 }
 
 /// BGP NOTIFICATION message (RFC 4271 §4.5).
@@ -310,6 +585,7 @@ pub enum BgpMessage {
     Update(UpdateMessage),
     Notification(NotificationMessage),
     Keepalive,
+    RouteRefresh(RouteRefreshMessage),
 }
 
 /// Errors returned by [[decode_message]].
@@ -347,6 +623,42 @@ fn decode_prefix(mut r: std.bytes.Reader) -> Prefix fails { DecodeError } {
         addr = addr | (raw[i].to_u32() << shift)
     }
     Prefix { addr: mask_ipv4(addr, plen), len: plen }
+}
+
+fn push_ipv6_prefix(p: Ipv6Prefix, mut out: std.bytes.Bytes) {
+    out.push_byte(p.len)
+    let nbytes: u64 = (p.len.to_u64() + 7u64) / 8u64
+    let masked: Ipv6Addr = mask_ipv6(p.addr, p.len)
+    for i in 0u64..nbytes {
+        if i < 8u64 {
+            let shift: u64 = (7u64 - i) * 8u64
+            out.push_byte(((masked.hi >> shift) & 0xffu64).to_u8())
+        } else {
+            let shift: u64 = (15u64 - i) * 8u64
+            out.push_byte(((masked.lo >> shift) & 0xffu64).to_u8())
+        }
+    }
+}
+
+fn decode_ipv6_prefix(mut r: std.bytes.Reader) -> Ipv6Prefix fails { DecodeError } {
+    let .Some(plen) = r.u8() else { fail DecodeError.Truncated }
+    if plen > 128u8 {
+        fail DecodeError.BadUpdate { subcode: 10u8 }
+    }
+    let nbytes: u64 = (plen.to_u64() + 7u64) / 8u64
+    let .Some(raw) = r.take(nbytes) else { fail DecodeError.Truncated }
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0u64..nbytes {
+        if i < 8u64 {
+            let shift: u64 = (7u64 - i) * 8u64
+            hi = hi | (raw[i].to_u64() << shift)
+        } else {
+            let shift: u64 = (15u64 - i) * 8u64
+            lo = lo | (raw[i].to_u64() << shift)
+        }
+    }
+    Ipv6Prefix { addr: mask_ipv6(Ipv6Addr { hi, lo }, plen), len: plen }
 }
 
 fn push_attr_framed(flags: u8, code: u8, payload: [u8], mut out: std.bytes.Bytes) {
@@ -415,6 +727,39 @@ fn encode_attr(attr: PathAttr, four_byte_as: bool, mut out: std.bytes.Bytes) {
                 p.push_u32_be(c)
             }
             push_attr_framed(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_COMMUNITIES, p.view_of(), mut out)
+        },
+        .OriginatorId(id) => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            p.push_u32_be(id)
+            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_ORIGINATOR_ID, p.view_of(), mut out)
+        },
+        .ClusterList(ids) => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ids.len() * 4u64)
+            for id in ids {
+                p.push_u32_be(id)
+            }
+            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_CLUSTER_LIST, p.view_of(), mut out)
+        },
+        .MpReachNlri { afi, safi, next_hop, nlri } => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            p.push_u16_be(afi)
+            p.push_byte(safi)
+            p.push_byte(next_hop.len().to_u8())
+            p.push_bytes(next_hop.view_of())
+            p.push_byte(0u8) // reserved
+            for pfx in nlri {
+                push_ipv6_prefix(pfx, mut p)
+            }
+            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, p.view_of(), mut out)
+        },
+        .MpUnreachNlri { afi, safi, withdrawn } => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            p.push_u16_be(afi)
+            p.push_byte(safi)
+            for pfx in withdrawn {
+                push_ipv6_prefix(pfx, mut p)
+            }
+            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_MP_UNREACH_NLRI, p.view_of(), mut out)
         },
         .Unknown { flags, code, data } => {
             push_attr_framed(flags, code, data.view_of(), mut out)
@@ -509,6 +854,12 @@ pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.By
         .Keepalive => {
             out.push_byte(MSG_KEEPALIVE)
         },
+        .RouteRefresh(rr) => {
+            out.push_byte(MSG_ROUTE_REFRESH)
+            out.push_u16_be(rr.afi)
+            out.push_byte(rr.reserved)
+            out.push_byte(rr.safi)
+        },
     }
     let total_len: u64 = out.len() - start
     out.put_u16_be(start + 16u64, total_len.to_u16())
@@ -583,6 +934,50 @@ fn decode_as_path(val: [u8], four_byte_as: bool) -> Vec<AsPathSegment> fails { D
     segs
 }
 
+fn canonical_attr_flags(code: u8) -> Option<u8> {
+    match code {
+        1u8 | 2u8 | 3u8 | 5u8 | 6u8 => .Some(ATTR_FLAG_TRANSITIVE),
+        4u8 | 9u8 | 10u8 | 14u8 | 15u8 => .Some(ATTR_FLAG_OPTIONAL),
+        8u8 => .Some(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE),
+        _ => .None,
+    }
+}
+
+fn attr_flags_match(flags: u8, expected: u8) -> bool {
+    let mask: u8 = ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE
+    (flags & mask) == expected
+}
+
+fn convert_to_treat_as_withdraw(
+    move withdrawn: Vec<Prefix>,
+    move attrs: Vec<PathAttr>,
+    move nlri: Vec<Prefix>,
+    discarded_attrs: u8,
+) -> UpdateMessage {
+    for p in nlri {
+        withdrawn.push(p)
+    }
+    let out_attrs: Vec<PathAttr> = []
+    for attr in move attrs {
+        match attr {
+            .MpReachNlri { afi, safi, nlri: v6_nlri, .. } => {
+                out_attrs.push(.MpUnreachNlri { afi, safi, withdrawn: v6_nlri })
+            },
+            .MpUnreachNlri { afi, safi, withdrawn: v6_wd } => {
+                out_attrs.push(.MpUnreachNlri { afi, safi, withdrawn: v6_wd })
+            },
+            _ => (),
+        }
+    }
+    UpdateMessage {
+        withdrawn,
+        attrs: out_attrs,
+        nlri: [],
+        rfc7606_action: .TreatAsWithdraw,
+        discarded_attrs,
+    }
+}
+
 fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { DecodeError } {
     let r: std.bytes.Reader = std.bytes.Reader.new(body)
     let .Some(wlen) = r.u16_be() else { fail DecodeError.Truncated }
@@ -597,60 +992,132 @@ fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { Decode
     let .Some(abytes) = r.take(alen.to_u64()) else { fail DecodeError.Truncated }
     let attrs: Vec<PathAttr> = []
     let ar: std.bytes.Reader = std.bytes.Reader.new(abytes)
+
+    // RFC 7606 zero-alloc duplicate tracking: 64-bit mask for codes 0..63, Vec only for >= 64.
+    let seen_lo: u64 = 0u64
+    let seen_hi: Vec<u8> = []
+    let treat_as_withdraw: bool = false
+    let discarded_attrs: u8 = 0u8
+
     while ar.remaining() > 0u64 {
-        let .Some(flags) = ar.u8() else { fail DecodeError.BadUpdate { subcode: 4u8 } }
-        let .Some(code) = ar.u8() else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+        let .Some(flags) = ar.u8() else {
+            treat_as_withdraw = true
+            break
+        }
+        let .Some(code) = ar.u8() else {
+            treat_as_withdraw = true
+            break
+        }
         let attr_len: u64 = if (flags & ATTR_FLAG_EXTENDED) != 0u8 {
-            let .Some(n) = ar.u16_be() else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+            let .Some(n) = ar.u16_be() else {
+                treat_as_withdraw = true
+                break
+            }
             n.to_u64()
         } else {
-            let .Some(n) = ar.u8() else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+            let .Some(n) = ar.u8() else {
+                treat_as_withdraw = true
+                break
+            }
             n.to_u64()
         }
-        let .Some(val) = ar.take(attr_len) else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+        let .Some(val) = ar.take(attr_len) else {
+            treat_as_withdraw = true
+            break
+        }
+
+        // Duplicate attribute check (RFC 7606 §3(g))
+        let is_dup: bool = if code < 64u8 {
+            let bit: u64 = 1u64 << code.to_u64()
+            if (seen_lo & bit) != 0u64 {
+                true
+            } else {
+                seen_lo = seen_lo | bit
+                false
+            }
+        } else {
+            let found_hi: bool = false
+            for sc in seen_hi {
+                if sc == code {
+                    found_hi = true
+                    break
+                }
+            }
+            if !found_hi {
+                seen_hi.push(code)
+            }
+            found_hi
+        }
+        if is_dup {
+            if code == ATTR_MP_REACH_NLRI || code == ATTR_MP_UNREACH_NLRI {
+                fail DecodeError.BadUpdate { subcode: 1u8 }
+            }
+            discarded_attrs = discarded_attrs + 1u8
+            continue
+        }
+
+        // Canonical attribute flags check (RFC 7606 §7)
+        if canonical_attr_flags(code) is .Some(expected) {
+            if !attr_flags_match(flags, expected) {
+                if code == ATTR_MP_REACH_NLRI || code == ATTR_MP_UNREACH_NLRI {
+                    fail DecodeError.BadUpdate { subcode: 1u8 }
+                }
+                treat_as_withdraw = true
+                continue
+            }
+        }
+
         if code == ATTR_ORIGIN {
             if val.len() != 1u64 {
-                fail DecodeError.BadUpdate { subcode: 5u8 }
+                treat_as_withdraw = true
+                continue
             }
-            let o: Origin = match val[0u64] {
-                0u8 => .Igp,
-                1u8 => .Egp,
-                2u8 => .Incomplete,
-                _ => fail DecodeError.BadUpdate { subcode: 6u8 },
+            match val[0u64] {
+                0u8 => attrs.push(.Origin(.Igp)),
+                1u8 => attrs.push(.Origin(.Egp)),
+                2u8 => attrs.push(.Origin(.Incomplete)),
+                _ => treat_as_withdraw = true,
             }
-            attrs.push(.Origin(o))
         } else if code == ATTR_AS_PATH {
-            let segs: Vec<AsPathSegment> = decode_as_path(val, four_byte_as)?
-            attrs.push(.AsPath(move segs))
+            match (try decode_as_path(val, four_byte_as)) {
+                .Ok(segs) => attrs.push(.AsPath(move segs)),
+                .Err(_) => treat_as_withdraw = true,
+            }
         } else if code == ATTR_NEXT_HOP {
             if val.len() != 4u64 {
-                fail DecodeError.BadUpdate { subcode: 5u8 }
+                treat_as_withdraw = true
+                continue
             }
             let nr: std.bytes.Reader = std.bytes.Reader.new(val)
             let ip: u32 = nr.u32_be() ?? 0u32
             attrs.push(.NextHop(ip))
         } else if code == ATTR_MED {
             if val.len() != 4u64 {
-                fail DecodeError.BadUpdate { subcode: 5u8 }
+                treat_as_withdraw = true
+                continue
             }
             let mr: std.bytes.Reader = std.bytes.Reader.new(val)
             let med: u32 = mr.u32_be() ?? 0u32
             attrs.push(.Med(med))
         } else if code == ATTR_LOCAL_PREF {
             if val.len() != 4u64 {
-                fail DecodeError.BadUpdate { subcode: 5u8 }
+                treat_as_withdraw = true
+                continue
             }
             let lr: std.bytes.Reader = std.bytes.Reader.new(val)
             let pref: u32 = lr.u32_be() ?? 0u32
             attrs.push(.LocalPref(pref))
         } else if code == ATTR_ATOMIC_AGGREGATE {
             if val.len() != 0u64 {
-                fail DecodeError.BadUpdate { subcode: 5u8 }
+                // RFC 7606 §7.7: discard malformed ATOMIC_AGGREGATE
+                discarded_attrs = discarded_attrs + 1u8
+                continue
             }
             attrs.push(.AtomicAggregate)
         } else if code == ATTR_COMMUNITIES {
             if (val.len() % 4u64) != 0u64 {
-                fail DecodeError.BadUpdate { subcode: 5u8 }
+                treat_as_withdraw = true
+                continue
             }
             let cr: std.bytes.Reader = std.bytes.Reader.new(val)
             let comms: Vec<u32> = Vec.with_capacity<u32>(val.len() / 4u64)
@@ -659,6 +1126,55 @@ fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { Decode
                 comms.push(c)
             }
             attrs.push(.Communities(move comms))
+        } else if code == ATTR_ORIGINATOR_ID {
+            if val.len() != 4u64 {
+                treat_as_withdraw = true
+                continue
+            }
+            let ordr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let id: u32 = ordr.u32_be() ?? 0u32
+            attrs.push(.OriginatorId(id))
+        } else if code == ATTR_CLUSTER_LIST {
+            if (val.len() % 4u64) != 0u64 {
+                treat_as_withdraw = true
+                continue
+            }
+            let clr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let ids: Vec<u32> = Vec.with_capacity<u32>(val.len() / 4u64)
+            while clr.remaining() > 0u64 {
+                let id: u32 = clr.u32_be() ?? 0u32
+                ids.push(id)
+            }
+            attrs.push(.ClusterList(move ids))
+        } else if code == ATTR_MP_REACH_NLRI {
+            let mpr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let .Some(afi) = mpr.u16_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+            let .Some(safi) = mpr.u8() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+            let .Some(nh_len) = mpr.u8() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+            let .Some(nh_raw) = mpr.take(nh_len.to_u64()) else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+            let nh_vec: Vec<u8> = nh_raw.to_vec()
+            let .Some(_) = mpr.u8() else { fail DecodeError.BadUpdate { subcode: 1u8 } } // reserved
+            let mp_nlri: Vec<Ipv6Prefix> = []
+            if afi == AFI_IPV6 && safi == SAFI_UNICAST {
+                if nh_len != 16u8 && nh_len != 32u8 {
+                    fail DecodeError.BadUpdate { subcode: 1u8 }
+                }
+                while mpr.remaining() > 0u64 {
+                    mp_nlri.push(decode_ipv6_prefix(mut mpr)?)
+                }
+            }
+            attrs.push(.MpReachNlri { afi, safi, next_hop: nh_vec, nlri: mp_nlri })
+        } else if code == ATTR_MP_UNREACH_NLRI {
+            let mpu: std.bytes.Reader = std.bytes.Reader.new(val)
+            let .Some(afi) = mpu.u16_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+            let .Some(safi) = mpu.u8() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+            let mp_wd: Vec<Ipv6Prefix> = []
+            if afi == AFI_IPV6 && safi == SAFI_UNICAST {
+                while mpu.remaining() > 0u64 {
+                    mp_wd.push(decode_ipv6_prefix(mut mpu)?)
+                }
+            }
+            attrs.push(.MpUnreachNlri { afi, safi, withdrawn: mp_wd })
         } else {
             attrs.push(.Unknown { flags, code, data: val.to_vec() })
         }
@@ -668,7 +1184,27 @@ fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { Decode
     while r.remaining() > 0u64 {
         nlri.push(decode_prefix(mut r)?)
     }
-    UpdateMessage { withdrawn, attrs, nlri }
+    if treat_as_withdraw {
+        return convert_to_treat_as_withdraw(move withdrawn, move attrs, move nlri, discarded_attrs)
+    }
+    UpdateMessage {
+        withdrawn,
+        attrs,
+        nlri,
+        rfc7606_action: .Normal,
+        discarded_attrs,
+    }
+}
+
+fn decode_route_refresh(body: [u8]) -> RouteRefreshMessage fails { DecodeError } {
+    if body.len() != 4u64 {
+        fail DecodeError.BadLength { len: (BGP_HEADER_LEN + body.len()).to_u16() }
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(body)
+    let afi: u16 = r.u16_be() ?? 0u16
+    let reserved: u8 = r.u8() ?? 0u8
+    let safi: u8 = r.u8() ?? 0u8
+    RouteRefreshMessage { afi, reserved, safi }
 }
 
 fn decode_notification(body: [u8]) -> NotificationMessage fails { DecodeError } {
@@ -717,6 +1253,7 @@ pub fn decode_message(buf: [u8], four_byte_as: bool) -> (BgpMessage, u64) fails 
             }
             .Keepalive
         },
+        5u8 => .RouteRefresh(decode_route_refresh(body)?),
         _ => fail DecodeError.UnknownType { msg_type },
     }
     (msg, msg_len)

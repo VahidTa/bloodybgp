@@ -1,0 +1,373 @@
+/// Tests for MP-BGP IPv6 Unicast (RFC 4760), RFC 7606 error handling,
+/// Route Reflector (RFC 4456), and Route Refresh (RFC 2918).
+namespace bloodybgp
+
+fn wrap_raw_update(attrs_raw: [u8], nlri_raw: [u8]) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u16_be(0u16) // withdrawn_len = 0
+    body.push_u16_be(attrs_raw.len().to_u16())
+    body.push_bytes(attrs_raw)
+    body.push_bytes(nlri_raw)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 {
+        out.push_byte(0xffu8)
+    }
+    out.push_u16_be((BGP_HEADER_LEN + body.len()).to_u16())
+    out.push_byte(MSG_UPDATE)
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "IPv6 address and CIDR prefix parsing and RFC 5952 formatting" {
+    assert format_ipv6(parse_ipv6("::")?) == "::"
+    assert format_ipv6(parse_ipv6("::1")?) == "::1"
+    assert format_ipv6(parse_ipv6("2001:0db8:0000:0000:0000:0000:0000:0001")?) == "2001:db8::1"
+    assert format_ipv6(parse_ipv6("fe80::1")?) == "fe80::1"
+
+    let p32: Ipv6Prefix = parse_ipv6_prefix("2001:db8:abcd:1234::1/32")?
+    assert p32.to_cidr() == "2001:db8::/32"
+
+    let p64: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1:2:ffff::9/64")?
+    assert p64.to_cidr() == "2001:db8:1:2::/64"
+
+    let p0: Ipv6Prefix = parse_ipv6_prefix("2001:db8::1/0")?
+    assert p0.to_cidr() == "::/0"
+
+    let p128: Ipv6Prefix = parse_ipv6_prefix("2001:db8::42/128")?
+    assert p128.to_cidr() == "2001:db8::42/128"
+
+    assert (try parse_ipv6("2001::db8::1")) is .Err(_)
+    assert (try parse_ipv6("gggg::1")) is .Err(_)
+    assert (try parse_ipv6_prefix("2001:db8::/129")) is .Err(_)
+    assert (try parse_ipv6_prefix("2001:db8::")) is .Err(_)
+}
+
+test "MP_REACH_NLRI, MP_UNREACH_NLRI, ORIGINATOR_ID, CLUSTER_LIST, and ROUTE_REFRESH round-trip" {
+    let nh16: Vec<u8> = parse_ipv6("2001:db8::1")?.to_bytes()
+    let nh32: Vec<u8> = parse_ipv6("2001:db8::2")?.to_bytes()
+    let ll: Vec<u8> = parse_ipv6("fe80::2")?.to_bytes()
+    for b in ll {
+        nh32.push(b)
+    }
+
+    let p1: Ipv6Prefix = parse_ipv6_prefix("2001:db8:100::/48")?
+    let p2: Ipv6Prefix = parse_ipv6_prefix("2001:db8:200::/64")?
+    let p3: Ipv6Prefix = parse_ipv6_prefix("2001:db8:300::1/128")?
+    let oid: u32 = parse_ipv4("10.1.1.1")?
+    let c1: u32 = parse_ipv4("10.2.2.2")?
+    let c2: u32 = parse_ipv4("10.3.3.3")?
+
+    let upd: UpdateMessage = UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+            .OriginatorId(oid),
+            .ClusterList([c1, c2]),
+            .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: nh16, nlri: [p1, p2] },
+            .MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: [p3] },
+        ],
+        nlri: [],
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message(.Update(upd.clone()), true, mut buf)
+    let (dec, consumed): (BgpMessage, u64) = decode_message(buf.view_of(), true)?
+    assert consumed == buf.len()
+    match dec {
+        .Update(u) => assert u == upd,
+        _ => assert false,
+    }
+
+    // 32-byte global + link-local IPv6 next hop round-trip
+    let upd32: UpdateMessage = UpdateMessage {
+        withdrawn: [],
+        attrs: [.MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: nh32, nlri: [p1] }],
+        nlri: [],
+    }
+    buf.clear()
+    encode_message(.Update(upd32.clone()), true, mut buf)
+    let (dec32, _): (BgpMessage, u64) = decode_message(buf.view_of(), true)?
+    match dec32 {
+        .Update(u) => assert u == upd32,
+        _ => assert false,
+    }
+
+    // ROUTE-REFRESH (23 bytes on wire)
+    let rr: RouteRefreshMessage = RouteRefreshMessage { afi: AFI_IPV6, reserved: 0u8, safi: SAFI_UNICAST }
+    buf.clear()
+    encode_message(.RouteRefresh(rr), true, mut buf)
+    assert buf.len() == 23u64
+    let (drr, nrr): (BgpMessage, u64) = decode_message(buf.view_of(), true)?
+    assert nrr == 23u64
+    assert drr == .RouteRefresh(rr)
+}
+
+test "RFC 7606 duplicate discard, treat-as-withdraw, and MP_REACH duplicate reset" {
+    // 1. Duplicate MED discards the second copy and keeps the first (value = 10)
+    let attrs_dup: std.bytes.Bytes = std.bytes.Bytes.new()
+    attrs_dup.push_byte(ATTR_FLAG_OPTIONAL)
+    attrs_dup.push_byte(ATTR_MED)
+    attrs_dup.push_byte(4u8)
+    attrs_dup.push_u32_be(10u32)
+    attrs_dup.push_byte(ATTR_FLAG_OPTIONAL)
+    attrs_dup.push_byte(ATTR_MED)
+    attrs_dup.push_byte(4u8)
+    attrs_dup.push_u32_be(99u32)
+    let nlri_24: [u8; 4] = [24u8, 203u8, 0u8, 113u8]
+    let f1: std.bytes.Bytes = wrap_raw_update(attrs_dup.view_of(), nlri_24)
+    let (m1, _): (BgpMessage, u64) = decode_message(f1.view_of(), true)?
+    match m1 {
+        .Update(u) => {
+            assert u.rfc7606_action == .Normal
+            assert u.discarded_attrs == 1u8
+            assert u.nlri.len() == 1u64
+            let saw_med_10: bool = false
+            for a in u.attrs {
+                if a is .Med(10u32) { saw_med_10 = true }
+            }
+            assert saw_med_10
+        },
+        _ => assert false,
+    }
+
+    // 2. Malformed ORIGIN value (99) triggers treat-as-withdraw (NLRI moved to withdrawn)
+    let attrs_bad_orig: std.bytes.Bytes = std.bytes.Bytes.new()
+    attrs_bad_orig.push_byte(ATTR_FLAG_TRANSITIVE)
+    attrs_bad_orig.push_byte(ATTR_ORIGIN)
+    attrs_bad_orig.push_byte(1u8)
+    attrs_bad_orig.push_byte(99u8)
+    let f2: std.bytes.Bytes = wrap_raw_update(attrs_bad_orig.view_of(), nlri_24)
+    let (m2, _): (BgpMessage, u64) = decode_message(f2.view_of(), true)?
+    match m2 {
+        .Update(u) => {
+            assert u.rfc7606_action == .TreatAsWithdraw
+            assert u.nlri.is_empty()
+            assert u.withdrawn == [parse_prefix("203.0.113.0/24")?]
+        },
+        _ => assert false,
+    }
+
+    // 3. Malformed ATOMIC_AGGREGATE (non-zero length) is discarded per RFC 7606 §7.7
+    let attrs_bad_aa: std.bytes.Bytes = std.bytes.Bytes.new()
+    attrs_bad_aa.push_byte(ATTR_FLAG_TRANSITIVE)
+    attrs_bad_aa.push_byte(ATTR_ATOMIC_AGGREGATE)
+    attrs_bad_aa.push_byte(1u8)
+    attrs_bad_aa.push_byte(0u8)
+    let f3: std.bytes.Bytes = wrap_raw_update(attrs_bad_aa.view_of(), nlri_24)
+    let (m3, _): (BgpMessage, u64) = decode_message(f3.view_of(), true)?
+    match m3 {
+        .Update(u) => {
+            assert u.rfc7606_action == .Normal
+            assert u.discarded_attrs == 1u8
+            assert u.nlri.len() == 1u64
+        },
+        _ => assert false,
+    }
+
+    // 4. Duplicate MP_REACH_NLRI fails with BadUpdate (session reset)
+    let attrs_dup_mp: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..2u64 {
+        attrs_dup_mp.push_byte(ATTR_FLAG_OPTIONAL)
+        attrs_dup_mp.push_byte(ATTR_MP_REACH_NLRI)
+        attrs_dup_mp.push_byte(4u8)
+        attrs_dup_mp.push_u16_be(AFI_IPV6)
+        attrs_dup_mp.push_byte(SAFI_UNICAST)
+        attrs_dup_mp.push_byte(0u8)
+    }
+    let f4: std.bytes.Bytes = wrap_raw_update(attrs_dup_mp.view_of(), [])
+    assert (try decode_message(f4.view_of(), true)) is .Err(.BadUpdate { .. })
+}
+
+test "Route Reflector rules, loop detection, and CLUSTER_LIST tie-breaker" {
+    let pfx: Prefix = parse_prefix("198.51.100.0/24")?
+    let rr_id: u32 = parse_ipv4("1.1.1.1")?
+    let client1: u32 = parse_ipv4("10.0.0.1")?
+    let client2: u32 = parse_ipv4("10.0.0.2")?
+    let nonclient1: u32 = parse_ipv4("10.0.0.3")?
+    let nonclient2: u32 = parse_ipv4("10.0.0.4")?
+
+    let from_client: Path = Path {
+        prefix: pfx,
+        peer_ip: client1,
+        peer_bgp_id: client1,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: client1,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+        from_rr_client: true,
+        originator_id: .None,
+        cluster_list: [],
+    }
+
+    // Client -> Client reflection allowed; sets ORIGINATOR_ID and prepends CLUSTER_LIST
+    let .Some(ref_c2c) = build_update_for_peer_rr(65001u32, rr_id, rr_id, client2, true, true, from_client) else {
+        assert false
+        return
+    }
+    let saw_oid: bool = false
+    let saw_cl: bool = false
+    for a in ref_c2c.attrs {
+        match a {
+            .OriginatorId(id) => saw_oid = id == client1,
+            .ClusterList(cl) => saw_cl = cl == [rr_id],
+            _ => (),
+        }
+    }
+    assert saw_oid && saw_cl
+
+    // Non-client -> Client reflection allowed
+    let from_nonclient: Path = Path {
+        prefix: pfx,
+        peer_ip: nonclient1,
+        peer_bgp_id: nonclient1,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: nonclient1,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+        from_rr_client: false,
+        originator_id: .None,
+        cluster_list: [],
+    }
+    assert build_update_for_peer_rr(65001u32, rr_id, rr_id, client2, true, true, from_nonclient) is .Some(_)
+
+    // Non-client -> Non-client blocked by split-horizon
+    assert build_update_for_peer_rr(65001u32, rr_id, rr_id, nonclient2, true, false, from_nonclient) is .None
+
+    // Loop detection: ORIGINATOR_ID == local router ID or CLUSTER_LIST contains local cluster ID
+    assert has_rr_loop(.Some(rr_id), [], rr_id, rr_id)
+    assert has_rr_loop(.Some(client1), [rr_id], rr_id, rr_id)
+    assert !has_rr_loop(.Some(client1), [client2], rr_id, rr_id)
+
+    // Shortest CLUSTER_LIST wins when originator IDs match
+    let short_cl: Path = Path {
+        prefix: pfx,
+        peer_ip: client2,
+        peer_bgp_id: client2,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: client2,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+        from_rr_client: true,
+        originator_id: .Some(client1),
+        cluster_list: [rr_id],
+    }
+    let long_cl: Path = Path {
+        prefix: pfx,
+        peer_ip: client1,
+        peer_bgp_id: client1,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: client1,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+        from_rr_client: true,
+        originator_id: .Some(client1),
+        cluster_list: [rr_id, nonclient1],
+    }
+    assert compare_paths(short_cl, long_cl) is .Less
+}
+
+test "end-to-end dual-stack IPv6 propagation and ROUTE_REFRESH over wire bytes" {
+    let ip_a: u32 = parse_ipv4("10.0.0.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+    let a: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    let b: DaemonState = mk_test_daemon(65002u32, "10.0.0.2")?
+    assert a.add_peer(PeerConfig { peer_ip: ip_b, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: false, description: "B" })
+    assert b.add_peer(PeerConfig { peer_ip: ip_a, peer_port: 1790u16, remote_as: 65001u32, hold_time: 90u16, passive: true, description: "A" })
+
+    let pfx6: Ipv6Prefix = parse_ipv6_prefix("2001:db8:42::/48")?
+    let nh6: Ipv6Addr = parse_ipv6("2001:db8::1")?
+    a.inject_v6_route(Ipv6Path {
+        prefix: pfx6,
+        peer_ip: ip_a,
+        peer_bgp_id: ip_a,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: nh6,
+        med: .Some(20u32),
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+    })
+
+    let a_open = a.on_peer_connected(ip_b, 10u64)
+    let b_open = b.on_peer_connected(ip_a, 10u64)
+    let b_ka = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_open, true, 20u64)
+    let a_ka = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_open, true, 20u64)
+    let _ = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_ka, true, 30u64)
+    let a_out = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_ka, true, 30u64)
+    let _ = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_out, true, 40u64)
+
+    assert b.rib.best_v6_path(pfx6) is .Some(p6) && p6.as_path[0u64].asns == [65001u32] && p6.next_hop == nh6
+
+    // B sends ROUTE-REFRESH for IPv6 unicast -> A replies with a dump containing pfx6
+    assert b.request_route_refresh(ip_a, AFI_IPV6, SAFI_UNICAST)
+    let (rr_msgs, _): (Vec<BgpMessage>, bool) = b.drain_peer_outbox(ip_a)
+    let dump: Vec<BgpMessage> = exchange_wire_messages(mut b, ip_b, mut a, ip_a, rr_msgs, true, 50u64)
+    assert dump.len() == 1u64
+    assert dump[0u64] is .Update(_)
+
+    // A withdraws the IPv6 route -> B removes it
+    assert a.withdraw_local_v6_route(pfx6)
+    let (wd, _): (Vec<BgpMessage>, bool) = a.drain_peer_outbox(ip_b)
+    let _ = exchange_wire_messages(mut a, ip_a, mut b, ip_b, wd, true, 60u64)
+    assert b.rib.v6_prefix_count() == 0u64
+}
+
+test "HTTP API handles IPv6 routes and POST /peers/{ip}/refresh" {
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "1.1.1.1")?)
+    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+        // Inject IPv6 route
+        let inj6: http.Response = http.call(
+            http.Method.Post,
+            "/rib",
+            "Content-Type: application/json\r\n",
+            r#"{"prefix":"2001:db8:cafe::/48","next_hop":"2001:db8::1","origin":"igp"}"#,
+        )
+        assert inj6.status == 201u16
+
+        let g: GlobalStatus = std.json.decode<GlobalStatus>(std.bytes.to_str(http.call(http.Method.Get, "/global").body.as_bytes())?)?
+        assert g.v6_prefix_count == 1u64
+
+        let routes: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(http.call(http.Method.Get, "/rib").body.as_bytes())?)?
+        assert routes.len() == 1u64 && routes[0u64].family == "ipv6" && routes[0u64].prefix == "2001:db8:cafe::/48"
+
+        // Refresh unknown peer -> 404
+        assert http.call(http.Method.Post, "/peers/10.0.0.2/refresh").status == 404u16
+
+        // Add peer (Idle, not established) -> refresh returns 409
+        assert http.call(
+            http.Method.Post,
+            "/peers",
+            "Content-Type: application/json\r\n",
+            r#"{"peer_ip":"10.0.0.2","remote_as":65001,"rr_client":true}"#,
+        ).status == 201u16
+        assert http.call(http.Method.Post, "/peers/10.0.0.2/refresh").status == 409u16
+
+        // Withdraw IPv6 route
+        let wd6: http.Response = http.call(
+            http.Method.Delete,
+            "/rib",
+            "Content-Type: application/json\r\n",
+            r#"{"prefix":"2001:db8:cafe::/48"}"#,
+        )
+        assert wd6.status == 204u16
+    }
+}

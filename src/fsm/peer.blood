@@ -42,6 +42,7 @@ pub struct PeerConfig {
     pub hold_time: u16,
     pub passive: bool,
     pub description: str,
+    pub rr_client: bool = false,
 }
 
 /// Input event driving [[PeerFsm.step]].
@@ -55,6 +56,7 @@ pub enum FsmEvent {
     RecvKeepalive,
     RecvUpdate(UpdateMessage),
     RecvNotification(NotificationMessage),
+    RecvRouteRefresh(RouteRefreshMessage),
     HoldTimerExpired,
     KeepaliveTimerExpired,
     DecodeFailed(DecodeError),
@@ -66,6 +68,7 @@ pub enum FsmAction {
     Send(BgpMessage),
     CloseConnection,
     ProcessUpdate(UpdateMessage),
+    SendRouteRefreshDump { afi: u16, safi: u8 },
     SessionEstablished { negotiated_hold: u16, remote_bgp_id: u32, four_byte_as: bool },
     SessionDown { reason: str },
 }
@@ -82,6 +85,8 @@ pub struct PeerFsm {
     pub negotiated_hold_time: u16,
     pub keepalive_interval: u16,
     pub four_byte_as: bool,
+    pub supports_ipv6: bool,
+    pub supports_route_refresh: bool,
     pub msg_in: u64,
     pub msg_out: u64,
     pub last_error: str,
@@ -98,6 +103,8 @@ pub fn PeerFsm.new(local_as: u32, local_router_id: u32, remote_as: u32, hold_tim
         negotiated_hold_time: 0u16,
         keepalive_interval: 0u16,
         four_byte_as: false,
+        supports_ipv6: false,
+        supports_route_refresh: false,
         msg_in: 0u64,
         msg_out: 0u64,
         last_error: "",
@@ -209,6 +216,8 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
                     f.keepalive_interval = neg_hold / 3u16
                     f.remote_bgp_id = open.bgp_id
                     f.four_byte_as = open.supports_four_byte_as()
+                    f.supports_ipv6 = open.supports_ipv6()
+                    f.supports_route_refresh = open.supports_route_refresh()
                     actions.push(.Send(.Keepalive))
                     f.msg_out += 1u64
                     f.state = .OpenConfirm
@@ -263,6 +272,20 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
             f.msg_in += 1u64
             let reason: str = "notification ${notif.code}/${notif.subcode}"
             reset_to_idle(mut f, move reason, mut actions)
+        },
+        .RecvRouteRefresh(rr) => {
+            f.msg_in += 1u64
+            if f.state is .Established {
+                actions.push(.SendRouteRefreshDump { afi: rr.afi, safi: rr.safi })
+            } else {
+                actions.push(.Send(.Notification(NotificationMessage {
+                    code: ERR_FSM,
+                    subcode: 0u8,
+                    data: [],
+                })))
+                f.msg_out += 1u64
+                reset_to_idle(mut f, move "unexpected ROUTE-REFRESH in state ${f.state.to_name()}", mut actions)
+            }
         },
         .HoldTimerExpired => {
             if f.state is .OpenSent || f.state is .OpenConfirm || f.state is .Established {

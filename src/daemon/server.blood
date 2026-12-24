@@ -12,6 +12,8 @@ pub struct GlobalStatus {
     pub established_count: u64,
     pub prefix_count: u64,
     pub path_count: u64,
+    pub v6_prefix_count: u64,
+    pub v6_path_count: u64,
 }
 
 /// JSON summary of a configured BGP peer.
@@ -23,9 +25,12 @@ pub struct PeerSummary {
     pub remote_bgp_id: str,
     pub state: str,
     pub is_ibgp: bool,
+    pub rr_client: bool,
     pub hold_time: u16,
     pub negotiated_hold_time: u16,
     pub four_byte_as: bool,
+    pub supports_ipv6: bool,
+    pub supports_route_refresh: bool,
     pub msg_in: u64,
     pub msg_out: u64,
     pub description: str,
@@ -40,12 +45,14 @@ pub struct AddPeerRequest {
     pub peer_port: u16 = 1790u16,
     pub hold_time: u16 = 90u16,
     pub passive: bool = true,
+    pub rr_client: bool = false,
     pub description: str = "",
 }
 
-/// JSON view of a Loc-RIB route entry.
+/// JSON view of a Loc-RIB route entry (IPv4 or IPv6 unicast).
 @derive(std.Json, Eq, Show)
 pub struct RouteView {
+    pub family: str,
     pub prefix: str,
     pub next_hop: str,
     pub peer_ip: str,
@@ -55,6 +62,8 @@ pub struct RouteView {
     pub med: Option<u32>,
     pub communities: Vec<str>,
     pub is_ibgp: bool,
+    pub originator_id: Option<str> = .None,
+    pub cluster_list: Vec<str> = [],
 }
 
 /// JSON request body for `POST /rib`.
@@ -117,6 +126,8 @@ pub fn DaemonState.status(d: DaemonState) -> GlobalStatus {
         established_count: est,
         prefix_count: d.rib.prefix_count(),
         path_count: d.rib.path_count(),
+        v6_prefix_count: d.rib.v6_prefix_count(),
+        v6_path_count: d.rib.v6_path_count(),
     }
 }
 
@@ -128,9 +139,12 @@ fn peer_to_summary(p: PeerSession) -> PeerSummary {
         remote_bgp_id: format_ipv4(p.fsm.remote_bgp_id),
         state: p.fsm.state.to_name(),
         is_ibgp: p.fsm.is_ibgp(),
+        rr_client: p.config.rr_client,
         hold_time: p.fsm.configured_hold_time,
         negotiated_hold_time: p.fsm.negotiated_hold_time,
         four_byte_as: p.fsm.four_byte_as,
+        supports_ipv6: p.fsm.supports_ipv6,
+        supports_route_refresh: p.fsm.supports_route_refresh,
         msg_in: p.fsm.msg_in,
         msg_out: p.fsm.msg_out,
         description: p.config.description.clone(),
@@ -196,7 +210,19 @@ pub fn DaemonState.remove_peer(mut d: DaemonState, peer_ip: u32) -> bool {
     if !withdrawn.is_empty() {
         d.broadcast_withdrawn(withdrawn, peer_ip)
     }
+    let withdrawn_v6: Vec<Ipv6Prefix> = d.rib.withdraw_v6_peer(peer_ip)
+    if !withdrawn_v6.is_empty() {
+        d.broadcast_v6_withdrawn(withdrawn_v6, peer_ip)
+    }
     true
+}
+
+fn format_cluster_list(ids: Vec<u32>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(ids.len())
+    for id in ids {
+        out.push(format_ipv4(id))
+    }
+    out
 }
 
 fn path_to_route_view(p: Path) -> RouteView {
@@ -204,7 +230,12 @@ fn path_to_route_view(p: Path) -> RouteView {
     for c in p.communities {
         comms.push(format_community(c))
     }
+    let oid: Option<str> = match p.originator_id {
+        .Some(id) => .Some(format_ipv4(id)),
+        .None => .None,
+    }
     RouteView {
+        family: "ipv4",
         prefix: p.prefix.to_cidr(),
         next_hop: format_ipv4(p.next_hop),
         peer_ip: format_ipv4(p.peer_ip),
@@ -214,14 +245,45 @@ fn path_to_route_view(p: Path) -> RouteView {
         med: p.med,
         communities: comms,
         is_ibgp: p.is_ibgp,
+        originator_id: oid,
+        cluster_list: format_cluster_list(p.cluster_list),
+    }
+}
+
+fn v6_path_to_route_view(p: Ipv6Path) -> RouteView {
+    let comms: Vec<str> = Vec.with_capacity<str>(p.communities.len())
+    for c in p.communities {
+        comms.push(format_community(c))
+    }
+    let oid: Option<str> = match p.originator_id {
+        .Some(id) => .Some(format_ipv4(id)),
+        .None => .None,
+    }
+    RouteView {
+        family: "ipv6",
+        prefix: p.prefix.to_cidr(),
+        next_hop: format_ipv6(p.next_hop),
+        peer_ip: format_ipv4(p.peer_ip),
+        origin: p.origin.to_name(),
+        as_path: format_as_path(p.as_path),
+        local_pref: p.local_pref,
+        med: p.med,
+        communities: comms,
+        is_ibgp: p.is_ibgp,
+        originator_id: oid,
+        cluster_list: format_cluster_list(p.cluster_list),
     }
 }
 
 pub fn DaemonState.list_routes(d: DaemonState) -> Vec<RouteView> {
-    let best: Vec<Path> = d.rib.loc_rib()
-    let out: Vec<RouteView> = Vec.with_capacity<RouteView>(best.len())
-    for p in best {
+    let best4: Vec<Path> = d.rib.loc_rib()
+    let best6: Vec<Ipv6Path> = d.rib.loc_rib_v6()
+    let out: Vec<RouteView> = Vec.with_capacity<RouteView>(best4.len() + best6.len())
+    for p in best4 {
         out.push(path_to_route_view(p))
+    }
+    for p6 in best6 {
+        out.push(v6_path_to_route_view(p6))
     }
     out
 }
@@ -233,7 +295,23 @@ fn DaemonState.broadcast_path(mut d: DaemonState, path: Path) {
         if d.peers[i].fsm.state is .Established {
             let pip: u32 = d.peers[i].config.peer_ip
             let is_ibgp: bool = d.peers[i].fsm.is_ibgp()
-            if build_update_for_peer(local_as, local_ip, pip, is_ibgp, path) is .Some(upd) {
+            let rr_client: bool = d.peers[i].config.rr_client
+            if build_update_for_peer_rr(local_as, local_ip, local_ip, pip, is_ibgp, rr_client, path) is .Some(upd) {
+                d.peers[i].outbox.push(.Update(move upd))
+            }
+        }
+    }
+}
+
+fn DaemonState.broadcast_v6_path(mut d: DaemonState, path: Ipv6Path) {
+    let local_as: u32 = d.local.local_as
+    let local_ip: u32 = d.local.router_id
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].fsm.state is .Established && d.peers[i].fsm.supports_ipv6 {
+            let pip: u32 = d.peers[i].config.peer_ip
+            let is_ibgp: bool = d.peers[i].fsm.is_ibgp()
+            let rr_client: bool = d.peers[i].config.rr_client
+            if build_v6_update_for_peer_rr(local_as, local_ip, pip, is_ibgp, rr_client, path) is .Some(upd) {
                 d.peers[i].outbox.push(.Update(move upd))
             }
         }
@@ -256,7 +334,26 @@ fn DaemonState.broadcast_withdrawn(mut d: DaemonState, withdrawn: Vec<Prefix>, s
     }
 }
 
-/// Inject a locally originated route (`peer_ip == local.router_id`) into the Loc-RIB and queue updates to established peers.
+fn DaemonState.broadcast_v6_withdrawn(mut d: DaemonState, withdrawn: Vec<Ipv6Prefix>, source_peer: u32) {
+    if withdrawn.is_empty() {
+        return
+    }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].fsm.state is .Established
+            && d.peers[i].fsm.supports_ipv6
+            && d.peers[i].config.peer_ip != source_peer
+        {
+            let upd: UpdateMessage = UpdateMessage {
+                withdrawn: [],
+                attrs: [.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: withdrawn.clone() }],
+                nlri: [],
+            }
+            d.peers[i].outbox.push(.Update(move upd))
+        }
+    }
+}
+
+/// Inject a locally originated IPv4 route into the Loc-RIB and queue updates to established peers.
 pub fn DaemonState.inject_route(mut d: DaemonState, move path: Path) {
     let pfx: Prefix = path.prefix
     if d.rib.insert_path(move path) {
@@ -266,7 +363,17 @@ pub fn DaemonState.inject_route(mut d: DaemonState, move path: Path) {
     }
 }
 
-/// Withdraw a locally originated route from the Loc-RIB and notify established peers.
+/// Inject a locally originated IPv6 route into the Loc-RIB and queue updates to IPv6-capable peers.
+pub fn DaemonState.inject_v6_route(mut d: DaemonState, move path: Ipv6Path) {
+    let pfx: Ipv6Prefix = path.prefix
+    if d.rib.insert_v6_path(move path) {
+        if d.rib.best_v6_path(pfx) is .Some(best) {
+            d.broadcast_v6_path(best)
+        }
+    }
+}
+
+/// Withdraw a locally originated IPv4 route from the Loc-RIB and notify established peers.
 pub fn DaemonState.withdraw_local_route(mut d: DaemonState, prefix: Prefix) -> bool {
     let local_ip: u32 = d.local.router_id
     let prev: Option<Path> = d.rib.best_path(prefix)
@@ -290,10 +397,73 @@ pub fn DaemonState.withdraw_local_route(mut d: DaemonState, prefix: Prefix) -> b
     true
 }
 
+/// Withdraw a locally originated IPv6 route from the Loc-RIB and notify IPv6-capable peers.
+pub fn DaemonState.withdraw_local_v6_route(mut d: DaemonState, prefix: Ipv6Prefix) -> bool {
+    let local_ip: u32 = d.local.router_id
+    let prev: Option<Ipv6Path> = d.rib.best_v6_path(prefix)
+    if !d.rib.withdraw_v6_prefix(prefix, local_ip) {
+        return false
+    }
+    match d.rib.best_v6_path(prefix) {
+        .Some(next_best) => {
+            let changed: bool = match prev {
+                .Some(pb) => pb != next_best,
+                .None => true,
+            }
+            if changed {
+                d.broadcast_v6_path(next_best)
+            }
+        },
+        .None => {
+            d.broadcast_v6_withdrawn([prefix], local_ip)
+        },
+    }
+    true
+}
+
+/// Queue an RFC 2918 ROUTE-REFRESH request for an established peer.
+pub fn DaemonState.request_route_refresh(mut d: DaemonState, peer_ip: u32, afi: u16, safi: u8) -> bool {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return false
+    }
+    if !(d.peers[idx].fsm.state is .Established) {
+        return false
+    }
+    d.peers[idx].outbox.push(.RouteRefresh(RouteRefreshMessage { afi, reserved: 0u8, safi }))
+    d.peers[idx].fsm.msg_out += 1u64
+    true
+}
+
+fn DaemonState.dump_rib_for_peer(mut d: DaemonState, peer_idx: u64, send_v4: bool, send_v6: bool, mut out: Vec<BgpMessage>) {
+    let peer_ip: u32 = d.peers[peer_idx].config.peer_ip
+    let peer_is_ibgp: bool = d.peers[peer_idx].fsm.is_ibgp()
+    let rr_client: bool = d.peers[peer_idx].config.rr_client
+    let local_as: u32 = d.local.local_as
+    let local_ip: u32 = d.local.router_id
+    if send_v4 {
+        let bests: Vec<Path> = d.rib.loc_rib()
+        for bp in bests {
+            if build_update_for_peer_rr(local_as, local_ip, local_ip, peer_ip, peer_is_ibgp, rr_client, bp) is .Some(upd) {
+                out.push(.Update(move upd))
+            }
+        }
+    }
+    if send_v6 && d.peers[peer_idx].fsm.supports_ipv6 {
+        let bests6: Vec<Ipv6Path> = d.rib.loc_rib_v6()
+        for bp6 in bests6 {
+            if build_v6_update_for_peer_rr(local_as, local_ip, peer_ip, peer_is_ibgp, rr_client, bp6) is .Some(upd) {
+                out.push(.Update(move upd))
+            }
+        }
+    }
+}
+
 fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64, move actions: Vec<FsmAction>) -> Vec<BgpMessage> {
     let outgoing: Vec<BgpMessage> = []
     let peer_ip: u32 = d.peers[peer_idx].config.peer_ip
     let peer_is_ibgp: bool = d.peers[peer_idx].fsm.is_ibgp()
+    let from_rr_client: bool = d.peers[peer_idx].config.rr_client
+    let local_id: u32 = d.local.router_id
     for act in move actions {
         match act {
             .Send(msg) => outgoing.push(move msg),
@@ -302,34 +472,57 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
             },
             .ProcessUpdate(upd) => {
                 let rbgp_id: u32 = d.peers[peer_idx].fsm.remote_bgp_id
-                let delta: UpdateDelta = d.rib.apply_update(
+                let delta4: UpdateDelta = d.rib.apply_update_rr(
                     d.local.local_as,
+                    local_id,
+                    local_id,
                     peer_ip,
                     rbgp_id,
                     peer_is_ibgp,
+                    from_rr_client,
+                    now_ms,
+                    upd.clone(),
+                )
+                for adv in delta4.advertised {
+                    d.broadcast_path(adv)
+                }
+                if !delta4.withdrawn.is_empty() {
+                    d.broadcast_withdrawn(delta4.withdrawn, peer_ip)
+                }
+                let delta6: Ipv6UpdateDelta = d.rib.apply_v6_update_rr(
+                    d.local.local_as,
+                    local_id,
+                    local_id,
+                    peer_ip,
+                    rbgp_id,
+                    peer_is_ibgp,
+                    from_rr_client,
                     now_ms,
                     upd,
                 )
-                for adv in delta.advertised {
-                    d.broadcast_path(adv)
+                for adv6 in delta6.advertised {
+                    d.broadcast_v6_path(adv6)
                 }
-                if !delta.withdrawn.is_empty() {
-                    d.broadcast_withdrawn(delta.withdrawn, peer_ip)
+                if !delta6.withdrawn.is_empty() {
+                    d.broadcast_v6_withdrawn(delta6.withdrawn, peer_ip)
+                }
+            },
+            .SendRouteRefreshDump { afi, safi } => {
+                if safi == SAFI_UNICAST {
+                    d.dump_rib_for_peer(peer_idx, afi == AFI_IPV4, afi == AFI_IPV6, mut outgoing)
                 }
             },
             .SessionEstablished { .. } => {
-                // Advertise current Loc-RIB upon establishing session
-                let bests: Vec<Path> = d.rib.loc_rib()
-                for bp in bests {
-                    if build_update_for_peer(d.local.local_as, d.local.router_id, peer_ip, peer_is_ibgp, bp) is .Some(upd) {
-                        outgoing.push(.Update(move upd))
-                    }
-                }
+                d.dump_rib_for_peer(peer_idx, true, true, mut outgoing)
             },
             .SessionDown { .. } => {
                 let withdrawn: Vec<Prefix> = d.rib.withdraw_peer(peer_ip)
                 if !withdrawn.is_empty() {
                     d.broadcast_withdrawn(withdrawn, peer_ip)
+                }
+                let withdrawn6: Vec<Ipv6Prefix> = d.rib.withdraw_v6_peer(peer_ip)
+                if !withdrawn6.is_empty() {
+                    d.broadcast_v6_withdrawn(withdrawn6, peer_ip)
                 }
             },
         }
@@ -358,6 +551,7 @@ pub fn DaemonState.on_peer_message(mut d: DaemonState, peer_ip: u32, move msg: B
         .Keepalive => .RecvKeepalive,
         .Update(upd) => .RecvUpdate(move upd),
         .Notification(notif) => .RecvNotification(move notif),
+        .RouteRefresh(rr) => .RecvRouteRefresh(rr),
     }
     let actions: Vec<FsmAction> = d.peers[idx].fsm.step(move ev, now_ms)
     d.apply_fsm_actions(idx, now_ms, move actions)

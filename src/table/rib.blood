@@ -3,7 +3,7 @@ namespace bloodybgp
 
 pub const DEFAULT_LOCAL_PREF: u32 = 100u32
 
-/// A single received or locally injected BGP-4 path entry.
+/// A single received or locally injected BGP-4 IPv4 path entry.
 @derive(Eq, Show)
 pub struct Path {
     pub prefix: Prefix,
@@ -17,6 +17,63 @@ pub struct Path {
     pub local_pref: u32,
     pub communities: Vec<u32>,
     pub received_at_ms: u64,
+    pub from_rr_client: bool = false,
+    pub originator_id: Option<u32> = .None,
+    pub cluster_list: Vec<u32> = [],
+}
+
+/// A single received or locally injected BGP IPv6 unicast path entry (RFC 4760).
+@derive(Eq, Show)
+pub struct Ipv6Path {
+    pub prefix: Ipv6Prefix,
+    pub peer_ip: u32,
+    pub peer_bgp_id: u32,
+    pub is_ibgp: bool,
+    pub origin: Origin,
+    pub as_path: Vec<AsPathSegment>,
+    pub next_hop: Ipv6Addr,
+    pub med: Option<u32>,
+    pub local_pref: u32,
+    pub communities: Vec<u32>,
+    pub received_at_ms: u64,
+    pub from_rr_client: bool = false,
+    pub originator_id: Option<u32> = .None,
+    pub cluster_list: Vec<u32> = [],
+}
+
+/// Result of applying an IPv6 UPDATE delta to a [[RibTable]].
+@derive(Eq, Show)
+pub struct Ipv6UpdateDelta {
+    pub advertised: Vec<Ipv6Path>,
+    pub withdrawn: Vec<Ipv6Prefix>,
+}
+
+/// Route Reflector loop check (RFC 4456 §8): reject if originator is local router ID
+/// or if local cluster ID is already present in `cluster_list`.
+pub fn has_rr_loop(
+    originator_id: Option<u32>,
+    cluster_list: Vec<u32>,
+    local_router_id: u32,
+    cluster_id: u32,
+) -> bool {
+    if originator_id == .Some(local_router_id) {
+        return true
+    }
+    for cid in cluster_list {
+        if cid == cluster_id {
+            return true
+        }
+    }
+    false
+}
+
+fn prepend_cluster_id(cluster_list: Vec<u32>, cluster_id: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(cluster_list.len() + 1u64)
+    out.push(cluster_id)
+    for cid in cluster_list {
+        out.push(cid)
+    }
+    out
 }
 
 /// Result of applying an UPDATE message to a [[RibTable]].
@@ -144,15 +201,78 @@ pub fn compare_paths(a: Path, b: Path) -> std.Ordering {
     if a.is_ibgp != b.is_ibgp {
         return if !a.is_ibgp { .Less } else { .Greater }
     }
-    // 6. Lowest peer BGP Identifier (router-id) wins
-    if a.peer_bgp_id != b.peer_bgp_id {
-        return if a.peer_bgp_id < b.peer_bgp_id { .Less } else { .Greater }
+    // 6. Lowest effective ORIGINATOR_ID (or peer BGP Identifier) wins (RFC 4456 §9)
+    let orig_id_a: u32 = a.originator_id ?? a.peer_bgp_id
+    let orig_id_b: u32 = b.originator_id ?? b.peer_bgp_id
+    if orig_id_a != orig_id_b {
+        return if orig_id_a < orig_id_b { .Less } else { .Greater }
+    }
+    // 6b. Shortest CLUSTER_LIST wins (RFC 4456 §9)
+    if a.cluster_list.len() != b.cluster_list.len() {
+        return if a.cluster_list.len() < b.cluster_list.len() { .Less } else { .Greater }
     }
     // 7. Lowest peer IP address wins
     if a.peer_ip != b.peer_ip {
         return if a.peer_ip < b.peer_ip { .Less } else { .Greater }
     }
     .Equal
+}
+
+/// Compare two IPv6 unicast paths for the same prefix (RFC 4271 §9.1.2.2 + RFC 4456 §9).
+pub fn compare_v6_paths(a: Ipv6Path, b: Ipv6Path) -> std.Ordering {
+    if a.local_pref != b.local_pref {
+        return if a.local_pref > b.local_pref { .Less } else { .Greater }
+    }
+    let len_a: u64 = as_path_len(a.as_path)
+    let len_b: u64 = as_path_len(b.as_path)
+    if len_a != len_b {
+        return if len_a < len_b { .Less } else { .Greater }
+    }
+    let orig_a: u8 = a.origin.rank()
+    let orig_b: u8 = b.origin.rank()
+    if orig_a != orig_b {
+        return if orig_a < orig_b { .Less } else { .Greater }
+    }
+    if first_as(a.as_path) == first_as(b.as_path) {
+        let med_a: u32 = a.med ?? 0u32
+        let med_b: u32 = b.med ?? 0u32
+        if med_a != med_b {
+            return if med_a < med_b { .Less } else { .Greater }
+        }
+    }
+    if a.is_ibgp != b.is_ibgp {
+        return if !a.is_ibgp { .Less } else { .Greater }
+    }
+    let orig_id_a: u32 = a.originator_id ?? a.peer_bgp_id
+    let orig_id_b: u32 = b.originator_id ?? b.peer_bgp_id
+    if orig_id_a != orig_id_b {
+        return if orig_id_a < orig_id_b { .Less } else { .Greater }
+    }
+    if a.cluster_list.len() != b.cluster_list.len() {
+        return if a.cluster_list.len() < b.cluster_list.len() { .Less } else { .Greater }
+    }
+    if a.peer_ip != b.peer_ip {
+        return if a.peer_ip < b.peer_ip { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+fn sort_v6_paths(mut paths: Vec<Ipv6Path>) {
+    let n: u64 = paths.len()
+    if n <= 1u64 {
+        return
+    }
+    for i in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 {
+            if compare_v6_paths(paths[j], paths[j - 1u64]) is .Less {
+                std.Vec.swap(mut paths, j, j - 1u64)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
 }
 
 fn sort_paths(mut paths: Vec<Path>) {
@@ -174,23 +294,36 @@ fn sort_paths(mut paths: Vec<Path>) {
     }
 }
 
-/// BGP-4 routing table storing Adj-RIB-In candidates keyed by packed `u64` prefix,
-/// sorted best-first (index 0 = Loc-RIB best).
+/// Dual-stack BGP-4 / MP-BGP routing table storing IPv4 Adj-RIB-In keyed by packed `u64` prefix
+/// and IPv6 unicast Adj-RIB-In keyed by [[Ipv6Prefix]], each sorted best-first (index 0 = Loc-RIB best).
 pub struct RibTable {
     entries: Map<u64, Vec<Path>>,
+    v6_entries: Map<Ipv6Prefix, Vec<Ipv6Path>>,
 }
 
 pub fn RibTable.new() -> RibTable {
-    RibTable { entries: Map.new() }
+    RibTable { entries: Map.new(), v6_entries: Map.new() }
 }
 
 pub fn RibTable.prefix_count(t: RibTable) -> u64 {
     t.entries.len()
 }
 
+pub fn RibTable.v6_prefix_count(t: RibTable) -> u64 {
+    t.v6_entries.len()
+}
+
 pub fn RibTable.path_count(t: RibTable) -> u64 {
     let total: u64 = 0u64
     t.entries.for_each { _k, paths =>
+        total += paths.len()
+    }
+    total
+}
+
+pub fn RibTable.v6_path_count(t: RibTable) -> u64 {
+    let total: u64 = 0u64
+    t.v6_entries.for_each { _k, paths =>
         total += paths.len()
     }
     total
@@ -354,13 +487,16 @@ pub fn RibTable.all_paths(t: RibTable) -> Vec<Path> {
     out
 }
 
-/// Apply an incoming UPDATE message from a peer and return the Loc-RIB delta.
-pub fn RibTable.apply_update(
+/// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456).
+pub fn RibTable.apply_update_rr(
     mut t: RibTable,
     local_as: u32,
+    local_router_id: u32,
+    cluster_id: u32,
     peer_ip: u32,
     peer_bgp_id: u32,
     is_ibgp: bool,
+    from_rr_client: bool,
     now_ms: u64,
     upd: UpdateMessage,
 ) -> UpdateDelta {
@@ -397,6 +533,8 @@ pub fn RibTable.apply_update(
     let med: Option<u32> = .None
     let local_pref: u32 = DEFAULT_LOCAL_PREF
     let communities: Vec<u32> = []
+    let originator_id: Option<u32> = .None
+    let cluster_list: Vec<u32> = []
 
     for attr in upd.attrs {
         match attr {
@@ -411,12 +549,26 @@ pub fn RibTable.apply_update(
             },
             .AtomicAggregate => (),
             .Communities(cs) => communities = cs.clone(),
-            .Unknown { .. } => (),
+            .OriginatorId(oid) => {
+                if is_ibgp {
+                    originator_id = .Some(oid)
+                }
+            },
+            .ClusterList(cl) => {
+                if is_ibgp {
+                    cluster_list = cl.clone()
+                }
+            },
+            .MpReachNlri { .. } | .MpUnreachNlri { .. } | .Unknown { .. } => (),
         }
     }
 
     // AS-path loop detection: drop advertisements containing our own AS
     if has_as_loop(as_path, local_as) {
+        return UpdateDelta { advertised, withdrawn }
+    }
+    // Route Reflector loop detection (RFC 4456 §8)
+    if is_ibgp && has_rr_loop(originator_id, cluster_list, local_router_id, cluster_id) {
         return UpdateDelta { advertised, withdrawn }
     }
 
@@ -433,6 +585,9 @@ pub fn RibTable.apply_update(
             local_pref,
             communities: communities.clone(),
             received_at_ms: now_ms,
+            from_rr_client,
+            originator_id,
+            cluster_list: cluster_list.clone(),
         }
         if t.insert_path(p.clone()) {
             if t.best_path(pfx) is .Some(best) {
@@ -444,22 +599,39 @@ pub fn RibTable.apply_update(
     UpdateDelta { advertised, withdrawn }
 }
 
-/// Build an outbound UPDATE message for advertising `path` to a peer, applying split-horizon rules.
-/// Returns `None` if the route must not be advertised back to `peer_ip`.
-pub fn build_update_for_peer(
+/// Apply an incoming IPv4 UPDATE message from a peer and return the Loc-RIB delta.
+pub fn RibTable.apply_update(
+    mut t: RibTable,
+    local_as: u32,
+    peer_ip: u32,
+    peer_bgp_id: u32,
+    is_ibgp: bool,
+    now_ms: u64,
+    upd: UpdateMessage,
+) -> UpdateDelta {
+    t.apply_update_rr(local_as, 0u32, 0u32, peer_ip, peer_bgp_id, is_ibgp, false, now_ms, upd)
+}
+
+/// Build an outbound IPv4 UPDATE for advertising `path`, applying split-horizon and
+/// Route Reflector rules (RFC 4456). Returns `None` if the route must not be sent.
+pub fn build_update_for_peer_rr(
     local_as: u32,
     local_ip: u32,
+    cluster_id: u32,
     peer_ip: u32,
     peer_is_ibgp: bool,
+    peer_is_rr_client: bool,
     path: Path,
 ) -> Option<UpdateMessage> {
-    // Never advertise a path back to the peer that sent it
     if path.peer_ip == peer_ip {
         return .None
     }
-    // iBGP split-horizon: do not re-advertise iBGP-learned routes to another iBGP peer
-    if path.is_ibgp && peer_is_ibgp {
-        return .None
+    let reflecting: bool = path.is_ibgp && peer_is_ibgp
+    if reflecting {
+        // RFC 4456: reflect only if learned from a client or sent to a client.
+        if !path.from_rr_client && !peer_is_rr_client {
+            return .None
+        }
     }
     let out_as_path: Vec<AsPathSegment> = if peer_is_ibgp {
         path.as_path.clone()
@@ -481,9 +653,344 @@ pub fn build_update_for_peer(
     if !path.communities.is_empty() {
         attrs.push(.Communities(path.communities.clone()))
     }
+    if reflecting {
+        let oid: u32 = path.originator_id ?? path.peer_bgp_id
+        attrs.push(.OriginatorId(oid))
+        attrs.push(.ClusterList(prepend_cluster_id(path.cluster_list, cluster_id)))
+    }
     .Some(UpdateMessage {
         withdrawn: [],
         attrs,
         nlri: [path.prefix],
+    })
+}
+
+/// Build an outbound UPDATE message for advertising `path` to a peer, applying split-horizon rules.
+/// Returns `None` if the route must not be advertised back to `peer_ip`.
+pub fn build_update_for_peer(
+    local_as: u32,
+    local_ip: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    path: Path,
+) -> Option<UpdateMessage> {
+    build_update_for_peer_rr(local_as, local_ip, local_ip, peer_ip, peer_is_ibgp, false, path)
+}
+
+/// Insert or replace an IPv6 unicast path in place; returns `true` if Loc-RIB best changed.
+pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
+    let key: Ipv6Prefix = path.prefix
+    let peer_ip: u32 = path.peer_ip
+    let .Some(idx) = t.v6_entries.index_of_opt(key) else {
+        t.v6_entries.insert(key, [move path])
+        return true
+    }
+
+    let existing_pos: Option<u64> = .None
+    let prev_best_peer: u32 = 0u32
+    let had_entries: bool = false
+    t.v6_entries.with_value_mut(idx) { mut ps =>
+        if !ps.is_empty() {
+            had_entries = true
+            prev_best_peer = ps[0u64].peer_ip
+            for i in 0u64..ps.len() {
+                if ps[i].peer_ip == peer_ip {
+                    existing_pos = .Some(i)
+                    break
+                }
+            }
+        }
+    }
+
+    let prev_best_clone: Option<Ipv6Path> = if had_entries && prev_best_peer == peer_ip {
+        match t.v6_entries.get_view(key) {
+            .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    std.Map.push_at(mut t.v6_entries, idx, move path)
+
+    let changed: bool = false
+    t.v6_entries.with_value_mut(idx) { mut ps =>
+        if existing_pos is .Some(pos) {
+            let last: u64 = ps.len() - 1u64
+            if pos != last {
+                std.Vec.swap(mut ps, pos, last)
+            }
+            let _ = try ps.pop()
+        }
+        sort_v6_paths(mut ps)
+        if !had_entries {
+            changed = true
+        } else {
+            changed = ps[0u64].peer_ip != prev_best_peer
+        }
+    }
+    if prev_best_clone is .Some(pb) {
+        match t.v6_entries.get_view(key) {
+            .Some(ps) if !ps.is_empty() => changed = pb != ps[0u64],
+            _ => changed = true,
+        }
+    }
+    changed
+}
+
+/// Withdraw an IPv6 unicast prefix learned from `peer_ip`.
+pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip: u32) -> bool {
+    let .Some(idx) = t.v6_entries.index_of_opt(prefix) else {
+        return false
+    }
+    let found: bool = false
+    let became_empty: bool = false
+    t.v6_entries.with_value_mut(idx) { mut ps =>
+        for i in 0u64..ps.len() {
+            if ps[i].peer_ip == peer_ip {
+                let _ = try std.Vec.swap_remove(mut ps, i)
+                found = true
+                break
+            }
+        }
+        if found {
+            if ps.is_empty() {
+                became_empty = true
+            } else {
+                sort_v6_paths(mut ps)
+            }
+        }
+    }
+    if became_empty {
+        let _ = t.v6_entries.remove(prefix)
+    }
+    found
+}
+
+/// Withdraw all IPv6 unicast paths learned from `peer_ip`.
+pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefix> {
+    let removed_prefixes: Vec<Ipv6Prefix> = []
+    let n: u64 = t.v6_entries.len()
+    for idx in 0u64..n {
+        t.v6_entries.with_value_mut(idx) { mut ps =>
+            let removed_prefix: Option<Ipv6Prefix> = .None
+            let i: u64 = 0u64
+            while i < ps.len() {
+                if ps[i].peer_ip == peer_ip {
+                    removed_prefix = .Some(ps[i].prefix)
+                    let _ = try std.Vec.swap_remove(mut ps, i)
+                } else {
+                    i += 1u64
+                }
+            }
+            if removed_prefix is .Some(pfx) {
+                if ps.is_empty() {
+                    removed_prefixes.push(pfx)
+                } else {
+                    sort_v6_paths(mut ps)
+                }
+            }
+        }
+    }
+    for pfx in removed_prefixes {
+        let _ = t.v6_entries.remove(pfx)
+    }
+    removed_prefixes
+}
+
+/// Return the current best IPv6 unicast path for `prefix`.
+pub fn RibTable.best_v6_path(t: RibTable, prefix: Ipv6Prefix) -> Option<Ipv6Path> {
+    match t.v6_entries.get_view(prefix) {
+        .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
+        _ => .None,
+    }
+}
+
+/// Return all IPv6 unicast Loc-RIB best paths.
+pub fn RibTable.loc_rib_v6(t: RibTable) -> Vec<Ipv6Path> {
+    let out: Vec<Ipv6Path> = []
+    t.v6_entries.for_each { _k, ps =>
+        if !ps.is_empty() {
+            out.push(ps[0u64].clone())
+        }
+    }
+    out
+}
+
+/// Apply MP-BGP IPv6 unicast `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes from `upd`.
+pub fn RibTable.apply_v6_update_rr(
+    mut t: RibTable,
+    local_as: u32,
+    local_router_id: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_bgp_id: u32,
+    is_ibgp: bool,
+    from_rr_client: bool,
+    now_ms: u64,
+    upd: UpdateMessage,
+) -> Ipv6UpdateDelta {
+    let advertised: Vec<Ipv6Path> = []
+    let withdrawn: Vec<Ipv6Prefix> = []
+
+    let origin: Origin = .Incomplete
+    let as_path: Vec<AsPathSegment> = []
+    let med: Option<u32> = .None
+    let local_pref: u32 = DEFAULT_LOCAL_PREF
+    let communities: Vec<u32> = []
+    let originator_id: Option<u32> = .None
+    let cluster_list: Vec<u32> = []
+    let mp_reach_nh: Option<Ipv6Addr> = .None
+    let mp_reach_nlri: Vec<Ipv6Prefix> = []
+    let mp_unreach_nlri: Vec<Ipv6Prefix> = []
+
+    for attr in upd.attrs {
+        match attr {
+            .Origin(o) => origin = o,
+            .AsPath(segs) => as_path = segs.clone(),
+            .Med(m) => med = .Some(m),
+            .LocalPref(lp) => {
+                if is_ibgp {
+                    local_pref = lp
+                }
+            },
+            .Communities(cs) => communities = cs.clone(),
+            .OriginatorId(oid) => {
+                if is_ibgp {
+                    originator_id = .Some(oid)
+                }
+            },
+            .ClusterList(cl) => {
+                if is_ibgp {
+                    cluster_list = cl.clone()
+                }
+            },
+            .MpReachNlri { afi, safi, next_hop, nlri } if afi == AFI_IPV6 && safi == SAFI_UNICAST => {
+                if next_hop.len() >= 16u64 {
+                    if (try Ipv6Addr.from_bytes(next_hop.view_of()[0u64..16u64])) is .Ok(nh) {
+                        mp_reach_nh = .Some(nh)
+                    }
+                }
+                for p in nlri {
+                    mp_reach_nlri.push(p)
+                }
+            },
+            .MpUnreachNlri { afi, safi, withdrawn: wd } if afi == AFI_IPV6 && safi == SAFI_UNICAST => {
+                for p in wd {
+                    mp_unreach_nlri.push(p)
+                }
+            },
+            _ => (),
+        }
+    }
+
+    for pfx in mp_unreach_nlri {
+        let prev: Option<Ipv6Path> = t.best_v6_path(pfx)
+        if t.withdraw_v6_prefix(pfx, peer_ip) {
+            let next: Option<Ipv6Path> = t.best_v6_path(pfx)
+            match next {
+                .Some(np) => {
+                    let changed: bool = match prev {
+                        .Some(pp) => pp != np,
+                        .None => true,
+                    }
+                    if changed {
+                        advertised.push(move np)
+                    }
+                },
+                .None => withdrawn.push(pfx),
+            }
+        }
+    }
+
+    if mp_reach_nlri.is_empty() {
+        return Ipv6UpdateDelta { advertised, withdrawn }
+    }
+    let .Some(nh) = mp_reach_nh else {
+        return Ipv6UpdateDelta { advertised, withdrawn }
+    }
+    if has_as_loop(as_path, local_as) {
+        return Ipv6UpdateDelta { advertised, withdrawn }
+    }
+    if is_ibgp && has_rr_loop(originator_id, cluster_list, local_router_id, cluster_id) {
+        return Ipv6UpdateDelta { advertised, withdrawn }
+    }
+
+    for pfx in mp_reach_nlri {
+        let p: Ipv6Path = Ipv6Path {
+            prefix: pfx,
+            peer_ip,
+            peer_bgp_id,
+            is_ibgp,
+            origin,
+            as_path: as_path.clone(),
+            next_hop: nh,
+            med,
+            local_pref,
+            communities: communities.clone(),
+            received_at_ms: now_ms,
+            from_rr_client,
+            originator_id,
+            cluster_list: cluster_list.clone(),
+        }
+        if t.insert_v6_path(p.clone()) {
+            if t.best_v6_path(pfx) is .Some(best) {
+                advertised.push(move best)
+            }
+        }
+    }
+
+    Ipv6UpdateDelta { advertised, withdrawn }
+}
+
+/// Build an outbound IPv6 unicast UPDATE (`MP_REACH_NLRI`) with split-horizon & RR rules.
+pub fn build_v6_update_for_peer_rr(
+    local_as: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    peer_is_rr_client: bool,
+    path: Ipv6Path,
+) -> Option<UpdateMessage> {
+    if path.peer_ip == peer_ip {
+        return .None
+    }
+    let reflecting: bool = path.is_ibgp && peer_is_ibgp
+    if reflecting && !path.from_rr_client && !peer_is_rr_client {
+        return .None
+    }
+    let out_as_path: Vec<AsPathSegment> = if peer_is_ibgp {
+        path.as_path.clone()
+    } else {
+        prepend_as_path(path.as_path, local_as)
+    }
+    let attrs: Vec<PathAttr> = [
+        .Origin(path.origin),
+        .AsPath(move out_as_path),
+        .MpReachNlri {
+            afi: AFI_IPV6,
+            safi: SAFI_UNICAST,
+            next_hop: path.next_hop.to_bytes(),
+            nlri: [path.prefix],
+        },
+    ]
+    if peer_is_ibgp {
+        attrs.push(.LocalPref(path.local_pref))
+    }
+    if path.med is .Some(m) {
+        attrs.push(.Med(m))
+    }
+    if !path.communities.is_empty() {
+        attrs.push(.Communities(path.communities.clone()))
+    }
+    if reflecting {
+        let oid: u32 = path.originator_id ?? path.peer_bgp_id
+        attrs.push(.OriginatorId(oid))
+        attrs.push(.ClusterList(prepend_cluster_id(path.cluster_list, cluster_id)))
+    }
+    .Some(UpdateMessage {
+        withdrawn: [],
+        attrs,
+        nlri: [],
     })
 }
