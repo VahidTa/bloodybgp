@@ -82,7 +82,7 @@ pub fn main() -> u8 {
         let api_store: std.sync.Shared<std.sync.Mutex<DaemonState>> = store.share()
         scope {
             let bgp_task = fork {
-                serve_bgp_tcp(store.share(), listener)
+                run_bgp_engine(store.share(), listener, 10i64)
             }
             provide { ApiApp(move api_store) } {
                 let served: u8 = try {

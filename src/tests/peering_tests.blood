@@ -1,0 +1,189 @@
+/// Tests for Keepalive/Hold/ConnectRetry timers and live concurrent TCP active/passive peering.
+namespace bloodybgp
+
+test "keepalive and hold timers emit KEEPALIVE and NOTIFICATION on schedule" {
+    let ip_a: u32 = parse_ipv4("10.0.0.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+    let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    assert d.add_peer(PeerConfig {
+        peer_ip: ip_b,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 9u16,
+        passive: true,
+        description: "timer-peer",
+    })
+
+    let _ = d.on_peer_connected(ip_b, 0u64)
+    let _ = d.on_peer_message(ip_b, .Open(OpenMessage.new(65002u32, 9u16, ip_b)), 10u64)
+    let _ = d.on_peer_message(ip_b, .Keepalive, 20u64)
+    assert d.status().established_count == 1u64
+
+    // Install a route learned from peer B so Hold expiry must withdraw it.
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    let _ = d.on_peer_message(ip_b, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+            .NextHop(ip_b),
+        ],
+        nlri: [pfx],
+    }), 30u64)
+    assert d.rib.prefix_count() == 1u64
+
+    // At 2000ms (hold=9s, keepalive=3s): nothing fires.
+    let (m0, c0, k0) = d.on_peer_timer_tick(ip_b, 2_000u64, 0u64, 0u64)
+    assert m0.is_empty() && !c0 && !k0
+
+    // At 3000ms: Keepalive fires.
+    let (m1, c1, k1) = d.on_peer_timer_tick(ip_b, 3_000u64, 0u64, 0u64)
+    assert !c1 && k1 && m1.len() == 1u64 && m1[0u64] == .Keepalive
+
+    // At 9000ms with no inbound packets since 0ms: Hold timer expires, session resets, route withdrawn.
+    let (m2, c2, k2) = d.on_peer_timer_tick(ip_b, 9_000u64, 0u64, 3_000u64)
+    assert c2 && !k2 && m2.len() == 1u64
+    assert m2[0u64] is .Notification(n) && n.code == ERR_HOLD_TIMER
+    assert d.status().established_count == 0u64
+    assert d.rib.prefix_count() == 0u64
+    let _ = ip_a
+}
+
+test "active dial scheduler selects non-passive peer and applies retry backoff" {
+    let ip_b: u32 = parse_ipv4("127.0.0.1")?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_peer_with_retry(PeerConfig {
+        peer_ip: ip_b,
+        peer_port: 1799u16,
+        remote_as: 65002u32,
+        hold_time: 9u16,
+        passive: false,
+        description: "active-peer",
+    }, 500u64)
+
+    assert d.take_dial_candidate(100u64) == .Some((ip_b, 1799u16))
+    // Already dialing -> not picked again.
+    assert d.take_dial_candidate(100u64) is .None
+
+    d.on_dial_failed(ip_b, 100u64)
+    assert d.take_dial_candidate(599u64) is .None
+    assert d.take_dial_candidate(600u64) == .Some((ip_b, 1799u16))
+}
+
+test "live TCP active-to-passive BGP-4 peering propagates routes and withdrawals" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener_a: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_a)
+        let listener_b: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_b)
+        let port_a: u16 = std.sys.Net.local_port(listener_a)?
+        let port_b: u16 = std.sys.Net.local_port(listener_b)?
+
+        let da: DaemonState = DaemonState.new(LocalConfig {
+            local_as: 65001u32,
+            router_id: parse_ipv4("1.1.1.1")?,
+            listen_addr: "127.0.0.1",
+            bgp_port: port_a,
+            http_port: 0u16,
+        })
+        let db: DaemonState = DaemonState.new(LocalConfig {
+            local_as: 65002u32,
+            router_id: parse_ipv4("2.2.2.2")?,
+            listen_addr: "127.0.0.1",
+            bgp_port: port_b,
+            http_port: 0u16,
+        })
+
+        // Configure A to actively dial B over 127.0.0.1:port_b.
+        let loopback_ip: u32 = parse_ipv4("127.0.0.1")?
+        assert da.add_peer_with_retry(PeerConfig {
+            peer_ip: loopback_ip,
+            peer_port: port_b,
+            remote_as: 65002u32,
+            hold_time: 30u16,
+            passive: false,
+            description: "peer-b",
+        }, 50u64)
+
+        let store_a: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move da)
+        defer release_daemon_store(move store_a)
+        let store_b: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move db)
+        defer release_daemon_store(move store_b)
+
+        let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+        let est_ok: bool = false
+        let route_ok: bool = false
+        let wd_ok: bool = false
+
+        scope {
+            let eng_a = fork { run_bgp_engine(store_a.share(), listener_a, 5i64) }
+            let eng_b = fork { run_bgp_engine(store_b.share(), listener_b, 5i64) }
+
+            // Wait up to 3s for active A -> passive B to reach Established.
+            for _ in 0u64..300u64 {
+                let a_est: u64 = std.sync.Shared.with_mutex(store_a, { d => d.status().established_count })
+                let b_est: u64 = std.sync.Shared.with_mutex(store_b, { d => d.status().established_count })
+                if a_est == 1u64 && b_est == 1u64 {
+                    est_ok = true
+                    break
+                }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+
+            if est_ok {
+                // Inject route into A while session is live and verify B receives it automatically.
+                std.sync.Shared.with_mutex(store_a, { mut d =>
+                    let local_id: u32 = d.local.router_id
+                    d.inject_route(Path {
+                        prefix: pfx,
+                        peer_ip: local_id,
+                        peer_bgp_id: local_id,
+                        is_ibgp: true,
+                        origin: .Igp,
+                        as_path: [],
+                        next_hop: local_id,
+                        med: .Some(15u32),
+                        local_pref: 100u32,
+                        communities: [],
+                        received_at_ms: 0u64,
+                    })
+                })
+                for _ in 0u64..300u64 {
+                    let learned: bool = std.sync.Shared.with_mutex(store_b, { d =>
+                        match d.rib.best_path(pfx) {
+                            .Some(p) => p.as_path.len() == 1u64 && p.as_path[0u64].asns == [65001u32] && p.med == .Some(15u32),
+                            .None => false,
+                        }
+                    })
+                    if learned {
+                        route_ok = true
+                        break
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(10i64))
+                }
+
+                // Withdraw on A while live and verify B drops the route.
+                if route_ok {
+                    std.sync.Shared.with_mutex(store_a, { mut d =>
+                        let _ = d.withdraw_local_route(pfx)
+                    })
+                    for _ in 0u64..300u64 {
+                        let empty: bool = std.sync.Shared.with_mutex(store_b, { d => d.rib.prefix_count() == 0u64 })
+                        if empty {
+                            wd_ok = true
+                            break
+                        }
+                        let _ = try std.tasks.sleep(std.time.millis(10i64))
+                    }
+                }
+            }
+
+            std.tasks.Task.cancel(move eng_a)
+            std.tasks.Task.cancel(move eng_b)
+        }
+
+        assert est_ok
+        assert route_ok
+        assert wd_ok
+    }
+}

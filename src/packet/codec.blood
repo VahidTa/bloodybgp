@@ -142,6 +142,12 @@ pub fn Prefix.to_cidr(p: Prefix) -> str {
     "$ip_s/${p.len}"
 }
 
+/// Pack an IPv4 CIDR prefix into a collision-free `u64` map key.
+@inline
+pub fn Prefix.to_key(p: Prefix) -> u64 {
+    (p.addr.to_u64() << 8u64) | p.len.to_u64()
+}
+
 pub fn format_community(c: u32) -> str {
     let hi: u32 = (c >> 16u32) & 0xffffu32
     let lo: u32 = c & 0xffffu32

@@ -1,0 +1,848 @@
+/// Shared daemon state, peer session management, TCP BGP-4 speaker loop, and JSON DTOs.
+namespace bloodybgp
+
+/// JSON summary of global daemon status.
+@derive(std.Json, Eq, Show)
+pub struct GlobalStatus {
+    pub local_as: u32,
+    pub router_id: str,
+    pub bgp_port: u16,
+    pub http_port: u16,
+    pub peer_count: u64,
+    pub established_count: u64,
+    pub prefix_count: u64,
+    pub path_count: u64,
+}
+
+/// JSON summary of a configured BGP peer.
+@derive(std.Json, Eq, Show)
+pub struct PeerSummary {
+    pub peer_ip: str,
+    pub peer_port: u16,
+    pub remote_as: u32,
+    pub remote_bgp_id: str,
+    pub state: str,
+    pub is_ibgp: bool,
+    pub hold_time: u16,
+    pub negotiated_hold_time: u16,
+    pub four_byte_as: bool,
+    pub msg_in: u64,
+    pub msg_out: u64,
+    pub description: str,
+    pub last_error: str,
+}
+
+/// JSON request body for `POST /peers`.
+@derive(std.Json, Eq, Show)
+pub struct AddPeerRequest {
+    pub peer_ip: str,
+    pub remote_as: u32,
+    pub peer_port: u16 = 1790u16,
+    pub hold_time: u16 = 90u16,
+    pub passive: bool = true,
+    pub description: str = "",
+}
+
+/// JSON view of a Loc-RIB route entry.
+@derive(std.Json, Eq, Show)
+pub struct RouteView {
+    pub prefix: str,
+    pub next_hop: str,
+    pub peer_ip: str,
+    pub origin: str,
+    pub as_path: str,
+    pub local_pref: u32,
+    pub med: Option<u32>,
+    pub communities: Vec<str>,
+    pub is_ibgp: bool,
+}
+
+/// JSON request body for `POST /rib`.
+@derive(std.Json, Eq, Show)
+pub struct InjectRouteRequest {
+    pub prefix: str,
+    pub next_hop: str,
+    pub origin: str = "igp",
+    pub local_pref: u32 = 100u32,
+    pub med: Option<u32> = .None,
+    pub communities: Vec<str> = [],
+}
+
+/// JSON request body for `DELETE /rib`.
+@derive(std.Json, Eq, Show)
+pub struct WithdrawRouteRequest {
+    pub prefix: str,
+}
+
+/// Runtime state of a single BGP peer.
+pub struct PeerSession {
+    pub config: PeerConfig,
+    pub fsm: PeerFsm,
+    pub outbox: Vec<BgpMessage>,
+    pub connected: bool,
+    pub dialing: bool = false,
+    pub next_connect_ms: u64 = 0u64,
+    pub connect_retry_ms: u64 = 5_000u64,
+}
+
+/// Daemon-wide mutable state protected by a `std.sync.Mutex`.
+pub struct DaemonState {
+    pub local: LocalConfig,
+    pub rib: RibTable,
+    pub peers: Vec<PeerSession>,
+}
+
+pub fn DaemonState.new(move local: LocalConfig) -> DaemonState {
+    DaemonState {
+        local,
+        rib: RibTable.new(),
+        peers: [],
+    }
+}
+
+/// Build a JSON [[GlobalStatus]] snapshot.
+pub fn DaemonState.status(d: DaemonState) -> GlobalStatus {
+    let est: u64 = 0u64
+    for p in d.peers {
+        if p.fsm.state is .Established {
+            est += 1u64
+        }
+    }
+    GlobalStatus {
+        local_as: d.local.local_as,
+        router_id: format_ipv4(d.local.router_id),
+        bgp_port: d.local.bgp_port,
+        http_port: d.local.http_port,
+        peer_count: d.peers.len(),
+        established_count: est,
+        prefix_count: d.rib.prefix_count(),
+        path_count: d.rib.path_count(),
+    }
+}
+
+fn peer_to_summary(p: PeerSession) -> PeerSummary {
+    PeerSummary {
+        peer_ip: format_ipv4(p.config.peer_ip),
+        peer_port: p.config.peer_port,
+        remote_as: p.config.remote_as,
+        remote_bgp_id: format_ipv4(p.fsm.remote_bgp_id),
+        state: p.fsm.state.to_name(),
+        is_ibgp: p.fsm.is_ibgp(),
+        hold_time: p.fsm.configured_hold_time,
+        negotiated_hold_time: p.fsm.negotiated_hold_time,
+        four_byte_as: p.fsm.four_byte_as,
+        msg_in: p.fsm.msg_in,
+        msg_out: p.fsm.msg_out,
+        description: p.config.description.clone(),
+        last_error: p.fsm.last_error.clone(),
+    }
+}
+
+pub fn DaemonState.list_peers(d: DaemonState) -> Vec<PeerSummary> {
+    let out: Vec<PeerSummary> = Vec.with_capacity<PeerSummary>(d.peers.len())
+    for p in d.peers {
+        out.push(peer_to_summary(p))
+    }
+    out
+}
+
+pub fn DaemonState.find_peer_index(d: DaemonState, peer_ip: u32) -> Option<u64> {
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].config.peer_ip == peer_ip {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Add or reject a duplicate peer configuration with a custom `ConnectRetry` interval (ms).
+/// Returns `true` if added, `false` if a peer with the same IP already exists.
+pub fn DaemonState.add_peer_with_retry(mut d: DaemonState, move cfg: PeerConfig, connect_retry_ms: u64) -> bool {
+    if d.find_peer_index(cfg.peer_ip) is .Some(_) {
+        return false
+    }
+    let fsm: PeerFsm = PeerFsm.new(d.local.local_as, d.local.router_id, cfg.remote_as, cfg.hold_time)
+    d.peers.push(PeerSession {
+        config: cfg,
+        fsm,
+        outbox: [],
+        connected: false,
+        dialing: false,
+        next_connect_ms: 0u64,
+        connect_retry_ms,
+    })
+    true
+}
+
+/// Add or reject a duplicate peer configuration.
+/// Returns `true` if added, `false` if a peer with the same IP already exists.
+pub fn DaemonState.add_peer(mut d: DaemonState, move cfg: PeerConfig) -> bool {
+    d.add_peer_with_retry(move cfg, 5_000u64)
+}
+
+/// Remove a peer and withdraw all routes learned from it.
+pub fn DaemonState.remove_peer(mut d: DaemonState, peer_ip: u32) -> bool {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return false
+    }
+    let next_peers: Vec<PeerSession> = Vec.with_capacity<PeerSession>(d.peers.len() - 1u64)
+    for i in 0u64..d.peers.len() {
+        if i != idx {
+            next_peers.push(d.peers[i].clone())
+        }
+    }
+    d.peers = next_peers
+    let withdrawn: Vec<Prefix> = d.rib.withdraw_peer(peer_ip)
+    if !withdrawn.is_empty() {
+        d.broadcast_withdrawn(withdrawn, peer_ip)
+    }
+    true
+}
+
+fn path_to_route_view(p: Path) -> RouteView {
+    let comms: Vec<str> = Vec.with_capacity<str>(p.communities.len())
+    for c in p.communities {
+        comms.push(format_community(c))
+    }
+    RouteView {
+        prefix: p.prefix.to_cidr(),
+        next_hop: format_ipv4(p.next_hop),
+        peer_ip: format_ipv4(p.peer_ip),
+        origin: p.origin.to_name(),
+        as_path: format_as_path(p.as_path),
+        local_pref: p.local_pref,
+        med: p.med,
+        communities: comms,
+        is_ibgp: p.is_ibgp,
+    }
+}
+
+pub fn DaemonState.list_routes(d: DaemonState) -> Vec<RouteView> {
+    let best: Vec<Path> = d.rib.loc_rib()
+    let out: Vec<RouteView> = Vec.with_capacity<RouteView>(best.len())
+    for p in best {
+        out.push(path_to_route_view(p))
+    }
+    out
+}
+
+fn DaemonState.broadcast_path(mut d: DaemonState, path: Path) {
+    let local_as: u32 = d.local.local_as
+    let local_ip: u32 = d.local.router_id
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].fsm.state is .Established {
+            let pip: u32 = d.peers[i].config.peer_ip
+            let is_ibgp: bool = d.peers[i].fsm.is_ibgp()
+            if build_update_for_peer(local_as, local_ip, pip, is_ibgp, path) is .Some(upd) {
+                d.peers[i].outbox.push(.Update(move upd))
+            }
+        }
+    }
+}
+
+fn DaemonState.broadcast_withdrawn(mut d: DaemonState, withdrawn: Vec<Prefix>, source_peer: u32) {
+    if withdrawn.is_empty() {
+        return
+    }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].fsm.state is .Established && d.peers[i].config.peer_ip != source_peer {
+            let upd: UpdateMessage = UpdateMessage {
+                withdrawn: withdrawn.clone(),
+                attrs: [],
+                nlri: [],
+            }
+            d.peers[i].outbox.push(.Update(move upd))
+        }
+    }
+}
+
+/// Inject a locally originated route (`peer_ip == local.router_id`) into the Loc-RIB and queue updates to established peers.
+pub fn DaemonState.inject_route(mut d: DaemonState, move path: Path) {
+    let pfx: Prefix = path.prefix
+    if d.rib.insert_path(move path) {
+        if d.rib.best_path(pfx) is .Some(best) {
+            d.broadcast_path(best)
+        }
+    }
+}
+
+/// Withdraw a locally originated route from the Loc-RIB and notify established peers.
+pub fn DaemonState.withdraw_local_route(mut d: DaemonState, prefix: Prefix) -> bool {
+    let local_ip: u32 = d.local.router_id
+    let prev: Option<Path> = d.rib.best_path(prefix)
+    if !d.rib.withdraw_prefix(prefix, local_ip) {
+        return false
+    }
+    match d.rib.best_path(prefix) {
+        .Some(next_best) => {
+            let changed: bool = match prev {
+                .Some(pb) => pb != next_best,
+                .None => true,
+            }
+            if changed {
+                d.broadcast_path(next_best)
+            }
+        },
+        .None => {
+            d.broadcast_withdrawn([prefix], local_ip)
+        },
+    }
+    true
+}
+
+fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64, move actions: Vec<FsmAction>) -> Vec<BgpMessage> {
+    let outgoing: Vec<BgpMessage> = []
+    let peer_ip: u32 = d.peers[peer_idx].config.peer_ip
+    let peer_is_ibgp: bool = d.peers[peer_idx].fsm.is_ibgp()
+    for act in move actions {
+        match act {
+            .Send(msg) => outgoing.push(move msg),
+            .CloseConnection => {
+                d.peers[peer_idx].connected = false
+            },
+            .ProcessUpdate(upd) => {
+                let rbgp_id: u32 = d.peers[peer_idx].fsm.remote_bgp_id
+                let delta: UpdateDelta = d.rib.apply_update(
+                    d.local.local_as,
+                    peer_ip,
+                    rbgp_id,
+                    peer_is_ibgp,
+                    now_ms,
+                    upd,
+                )
+                for adv in delta.advertised {
+                    d.broadcast_path(adv)
+                }
+                if !delta.withdrawn.is_empty() {
+                    d.broadcast_withdrawn(delta.withdrawn, peer_ip)
+                }
+            },
+            .SessionEstablished { .. } => {
+                // Advertise current Loc-RIB upon establishing session
+                let bests: Vec<Path> = d.rib.loc_rib()
+                for bp in bests {
+                    if build_update_for_peer(d.local.local_as, d.local.router_id, peer_ip, peer_is_ibgp, bp) is .Some(upd) {
+                        outgoing.push(.Update(move upd))
+                    }
+                }
+            },
+            .SessionDown { .. } => {
+                let withdrawn: Vec<Prefix> = d.rib.withdraw_peer(peer_ip)
+                if !withdrawn.is_empty() {
+                    d.broadcast_withdrawn(withdrawn, peer_ip)
+                }
+            },
+        }
+    }
+    outgoing
+}
+
+/// Drive a peer FSM when a TCP connection attaches.
+pub fn DaemonState.on_peer_connected(mut d: DaemonState, peer_ip: u32, now_ms: u64) -> Vec<BgpMessage> {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return []
+    }
+    d.peers[idx].connected = true
+    d.peers[idx].dialing = false
+    let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.TcpConnected, now_ms)
+    d.apply_fsm_actions(idx, now_ms, move actions)
+}
+
+/// Drive a peer FSM with an incoming decoded [[BgpMessage]].
+pub fn DaemonState.on_peer_message(mut d: DaemonState, peer_ip: u32, move msg: BgpMessage, now_ms: u64) -> Vec<BgpMessage> {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return []
+    }
+    let ev: FsmEvent = match msg {
+        .Open(open) => .RecvOpen(move open),
+        .Keepalive => .RecvKeepalive,
+        .Update(upd) => .RecvUpdate(move upd),
+        .Notification(notif) => .RecvNotification(move notif),
+    }
+    let actions: Vec<FsmAction> = d.peers[idx].fsm.step(move ev, now_ms)
+    d.apply_fsm_actions(idx, now_ms, move actions)
+}
+
+/// Drive a peer FSM when decoding fails on the wire.
+pub fn DaemonState.on_peer_decode_error(mut d: DaemonState, peer_ip: u32, move err: DecodeError, now_ms: u64) -> Vec<BgpMessage> {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return []
+    }
+    let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.DecodeFailed(move err), now_ms)
+    d.apply_fsm_actions(idx, now_ms, move actions)
+}
+
+/// Handle peer TCP disconnection, withdraw its routes, and schedule reconnect backoff.
+pub fn DaemonState.on_peer_disconnected(mut d: DaemonState, peer_ip: u32, now_ms: u64) {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return
+    }
+    d.peers[idx].connected = false
+    d.peers[idx].dialing = false
+    d.peers[idx].next_connect_ms = now_ms + d.peers[idx].connect_retry_ms
+    let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.TcpConnectionFailed, now_ms)
+    let _ = d.apply_fsm_actions(idx, now_ms, move actions)
+}
+
+/// Evaluate Hold and Keepalive timers for a connected peer.
+/// Returns `(outbound_messages, should_close, sent_keepalive)`.
+pub fn DaemonState.on_peer_timer_tick(
+    mut d: DaemonState,
+    peer_ip: u32,
+    now_ms: u64,
+    last_recv_ms: u64,
+    last_send_ms: u64,
+) -> (Vec<BgpMessage>, bool, bool) {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return ([], false, false)
+    }
+    let hold_s: u16 = d.peers[idx].fsm.negotiated_hold_time
+    if hold_s > 0u16 && now_ms >= last_recv_ms + hold_s.to_u64() * 1_000u64 {
+        let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.HoldTimerExpired, now_ms)
+        let outs: Vec<BgpMessage> = d.apply_fsm_actions(idx, now_ms, move actions)
+        return (outs, true, false)
+    }
+    let ka_s: u16 = d.peers[idx].fsm.keepalive_interval
+    if d.peers[idx].fsm.state is .Established
+        && ka_s > 0u16
+        && now_ms >= last_send_ms + ka_s.to_u64() * 1_000u64
+    {
+        let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.KeepaliveTimerExpired, now_ms)
+        let outs: Vec<BgpMessage> = d.apply_fsm_actions(idx, now_ms, move actions)
+        return (outs, false, true)
+    }
+    ([], false, false)
+}
+
+/// Claim the next eligible active (non-passive) peer due for outbound TCP dialing.
+pub fn DaemonState.take_dial_candidate(mut d: DaemonState, now_ms: u64) -> Option<(u32, u16)> {
+    for i in 0u64..d.peers.len() {
+        if !d.peers[i].config.passive
+            && !d.peers[i].connected
+            && !d.peers[i].dialing
+            && now_ms >= d.peers[i].next_connect_ms
+        {
+            d.peers[i].dialing = true
+            return .Some((d.peers[i].config.peer_ip, d.peers[i].config.peer_port))
+        }
+    }
+    .None
+}
+
+/// Record a failed outbound TCP dial and schedule retry after `connect_retry_ms`.
+pub fn DaemonState.on_dial_failed(mut d: DaemonState, peer_ip: u32, now_ms: u64) {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return
+    }
+    d.peers[idx].dialing = false
+    d.peers[idx].next_connect_ms = now_ms + d.peers[idx].connect_retry_ms
+    let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.TcpConnectionFailed, now_ms)
+    let _ = d.apply_fsm_actions(idx, now_ms, move actions)
+}
+
+/// Drain any queued outbound messages for `peer_ip`.
+pub fn DaemonState.drain_peer_outbox(mut d: DaemonState, peer_ip: u32) -> (Vec<BgpMessage>, bool) {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return ([], false)
+    }
+    let out: Vec<BgpMessage> = std.mem.take(mut d.peers[idx].outbox)
+    let four_byte: bool = d.peers[idx].fsm.four_byte_as
+    (out, four_byte)
+}
+
+fn send_messages(fd: std.os.Fd, msgs: Vec<BgpMessage>, four_byte_as: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    if msgs.is_empty() {
+        return
+    }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    for msg in msgs {
+        encode_message(msg, four_byte_as, mut tx)
+    }
+    std.sys.Net.send(fd, tx.view_of())?
+}
+
+/// Linear work item dispatched to concurrent BGP peer worker tasks.
+linear enum PeerJob {
+    Accepted(std.os.Fd),
+    Dial { peer_ip: u32, peer_port: u16 },
+}
+
+fn close_peer_job(move job: PeerJob) needs { std.sys.Net } {
+    match job {
+        .Accepted(fd) => std.sys.Net.close_quiet(move fd),
+        .Dial { .. } => (),
+    }
+}
+
+/// Run a single non-blocking BGP-4 peer TCP session with live outbox flushing and real timers.
+fn run_peer_session(
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move client: std.os.Fd,
+    known_peer_ip: Option<u32>,
+    cancel_src: std.tasks.CancelSource,
+    tick_ms: i64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move client)
+    let _ = try std.sys.Net.set_nonblocking(client, true)
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BGP_MAX_MSG_LEN)
+    let peer_ip_opt: Option<u32> = known_peer_ip
+    let four_byte_as: bool = true
+    let start_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let last_recv_ms: u64 = start_ms
+    let last_send_ms: u64 = start_ms
+
+    // Active outbound connection immediately transitions to OpenSent and transmits OPEN.
+    if peer_ip_opt is .Some(active_ip) {
+        let init_msgs: Vec<BgpMessage> = std.sync.Shared.with_mutex(store, { mut d =>
+            d.on_peer_connected(active_ip, start_ms)
+        })
+        if !init_msgs.is_empty() {
+            if (try send_messages(client, init_msgs, four_byte_as)) is .Err(_) {
+                std.sync.Shared.with_mutex(store, { mut d =>
+                    d.on_peer_disconnected(active_ip, start_ms)
+                })
+                return
+            }
+            last_send_ms = start_ms
+        }
+    }
+
+    loop {
+        if cancel_src.token().is_cancelled() {
+            break
+        }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let did_work: bool = false
+
+        // 1. Flush any queued outbound routes/withdrawals immediately (live propagation).
+        if peer_ip_opt is .Some(pip) {
+            let (queued, fba): (Vec<BgpMessage>, bool) = std.sync.Shared.with_mutex(store, { mut d =>
+                d.drain_peer_outbox(pip)
+            })
+            four_byte_as = fba
+            if !queued.is_empty() {
+                did_work = true
+                if (try send_messages(client, queued, four_byte_as)) is .Err(_) {
+                    break
+                }
+                last_send_ms = now_ms
+            }
+        }
+
+        // 2. Non-blocking read of incoming BGP wire bytes.
+        let recv_res: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.recv_upto(client, mut rx, BGP_MAX_MSG_LEN)?
+        }
+        let disconnected: bool = false
+        match recv_res {
+            .Ok(0u64) => disconnected = true,
+            .Ok(_) => {
+                did_work = true
+                last_recv_ms = now_ms
+                loop {
+                    let decoded: Result<(BgpMessage, u64), DecodeError> = try decode_message(rx.view_of(), four_byte_as)
+                    match decoded {
+                        .Ok((msg, consumed)) => {
+                            rx.consume(consumed)
+                            let passive_open_replies: Vec<BgpMessage> = []
+                            if peer_ip_opt is .None {
+                                if msg is .Open(ref_open) {
+                                    let remote_as: u32 = ref_open.effective_as()
+                                    let rbgp_id: u32 = ref_open.bgp_id
+                                    let hold: u16 = ref_open.hold_time
+                                    let (assigned_ip, init_outs): (u32, Vec<BgpMessage>) = std.sync.Shared.with_mutex(store, { mut d =>
+                                        let matched: Option<u32> = .None
+                                        for p in d.peers {
+                                            if p.config.remote_as == remote_as && !p.connected {
+                                                matched = .Some(p.config.peer_ip)
+                                                break
+                                            }
+                                        }
+                                        let chosen: u32 = matched ?? rbgp_id
+                                        if matched is .None {
+                                            let _ = d.add_peer(PeerConfig {
+                                                peer_ip: chosen,
+                                                peer_port: BGP_DEFAULT_PORT,
+                                                remote_as,
+                                                hold_time: hold,
+                                                passive: true,
+                                                description: "dynamic peer",
+                                            })
+                                        }
+                                        let outs: Vec<BgpMessage> = d.on_peer_connected(chosen, now_ms)
+                                        (chosen, outs)
+                                    })
+                                    peer_ip_opt = .Some(assigned_ip)
+                                    passive_open_replies = init_outs
+                                } else {
+                                    disconnected = true
+                                    break
+                                }
+                            }
+                            let .Some(pip) = peer_ip_opt else {
+                                disconnected = true
+                                break
+                            }
+                            let (replies, fb, should_close): (Vec<BgpMessage>, bool, bool) = std.sync.Shared.with_mutex(store, { mut d =>
+                                let outs: Vec<BgpMessage> = passive_open_replies
+                                let msg_outs: Vec<BgpMessage> = d.on_peer_message(pip, move msg, now_ms)
+                                for o in move msg_outs {
+                                    outs.push(move o)
+                                }
+                                let (queued, fba): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(pip)
+                                for q in move queued {
+                                    outs.push(move q)
+                                }
+                                let still_conn: bool = match d.find_peer_index(pip) {
+                                    .Some(i) => d.peers[i].connected,
+                                    .None => false,
+                                }
+                                (outs, fba, !still_conn)
+                            })
+                            four_byte_as = fb
+                            if !replies.is_empty() {
+                                if (try send_messages(client, replies, four_byte_as)) is .Err(_) {
+                                    disconnected = true
+                                    break
+                                }
+                                last_send_ms = now_ms
+                            }
+                            if should_close {
+                                disconnected = true
+                                break
+                            }
+                        },
+                        .Err(.Incomplete) => break,
+                        .Err(err) => {
+                            if peer_ip_opt is .Some(pip) {
+                                let (replies, fb): (Vec<BgpMessage>, bool) = std.sync.Shared.with_mutex(store, { mut d =>
+                                    let outs: Vec<BgpMessage> = d.on_peer_decode_error(pip, move err, now_ms)
+                                    let fba: bool = match d.find_peer_index(pip) {
+                                        .Some(i) => d.peers[i].fsm.four_byte_as,
+                                        .None => true,
+                                    }
+                                    (outs, fba)
+                                })
+                                let _ = try send_messages(client, replies, fb)
+                            }
+                            disconnected = true
+                            break
+                        },
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+            .Err(_) => disconnected = true,
+        }
+        if disconnected {
+            break
+        }
+
+        // 3. Keepalive and Hold timer enforcement.
+        if peer_ip_opt is .Some(pip) {
+            let (timer_msgs, should_close, sent_ka): (Vec<BgpMessage>, bool, bool) = std.sync.Shared.with_mutex(store, { mut d =>
+                d.on_peer_timer_tick(pip, now_ms, last_recv_ms, last_send_ms)
+            })
+            if !timer_msgs.is_empty() {
+                did_work = true
+                let _ = try send_messages(client, timer_msgs, four_byte_as)
+                if sent_ka {
+                    last_send_ms = now_ms
+                }
+            }
+            if should_close {
+                break
+            }
+        }
+
+        if !did_work {
+            if (try std.tasks.sleep(std.time.millis(tick_ms))) is .Err(_) {
+                break
+            }
+        }
+    }
+
+    if peer_ip_opt is .Some(pip) {
+        let end_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        std.sync.Shared.with_mutex(store, { mut d =>
+            d.on_peer_disconnected(pip, end_ms)
+        })
+    }
+}
+
+fn run_peer_worker(
+    move store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move rx: std.sync.Receiver<PeerJob>,
+    move cancel_src: std.tasks.CancelSource,
+    tick_ms: i64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer release_daemon_store(move store)
+    defer std.sync.Receiver.release<PeerJob>(move rx)
+    defer std.tasks.CancelSource.close(move cancel_src)
+    loop {
+        let job_res: Result<PeerJob, std.sync.ChannelClosed> = try rx.recv()
+        match job_res {
+            .Ok(.Accepted(fd)) => run_peer_session(store, move fd, .None, cancel_src, tick_ms),
+            .Ok(.Dial { peer_ip, peer_port }) => {
+                let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(peer_ip), peer_port)
+                let dial_timeout: std.os.Timespec = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+                let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+                    std.sys.Net.connect(addr, .Some(dial_timeout))?
+                }
+                match conn_res {
+                    .Ok(fd) => run_peer_session(store, move fd, .Some(peer_ip), cancel_src, tick_ms),
+                    .Err(_) => {
+                        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                        std.sync.Shared.with_mutex(store, { mut d =>
+                            d.on_dial_failed(peer_ip, now_ms)
+                        })
+                    },
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+fn run_dial_scheduler(
+    move store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move sink: std.sync.Sink<PeerJob>,
+    move cancel_src: std.tasks.CancelSource,
+    poll_ms: i64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer release_daemon_store(move store)
+    defer std.sync.Sink.release<PeerJob>(move sink)
+    defer std.tasks.CancelSource.close(move cancel_src)
+    loop {
+        if cancel_src.token().is_cancelled() {
+            break
+        }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let cand: Option<(u32, u16)> = std.sync.Shared.with_mutex(store, { mut d =>
+            d.take_dial_candidate(now_ms)
+        })
+        match cand {
+            .Some((peer_ip, peer_port)) => {
+                match sink.try_send(.Dial { peer_ip, peer_port }) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        close_peer_job(move item)
+                        std.sync.Shared.with_mutex(store, { mut d =>
+                            d.on_dial_failed(peer_ip, now_ms)
+                        })
+                    },
+                }
+            },
+            .None => {
+                if (try std.tasks.sleep(std.time.millis(poll_ms))) is .Err(_) {
+                    break
+                }
+            },
+        }
+    }
+}
+
+fn drain_job_channel(move ch: std.sync.Channel<PeerJob>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain<PeerJob>(move ch) { move job =>
+        close_peer_job(move job)
+    }
+}
+
+/// Concurrent BGP-4 engine running passive accept, active outbound dialing,
+/// and 4 parallel non-blocking peer session workers with real timers.
+/// Takes ownership of `store` and releases it on exit; caller owns and closes `listener`.
+pub fn run_bgp_engine(
+    move store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    listener: std.os.Fd,
+    tick_ms: i64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer release_daemon_store(move store)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let ch: std.sync.Channel<PeerJob> = std.sync.Channel.new<PeerJob>(64u64)
+    defer drain_job_channel(move ch)
+    let cancel_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel_src)
+
+    ch.with_receiver { r =>
+        let s: std.sync.Sink<PeerJob> = ch.sink()
+        defer std.sync.Sink.release<PeerJob>(move s)
+        let poll_ms: i64 = if tick_ms * 5i64 > 25i64 { tick_ms * 5i64 } else { 25i64 }
+
+        scope {
+            let w1 = fork { run_peer_worker(store.share(), r.share(), cancel_src.share(), tick_ms) }
+            let w2 = fork { run_peer_worker(store.share(), r.share(), cancel_src.share(), tick_ms) }
+            let w3 = fork { run_peer_worker(store.share(), r.share(), cancel_src.share(), tick_ms) }
+            let w4 = fork { run_peer_worker(store.share(), r.share(), cancel_src.share(), tick_ms) }
+            let dialer = fork { run_dial_scheduler(store.share(), s.share(), cancel_src.share(), poll_ms) }
+
+            loop {
+                if std.tasks.scope_token().is_cancelled() {
+                    break
+                }
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+                    std.sys.Net.accept_nonblocking(listener)?
+                }
+                match acc_res {
+                    .Ok(fd) => {
+                        match ch.try_send(.Accepted(move fd)) {
+                            .Ok(()) => (),
+                            .Err(.Full { item }) | .Err(.Closed { item }) => close_peer_job(move item),
+                        }
+                    },
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                        if (try std.tasks.sleep(std.time.millis(tick_ms))) is .Err(_) {
+                            break
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+
+            cancel_src.cancel()
+            std.sync.Channel.close(ch)
+            std.tasks.Task.cancel(move dialer)
+            std.tasks.Task.cancel(move w1)
+            std.tasks.Task.cancel(move w2)
+            std.tasks.Task.cancel(move w3)
+            std.tasks.Task.cancel(move w4)
+        }
+    }
+}
+
+/// In-memory wire-level pump between two [[DaemonState]] instances for offline end-to-end tests.
+/// Encodes every message to RFC 4271 wire bytes and decodes it on the receiving side.
+pub fn exchange_wire_messages(
+    mut from: DaemonState,
+    from_ip: u32,
+    mut to: DaemonState,
+    to_ip: u32,
+    msgs: Vec<BgpMessage>,
+    four_byte_as: bool,
+    now_ms: u64,
+) -> Vec<BgpMessage> {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    for msg in msgs {
+        encode_message(msg, four_byte_as, mut wire)
+    }
+    let replies: Vec<BgpMessage> = []
+    loop {
+        let decoded: Result<(BgpMessage, u64), DecodeError> = try decode_message(wire.view_of(), four_byte_as)
+        match decoded {
+            .Ok((m, consumed)) => {
+                wire.consume(consumed)
+                let outs: Vec<BgpMessage> = to.on_peer_message(from_ip, move m, now_ms)
+                for o in move outs {
+                    replies.push(move o)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    let (queued, _): (Vec<BgpMessage>, bool) = to.drain_peer_outbox(from_ip)
+    for q in move queued {
+        replies.push(move q)
+    }
+    let _ = from.find_peer_index(to_ip)
+    replies
+}

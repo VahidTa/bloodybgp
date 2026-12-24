@@ -160,15 +160,12 @@ fn sort_paths(mut paths: Vec<Path>) {
     if n <= 1u64 {
         return
     }
-    // Insertion sort keeps implementation simple and deterministic for small per-prefix Adj-RIB-In lists.
+    // In-place insertion sort with `Vec.swap` avoids cloning `Path` structs on reorder.
     for i in 1u64..n {
         let j: u64 = i
         while j > 0u64 {
             if compare_paths(paths[j], paths[j - 1u64]) is .Less {
-                let tmp: Path = paths[j].clone()
-                let prev: Path = paths[j - 1u64].clone()
-                paths[j] = move prev
-                paths[j - 1u64] = move tmp
+                std.Vec.swap(mut paths, j, j - 1u64)
                 j -= 1u64
             } else {
                 break
@@ -177,9 +174,10 @@ fn sort_paths(mut paths: Vec<Path>) {
     }
 }
 
-/// BGP-4 routing table storing Adj-RIB-In candidates per prefix sorted best-first (index 0 = Loc-RIB best).
+/// BGP-4 routing table storing Adj-RIB-In candidates keyed by packed `u64` prefix,
+/// sorted best-first (index 0 = Loc-RIB best).
 pub struct RibTable {
-    entries: Map<str, Vec<Path>>,
+    entries: Map<u64, Vec<Path>>,
 }
 
 pub fn RibTable.new() -> RibTable {
@@ -201,104 +199,134 @@ pub fn RibTable.path_count(t: RibTable) -> u64 {
 /// Insert or replace a path from `path.peer_ip` for `path.prefix`, then re-run best-path selection.
 /// Returns `true` if the Loc-RIB best path changed.
 pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
-    let key: str = path.prefix.to_cidr()
-    let prev_best: Option<Path> = match t.entries.get_view(key) {
-        .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
-        _ => .None,
+    let key: u64 = path.prefix.to_key()
+    let peer_ip: u32 = path.peer_ip
+    let .Some(idx) = t.entries.index_of_opt(key) else {
+        t.entries.insert(key, [move path])
+        return true
     }
-    let next_list: Vec<Path> = []
-    match t.entries.get_view(key) {
-        .Some(ps) => {
-            for p in ps.view_of() {
-                if p.peer_ip != path.peer_ip {
-                    next_list.push(p.clone())
+
+    let existing_pos: Option<u64> = .None
+    let prev_best_peer: u32 = 0u32
+    let had_entries: bool = false
+    t.entries.with_value_mut(idx) { mut ps =>
+        if !ps.is_empty() {
+            had_entries = true
+            prev_best_peer = ps[0u64].peer_ip
+            for i in 0u64..ps.len() {
+                if ps[i].peer_ip == peer_ip {
+                    existing_pos = .Some(i)
+                    break
                 }
             }
-        },
-        .None => (),
+        }
     }
-    next_list.push(move path)
-    sort_paths(mut next_list)
-    let new_best: Path = next_list[0u64].clone()
-    t.entries.insert(move key, move next_list)
-    match prev_best {
-        .Some(pb) => pb != new_best,
-        .None => true,
+
+    let prev_best_clone: Option<Path> = if had_entries && prev_best_peer == peer_ip {
+        match t.entries.get_view(key) {
+            .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
+            _ => .None,
+        }
+    } else {
+        .None
     }
+
+    // Append by move without cloning, then swap-replace if the same peer already had a path.
+    std.Map.push_at(mut t.entries, idx, move path)
+
+    let changed: bool = false
+    t.entries.with_value_mut(idx) { mut ps =>
+        if existing_pos is .Some(pos) {
+            let last: u64 = ps.len() - 1u64
+            if pos != last {
+                std.Vec.swap(mut ps, pos, last)
+            }
+            let _ = try ps.pop()
+        }
+        sort_paths(mut ps)
+        if !had_entries {
+            changed = true
+        } else {
+            changed = ps[0u64].peer_ip != prev_best_peer
+        }
+    }
+    if prev_best_clone is .Some(pb) {
+        match t.entries.get_view(key) {
+            .Some(ps) if !ps.is_empty() => changed = pb != ps[0u64],
+            _ => changed = true,
+        }
+    }
+    changed
 }
 
 /// Withdraw `prefix` learned from `peer_ip`.
 /// Returns `true` if a matching path was removed.
 pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -> bool {
-    let key: str = prefix.to_cidr()
-    let found: bool = false
-    let remaining: Vec<Path> = []
-    match t.entries.get_view(key) {
-        .Some(ps) => {
-            for p in ps.view_of() {
-                if p.peer_ip == peer_ip {
-                    found = true
-                } else {
-                    remaining.push(p.clone())
-                }
-            }
-        },
-        .None => return false,
-    }
-    if !found {
+    let key: u64 = prefix.to_key()
+    let .Some(idx) = t.entries.index_of_opt(key) else {
         return false
     }
-    if remaining.is_empty() {
-        let _ = t.entries.remove(key)
-    } else {
-        sort_paths(mut remaining)
-        t.entries.insert(move key, move remaining)
+    let found: bool = false
+    let became_empty: bool = false
+    t.entries.with_value_mut(idx) { mut ps =>
+        for i in 0u64..ps.len() {
+            if ps[i].peer_ip == peer_ip {
+                let _ = try std.Vec.swap_remove(mut ps, i)
+                found = true
+                break
+            }
+        }
+        if found {
+            if ps.is_empty() {
+                became_empty = true
+            } else {
+                sort_paths(mut ps)
+            }
+        }
     }
-    true
+    if became_empty {
+        let _ = t.entries.remove(key)
+    }
+    found
 }
 
 /// Withdraw all paths learned from `peer_ip` (e.g. when a session drops).
 /// Returns the list of withdrawn prefixes that no longer have a best path.
 pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
-    let keys: Vec<str> = []
-    t.entries.for_each { k, _v => keys.push(k.clone()) }
     let removed_prefixes: Vec<Prefix> = []
-    for key in keys {
-        let had_peer: bool = false
-        let sample_prefix: Option<Prefix> = .None
-        let remaining: Vec<Path> = []
-        match t.entries.get_view(key) {
-            .Some(ps) => {
-                for p in ps.view_of() {
-                    if p.peer_ip == peer_ip {
-                        had_peer = true
-                        sample_prefix = .Some(p.prefix)
-                    } else {
-                        remaining.push(p.clone())
-                    }
+    let empty_keys: Vec<u64> = []
+    let n: u64 = t.entries.len()
+    for idx in 0u64..n {
+        t.entries.with_value_mut(idx) { mut ps =>
+            let removed_prefix: Option<Prefix> = .None
+            let i: u64 = 0u64
+            while i < ps.len() {
+                if ps[i].peer_ip == peer_ip {
+                    removed_prefix = .Some(ps[i].prefix)
+                    let _ = try std.Vec.swap_remove(mut ps, i)
+                } else {
+                    i += 1u64
                 }
-            },
-            .None => (),
-        }
-        if had_peer {
-            if remaining.is_empty() {
-                let _ = t.entries.remove(key)
-                if sample_prefix is .Some(pfx) {
+            }
+            if removed_prefix is .Some(pfx) {
+                if ps.is_empty() {
                     removed_prefixes.push(pfx)
+                    empty_keys.push(pfx.to_key())
+                } else {
+                    sort_paths(mut ps)
                 }
-            } else {
-                sort_paths(mut remaining)
-                t.entries.insert(key.clone(), move remaining)
             }
         }
+    }
+    for key in empty_keys {
+        let _ = t.entries.remove(key)
     }
     removed_prefixes
 }
 
 /// Return the current best (Loc-RIB) path for `prefix`.
 pub fn RibTable.best_path(t: RibTable, prefix: Prefix) -> Option<Path> {
-    let key: str = prefix.to_cidr()
-    match t.entries.get_view(key) {
+    match t.entries.get_view(prefix.to_key()) {
         .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
         _ => .None,
     }
