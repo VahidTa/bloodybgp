@@ -181,3 +181,49 @@ test "split-horizon, eBGP AS prepending, and next-hop rewrite" {
     }
     assert saw_nh && saw_as
 }
+
+test "reverse index handles re-insert after withdraw and multi-peer partial drop" {
+    let rib: RibTable = RibTable.new()
+    let p1: u32 = parse_ipv4("10.0.0.1")?
+    let p2: u32 = parse_ipv4("10.0.0.2")?
+    let shared: Prefix = parse_prefix("198.51.100.0/24")?
+    let p1_only: Prefix = parse_prefix("203.0.113.0/24")?
+    let p2_only: Prefix = parse_prefix("192.0.2.0/24")?
+
+    // Insert -> withdraw_prefix -> re-insert creates a stale duplicate key in peer_v4;
+    // withdraw_peer must not double-report or miscount empty buckets.
+    assert rib.insert_path(mk_path(shared, p1, p1, false, .Igp, [65002u32], .None, 100u32))
+    assert rib.withdraw_prefix(shared, p1)
+    assert rib.insert_path(mk_path(shared, p1, p1, false, .Igp, [65002u32], .None, 100u32))
+    assert rib.insert_path(mk_path(p1_only, p1, p1, false, .Igp, [65002u32], .None, 100u32))
+
+    assert !rib.insert_path(mk_path(shared, p2, p2, false, .Igp, [65003u32], .None, 100u32))
+    assert rib.insert_path(mk_path(p2_only, p2, p2, false, .Igp, [65003u32], .None, 100u32))
+
+    let dropped_p2: Vec<Prefix> = rib.withdraw_peer(p2)
+    assert dropped_p2 == [p2_only]
+    assert rib.prefix_count() == 2u64
+    assert rib.path_count() == 2u64
+    assert rib.best_path(shared) is .Some(bp) && bp.peer_ip == p1
+    assert rib.best_path(p1_only) is .Some(_)
+
+    let dropped_p1: Vec<Prefix> = rib.withdraw_peer(p1)
+    assert dropped_p1.len() == 2u64
+    assert rib.prefix_count() == 0u64
+    assert rib.path_count() == 0u64
+
+    // Same stale-duplicate & partial-drop coverage for IPv6 reverse index
+    let v6_shared: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1::/48")?
+    let v6_p2_only: Ipv6Prefix = parse_ipv6_prefix("2001:db8:2::/48")?
+    let nh6: Ipv6Addr = parse_ipv6("2001:db8::1")?
+    assert rib.insert_v6_path(Ipv6Path { prefix: v6_shared, peer_ip: p1, peer_bgp_id: p1, is_ibgp: false, origin: .Igp, as_path: [], next_hop: nh6, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64 })
+    assert rib.withdraw_v6_prefix(v6_shared, p1)
+    assert rib.insert_v6_path(Ipv6Path { prefix: v6_shared, peer_ip: p1, peer_bgp_id: p1, is_ibgp: false, origin: .Igp, as_path: [], next_hop: nh6, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64 })
+    assert !rib.insert_v6_path(Ipv6Path { prefix: v6_shared, peer_ip: p2, peer_bgp_id: p2, is_ibgp: false, origin: .Igp, as_path: [], next_hop: nh6, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64 })
+    assert rib.insert_v6_path(Ipv6Path { prefix: v6_p2_only, peer_ip: p2, peer_bgp_id: p2, is_ibgp: false, origin: .Igp, as_path: [], next_hop: nh6, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64 })
+
+    assert rib.withdraw_v6_peer(p2) == [v6_p2_only]
+    assert rib.v6_prefix_count() == 1u64
+    assert rib.withdraw_v6_peer(p1) == [v6_shared]
+    assert rib.v6_prefix_count() == 0u64
+}

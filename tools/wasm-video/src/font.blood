@@ -1,0 +1,188 @@
+namespace bloodybgp_video.font
+
+/// Pack 7 rows of a 5-bit glyph into a u64 (row 0 in bits 0..4, row 6 in bits 48..52).
+fn pack7(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64) -> u64 {
+    r0 | (r1 << 8u64) | (r2 << 16u64) | (r3 << 24u64) | (r4 << 32u64) | (r5 << 40u64) | (r6 << 48u64)
+}
+
+/// Convert lowercase ASCII to uppercase.
+fn to_upper(ch: u8) -> u8 {
+    if ch >= 97u8 && ch <= 122u8 {
+        ch - 32u8
+    } else {
+        ch
+    }
+}
+
+/// Return packed 5x7 glyph bitmap for ASCII code or synthetic bullet (149u8).
+fn glyph_bits(raw_ch: u8) -> u64 {
+    let ch = to_upper(raw_ch)
+    match ch {
+        // A-Z
+        65u8 => pack7(14u64, 17u64, 17u64, 31u64, 17u64, 17u64, 17u64), // A
+        66u8 => pack7(30u64, 17u64, 17u64, 30u64, 17u64, 17u64, 30u64), // B
+        67u8 => pack7(14u64, 17u64, 16u64, 16u64, 16u64, 17u64, 14u64), // C
+        68u8 => pack7(30u64, 17u64, 17u64, 17u64, 17u64, 17u64, 30u64), // D
+        69u8 => pack7(31u64, 16u64, 16u64, 30u64, 16u64, 16u64, 31u64), // E
+        70u8 => pack7(31u64, 16u64, 16u64, 30u64, 16u64, 16u64, 16u64), // F
+        71u8 => pack7(14u64, 17u64, 16u64, 23u64, 17u64, 17u64, 14u64), // G
+        72u8 => pack7(17u64, 17u64, 17u64, 31u64, 17u64, 17u64, 17u64), // H
+        73u8 => pack7(14u64,  4u64,  4u64,  4u64,  4u64,  4u64, 14u64), // I
+        74u8 => pack7( 7u64,  2u64,  2u64,  2u64, 18u64, 18u64, 12u64), // J
+        75u8 => pack7(17u64, 18u64, 20u64, 24u64, 20u64, 18u64, 17u64), // K
+        76u8 => pack7(16u64, 16u64, 16u64, 16u64, 16u64, 16u64, 31u64), // L
+        77u8 => pack7(17u64, 27u64, 21u64, 21u64, 17u64, 17u64, 17u64), // M
+        78u8 => pack7(17u64, 25u64, 21u64, 19u64, 17u64, 17u64, 17u64), // N
+        79u8 => pack7(14u64, 17u64, 17u64, 17u64, 17u64, 17u64, 14u64), // O
+        80u8 => pack7(30u64, 17u64, 17u64, 30u64, 16u64, 16u64, 16u64), // P
+        81u8 => pack7(14u64, 17u64, 17u64, 17u64, 21u64, 18u64, 13u64), // Q
+        82u8 => pack7(30u64, 17u64, 17u64, 30u64, 20u64, 18u64, 17u64), // R
+        83u8 => pack7(15u64, 16u64, 16u64, 14u64,  1u64,  1u64, 30u64), // S
+        84u8 => pack7(31u64,  4u64,  4u64,  4u64,  4u64,  4u64,  4u64), // T
+        85u8 => pack7(17u64, 17u64, 17u64, 17u64, 17u64, 17u64, 14u64), // U
+        86u8 => pack7(17u64, 17u64, 17u64, 17u64, 17u64, 10u64,  4u64), // V
+        87u8 => pack7(17u64, 17u64, 17u64, 21u64, 21u64, 27u64, 17u64), // W
+        88u8 => pack7(17u64, 17u64, 10u64,  4u64, 10u64, 17u64, 17u64), // X
+        89u8 => pack7(17u64, 17u64, 10u64,  4u64,  4u64,  4u64,  4u64), // Y
+        90u8 => pack7(31u64,  1u64,  2u64,  4u64,  8u64, 16u64, 31u64), // Z
+        // 0-9
+        48u8 => pack7(14u64, 17u64, 19u64, 21u64, 25u64, 17u64, 14u64), // 0
+        49u8 => pack7( 4u64, 12u64,  4u64,  4u64,  4u64,  4u64, 14u64), // 1
+        50u8 => pack7(14u64, 17u64,  1u64,  6u64,  8u64, 16u64, 31u64), // 2
+        51u8 => pack7(30u64,  1u64,  1u64, 14u64,  1u64,  1u64, 30u64), // 3
+        52u8 => pack7( 2u64,  6u64, 10u64, 18u64, 31u64,  2u64,  2u64), // 4
+        53u8 => pack7(31u64, 16u64, 30u64,  1u64,  1u64, 17u64, 14u64), // 5
+        54u8 => pack7(14u64, 16u64, 30u64, 17u64, 17u64, 17u64, 14u64), // 6
+        55u8 => pack7(31u64,  1u64,  2u64,  4u64,  8u64,  8u64,  8u64), // 7
+        56u8 => pack7(14u64, 17u64, 17u64, 14u64, 17u64, 17u64, 14u64), // 8
+        57u8 => pack7(14u64, 17u64, 17u64, 15u64,  1u64,  2u64, 12u64), // 9
+        // Punctuation: . : / - + % ( ) > < & • _ , =
+        46u8 => pack7( 0u64,  0u64,  0u64,  0u64,  0u64, 12u64, 12u64), // .
+        58u8 => pack7( 0u64, 12u64, 12u64,  0u64, 12u64, 12u64,  0u64), // :
+        47u8 => pack7( 1u64,  2u64,  2u64,  4u64,  8u64,  8u64, 16u64), // /
+        45u8 => pack7( 0u64,  0u64,  0u64, 31u64,  0u64,  0u64,  0u64), // -
+        43u8 => pack7( 0u64,  4u64,  4u64, 31u64,  4u64,  4u64,  0u64), // +
+        37u8 => pack7(25u64, 25u64,  2u64,  4u64,  8u64, 19u64, 19u64), // %
+        40u8 => pack7( 2u64,  4u64,  8u64,  8u64,  8u64,  4u64,  2u64), // (
+        41u8 => pack7( 8u64,  4u64,  2u64,  2u64,  2u64,  4u64,  8u64), // )
+        62u8 => pack7(16u64,  8u64,  4u64,  2u64,  4u64,  8u64, 16u64), // >
+        60u8 => pack7( 2u64,  4u64,  8u64, 16u64,  8u64,  4u64,  2u64), // <
+        38u8 => pack7(12u64, 18u64, 20u64,  8u64, 21u64, 18u64, 13u64), // &
+        149u8 => pack7(0u64,  0u64, 12u64, 14u64, 12u64,  0u64,  0u64), // •
+        95u8 => pack7( 0u64,  0u64,  0u64,  0u64,  0u64,  0u64, 31u64), // _
+        44u8 => pack7( 0u64,  0u64,  0u64,  0u64,  0u64, 12u64,  8u64), // ,
+        61u8 => pack7( 0u64,  0u64, 31u64,  0u64, 31u64,  0u64,  0u64), // =
+        36u8 => pack7( 4u64, 15u64, 20u64, 14u64,  5u64, 30u64,  4u64), // $
+        33u8 => pack7( 4u64,  4u64,  4u64,  4u64,  4u64,  0u64,  4u64), // !
+        91u8 => pack7(14u64,  8u64,  8u64,  8u64,  8u64,  8u64, 14u64), // [
+        93u8 => pack7(14u64,  2u64,  2u64,  2u64,  2u64,  2u64, 14u64), // ]
+        124u8 => pack7(4u64,  4u64,  4u64,  4u64,  4u64,  4u64,  4u64), // |
+        64u8 => pack7(14u64, 17u64, 23u64, 21u64, 23u64, 16u64, 14u64), // @
+        _ => 0u64,
+    }
+}
+
+/// Decode next visible glyph code at byte index i, supporting UTF-8 bullet U+2022.
+fn next_glyph(text: str, i: u64) -> (u8, u64) {
+    let b0 = text.byte(i)
+    if b0 == 226u8 && i + 2u64 < text.len() && text.byte(i + 1u64) == 128u8 && text.byte(i + 2u64) == 162u8 {
+        (149u8, i + 3u64)
+    } else {
+        (b0, i + 1u64)
+    }
+}
+
+/// Count glyphs in a UTF-8 string (treating U+2022 as one glyph).
+fn glyph_count(text: str) -> i32 {
+    let len = text.len()
+    loop (i: u64 = 0u64, count: i32 = 0i32) {
+        if i >= len {
+            break count
+        }
+        let next = next_glyph(text, i)
+        continue(next.1, count + 1i32)
+    }
+}
+
+/// Compute pixel width of text at integer scale and letter tracking.
+pub fn text_width(text: str, scale: i32, tracking: i32) -> i32 {
+    let n = glyph_count(text)
+    if n <= 0i32 {
+        return 0i32
+    }
+    n * (5i32 * scale) + (n - 1i32) * tracking
+}
+
+/// Draw crisp integer-scaled 5x7 bitmap text.
+pub fn draw_text(mut rgba: [u8], text: str, x: i32, y: i32, scale: i32, c: bloodybgp_video.canvas.Color, alpha: f32, tracking: i32) {
+    if alpha <= 0.002f32 || scale <= 0i32 {
+        return
+    }
+    let len = text.len()
+    let adv = 5i32 * scale + tracking
+    loop (i: u64 = 0u64, pen_x: i32 = x) {
+        if i >= len {
+            break
+        }
+        let dec = next_glyph(text, i)
+        let bits = glyph_bits(dec.0)
+        if bits != 0u64 {
+            for row in 0u64..7u64 {
+                let row_bits = (bits >> (row * 8u64)) & 31u64
+                if row_bits != 0u64 {
+                    let py = y + row.to_i32() * scale
+                    for col in 0u64..5u64 {
+                        let mask = 16u64 >> col
+                        if (row_bits & mask) != 0u64 {
+                            let px = pen_x + col.to_i32() * scale
+                            bloodybgp_video.canvas.fill_rect(mut rgba, px, py, scale, scale, c, alpha)
+                        }
+                    }
+                }
+            }
+        }
+        continue(dec.1, pen_x + adv)
+    }
+}
+
+/// Draw text with a crisp dark drop shadow for maximum contrast.
+pub fn draw_text_shadow(mut rgba: [u8], text: str, x: i32, y: i32, scale: i32, c: bloodybgp_video.canvas.Color, alpha: f32, tracking: i32) {
+    if alpha <= 0.002f32 {
+        return
+    }
+    let sh = if scale >= 5i32 { 3i32 } else if scale >= 3i32 { 2i32 } else { 1i32 }
+    draw_text(mut rgba, text, x + sh, y + sh, scale, bloodybgp_video.canvas.col_black(), alpha * 0.58f32, tracking)
+    draw_text(mut rgba, text, x, y, scale, c, alpha, tracking)
+}
+
+/// Draw horizontally centered text with drop shadow.
+pub fn draw_text_centered(mut rgba: [u8], text: str, cx: i32, y: i32, scale: i32, c: bloodybgp_video.canvas.Color, alpha: f32, tracking: i32) {
+    let w = text_width(text, scale, tracking)
+    draw_text_shadow(mut rgba, text, cx - w / 2i32, y, scale, c, alpha, tracking)
+}
+
+/// Draw a pill badge with centered text and optional status dot.
+pub fn draw_pill(mut rgba: [u8], x: i32, y: i32, w: i32, h: i32, text: str, scale: i32, tracking: i32, bg: bloodybgp_video.canvas.Color, border: bloodybgp_video.canvas.Color, txt_col: bloodybgp_video.canvas.Color, dot_col: Option<bloodybgp_video.canvas.Color>, alpha: f32) {
+    if alpha <= 0.002f32 {
+        return
+    }
+    let r = h.to_f32() * 0.5f32
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, x, y, w, h, r, bg, alpha * 0.94f32)
+    bloodybgp_video.canvas.stroke_round_rect(mut rgba, x, y, w, h, r, 2.2f32, border, alpha * 0.96f32)
+    let th = 7i32 * scale
+    let ty = y + (h - th) / 2i32
+    let tw = text_width(text, scale, tracking)
+    match dot_col {
+        .Some(dc) => {
+            let dot_r = 4.0f32
+            let group_w = 14i32 + tw
+            let start_x = x + (w - group_w) / 2i32
+            bloodybgp_video.canvas.draw_glow(mut rgba, (start_x + 4i32).to_f32(), (y + h / 2i32).to_f32(), 11.0f32, dc, alpha * 0.55f32)
+            bloodybgp_video.canvas.fill_circle(mut rgba, (start_x + 4i32).to_f32(), (y + h / 2i32).to_f32(), dot_r, dc, alpha)
+            draw_text(mut rgba, text, start_x + 14i32, ty, scale, txt_col, alpha, tracking)
+        }
+        .None => {
+            draw_text(mut rgba, text, x + (w - tw) / 2i32, ty, scale, txt_col, alpha, tracking)
+        }
+    }
+}

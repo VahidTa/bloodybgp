@@ -1,0 +1,566 @@
+namespace bloodybgp_video.scenes
+
+/// Shared razor-sharp top HUD chrome and bottom timeline rail.
+pub fn draw_chrome(mut rgba: [u8], frame: u32, total_frames: u32, scene_tag: str, alpha: f32) {
+    let c_crimson = bloodybgp_video.canvas.col_crimson()
+    let c_crimson_hi = bloodybgp_video.canvas.col_crimson_hi()
+    let c_white = bloodybgp_video.canvas.col_white()
+    let c_slate = bloodybgp_video.canvas.col_slate()
+    let c_muted = bloodybgp_video.canvas.col_muted()
+    let c_panel = bloodybgp_video.canvas.col_panel()
+    let c_border = bloodybgp_video.canvas.col_border()
+
+    // Top razor crimson accent hairline
+    bloodybgp_video.canvas.fill_rect(mut rgba, 0i32, 0i32, 1280i32, 3i32, c_crimson, 0.96f32)
+
+    // Top-left minimal mark + beat indicator
+    let pulse = 0.72f32 + 0.28f32 * bloodybgp_video.math.sinf(frame.to_f32() * 0.21f32)
+    bloodybgp_video.canvas.draw_glow(mut rgba, 48.0f32, 35.0f32, 13.0f32, c_crimson_hi, 0.55f32 * pulse)
+    bloodybgp_video.canvas.fill_circle(mut rgba, 48.0f32, 35.0f32, 4.5f32, c_crimson_hi, 1.0f32)
+    bloodybgp_video.font.draw_text(mut rgba, "BLOODYBGP", 64i32, 28i32, 2i32, c_white, 0.96f32, 2i32)
+    bloodybgp_video.font.draw_text(mut rgba, "/", 190i32, 28i32, 2i32, c_muted, 0.85f32, 1i32)
+    bloodybgp_video.font.draw_text(mut rgba, scene_tag, 210i32, 28i32, 2i32, c_slate, alpha * 0.95f32, 1i32)
+
+    // Top-right badge
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 1028i32, 20i32, 204i32, 28i32,
+        "BLOOD 0.0.21 • M1", 2i32, 1i32,
+        c_panel, c_border, c_slate, .None, 0.92f32
+    )
+
+    // Bottom progress rail with exact beat cut ticks (75, 165, 270)
+    let prog = if total_frames > 1u32 {
+        bloodybgp_video.math.clampf(frame.to_f32() / (total_frames - 1u32).to_f32(), 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let rail_x = 48i32
+    let rail_y = 696i32
+    let rail_w = 1184i32
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, rail_x, rail_y, rail_w, 4i32, 2.0f32, c_border, 0.7f32)
+    let fill_w = (rail_w.to_f32() * prog).to_i32()
+    if fill_w > 2i32 {
+        bloodybgp_video.canvas.fill_round_rect_hgrad(
+            mut rgba, rail_x, rail_y, fill_w, 4i32, 2.0f32,
+            c_crimson, c_crimson_hi, 0.98f32
+        )
+    }
+    let tick1 = rail_x + (rail_w * 75i32) / 360i32
+    let tick2 = rail_x + (rail_w * 165i32) / 360i32
+    let tick3 = rail_x + (rail_w * 270i32) / 360i32
+    bloodybgp_video.canvas.fill_rect(mut rgba, tick1 - 1i32, rail_y - 2i32, 2i32, 8i32, c_muted, 0.65f32)
+    bloodybgp_video.canvas.fill_rect(mut rgba, tick2 - 1i32, rail_y - 2i32, 2i32, 8i32, c_muted, 0.65f32)
+    bloodybgp_video.canvas.fill_rect(mut rgba, tick3 - 1i32, rail_y - 2i32, 2i32, 8i32, c_muted, 0.65f32)
+}
+
+/// Beat 1 (0.0-2.5s, frames 0-74): Kinetic Typography Hit ("NO GC." -> "NO UNSAFE." -> "BLOODYBGP").
+pub fn draw_beat_1(mut rgba: [u8], frame: u32, total_f: u32) {
+    let c_crimson = bloodybgp_video.canvas.col_crimson()
+    let c_crimson_hi = bloodybgp_video.canvas.col_crimson_hi()
+    let c_white = bloodybgp_video.canvas.col_white()
+    let c_slate = bloodybgp_video.canvas.col_slate()
+    let c_muted = bloodybgp_video.canvas.col_muted()
+    let c_emerald = bloodybgp_video.canvas.col_emerald()
+
+    if frame < 17u32 {
+        // Cut A: "NO GC." slams in
+        let lt = frame.to_f32() / 16.0f32
+        let slam = bloodybgp_video.math.ease_out_cubic(lt / 0.30f32)
+        let flash = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - lt * 2.8f32)
+        draw_chrome(mut rgba, frame, total_f, "01 / ZERO GC", 1.0f32)
+
+        bloodybgp_video.canvas.draw_glow(mut rgba, 640.0f32, 348.0f32, 340.0f32, c_crimson, 0.22f32 + 0.28f32 * flash)
+        let ring_r = 90.0f32 + bloodybgp_video.math.ease_out_cubic(lt) * 320.0f32
+        bloodybgp_video.canvas.stroke_ring(mut rgba, 640.0f32, 348.0f32, ring_r, 3.0f32, c_crimson_hi, (1.0f32 - lt) * 0.72f32)
+
+        let y_off = ((1.0f32 - slam) * 36.0f32).to_i32()
+        bloodybgp_video.font.draw_text_centered(mut rgba, "NO GC.", 640i32, 294i32 + y_off, 14i32, c_white, slam, 12i32)
+        let bar_w = (460.0f32 * slam).to_i32()
+        if bar_w > 4i32 {
+            bloodybgp_video.canvas.fill_rect(mut rgba, 640i32 - bar_w / 2i32, 422i32, bar_w, 6i32, c_crimson, 1.0f32)
+        }
+        bloodybgp_video.font.draw_text_centered(mut rgba, "DETERMINISTIC OWNERSHIP", 640i32, 456i32, 3i32, c_slate, slam, 3i32)
+    } else if frame < 33u32 {
+        // Cut B: "NO UNSAFE." slams in
+        let lt = (frame - 17u32).to_f32() / 15.0f32
+        let slam = bloodybgp_video.math.ease_out_cubic(lt / 0.30f32)
+        let flash = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - lt * 2.8f32)
+        draw_chrome(mut rgba, frame, total_f, "01 / MEMORY SAFE", 1.0f32)
+
+        bloodybgp_video.canvas.draw_glow(mut rgba, 640.0f32, 348.0f32, 380.0f32, c_crimson_hi, 0.24f32 + 0.30f32 * flash)
+        let ring_r = 100.0f32 + bloodybgp_video.math.ease_out_cubic(lt) * 380.0f32
+        bloodybgp_video.canvas.stroke_ring(mut rgba, 640.0f32, 348.0f32, ring_r, 3.2f32, c_crimson, (1.0f32 - lt) * 0.78f32)
+
+        let y_off = ((1.0f32 - slam) * 36.0f32).to_i32()
+        bloodybgp_video.font.draw_text_centered(mut rgba, "NO UNSAFE.", 640i32, 300i32 + y_off, 12i32, c_crimson_hi, slam, 10i32)
+        let bar_w = (680.0f32 * slam).to_i32()
+        if bar_w > 4i32 {
+            bloodybgp_video.canvas.fill_rect(mut rgba, 640i32 - bar_w / 2i32, 412i32, bar_w, 6i32, c_white, 0.95f32)
+        }
+        bloodybgp_video.font.draw_text_centered(mut rgba, "BOUNDS-CHECKED WIRE PARSING", 640i32, 446i32, 3i32, c_slate, slam, 3i32)
+    } else {
+        // Cut C (frames 33..74, including t=1.5s frame 45): "BLOODYBGP" hero hit + crimson shockwave ring
+        let lf = frame - 33u32
+        let lt = lf.to_f32() / 41.0f32
+        let enter = bloodybgp_video.math.ease_out_cubic(lt / 0.24f32)
+        let flash = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - lt * 2.2f32)
+        draw_chrome(mut rgba, frame, total_f, "01 / LAUNCH", enter)
+
+        // Shockwave rings radiating from hero center
+        let r1 = 105.0f32 + bloodybgp_video.math.ease_out_cubic(bloodybgp_video.math.clampf(lt * 1.15f32, 0.0f32, 1.0f32)) * 310.0f32
+        let r2 = 70.0f32 + bloodybgp_video.math.ease_out_cubic(bloodybgp_video.math.clampf((lt - 0.08f32) * 1.2f32, 0.0f32, 1.0f32)) * 230.0f32
+        bloodybgp_video.canvas.draw_glow(mut rgba, 640.0f32, 336.0f32, 380.0f32, c_crimson, 0.20f32 + 0.22f32 * flash)
+        bloodybgp_video.canvas.stroke_ring(mut rgba, 640.0f32, 336.0f32, r1, 3.0f32, c_crimson_hi, bloodybgp_video.math.clampf((1.0f32 - lt * 0.72f32) * 0.72f32, 0.14f32, 0.72f32))
+        bloodybgp_video.canvas.stroke_ring(mut rgba, 640.0f32, 336.0f32, r2, 1.8f32, c_crimson, bloodybgp_video.math.clampf((1.0f32 - lt * 0.65f32) * 0.55f32, 0.10f32, 0.55f32))
+        bloodybgp_video.canvas.stroke_ring(mut rgba, 640.0f32, 336.0f32, 186.0f32, 1.2f32, bloodybgp_video.canvas.col_border(), 0.55f32)
+
+        // Droplet emblem + massive wordmark
+        let y_off = ((1.0f32 - enter) * 20.0f32).to_i32()
+        bloodybgp_video.canvas.draw_droplet_emblem(mut rgba, 640.0f32, 198.0f32 + y_off.to_f32(), 1.15f32, enter)
+        bloodybgp_video.font.draw_text_centered(mut rgba, "BLOODYBGP", 640i32, 278i32 + y_off, 12i32, c_white, enter, 10i32)
+
+        // Sharp horizontal crimson slash
+        let slash_w = (760.0f32 * bloodybgp_video.math.ease_out_cubic(lt / 0.35f32)).to_i32()
+        if slash_w > 6i32 {
+            bloodybgp_video.canvas.fill_round_rect_hgrad(
+                mut rgba, 640i32 - slash_w / 2i32, 392i32, slash_w, 5i32, 2.5f32,
+                c_crimson, c_crimson_hi, 1.0f32
+            )
+        }
+
+        // Exact tagline
+        bloodybgp_video.font.draw_text_centered(mut rgba, "BGP-4 / MP-BGP DAEMON IN BLOOD", 640i32, 428i32, 4i32, c_crimson_hi, enter, 3i32)
+
+        // Crisp recap micro-pills
+        let pill_a = bloodybgp_video.math.ease_out_cubic((lt - 0.12f32) / 0.32f32)
+        bloodybgp_video.font.draw_pill(
+            mut rgba, 344i32, 502i32, 160i32, 36i32,
+            "NO GC", 2i32, 2i32,
+            bloodybgp_video.canvas.col_panel(), c_crimson, c_white, .Some(c_crimson_hi), pill_a
+        )
+        bloodybgp_video.font.draw_pill(
+            mut rgba, 524i32, 502i32, 206i32, 36i32,
+            "NO UNSAFE", 2i32, 2i32,
+            bloodybgp_video.canvas.col_panel(), c_crimson, c_white, .Some(c_crimson_hi), pill_a
+        )
+        bloodybgp_video.font.draw_pill(
+            mut rgba, 750i32, 502i32, 186i32, 36i32,
+            "RFC 4271", 2i32, 2i32,
+            bloodybgp_video.canvas.col_panel(), c_emerald, bloodybgp_video.canvas.col_emerald_hi(), .Some(c_emerald), pill_a
+        )
+
+        bloodybgp_video.font.draw_text_centered(mut rgba, "ZERO-COPY  •  PURE BLOOD  •  NATIVE + WASM", 640i32, 586i32, 2i32, c_muted, pill_a, 2i32)
+    }
+}
+
+/// Draw a small FSM state node for Beat 2.
+fn draw_fsm_node(mut rgba: [u8], x: i32, y: i32, w: i32, h: i32, label: str, col: bloodybgp_video.canvas.Color, active: bool, alpha: f32) {
+    let bg = if active {
+        bloodybgp_video.canvas.lerp_color(bloodybgp_video.canvas.col_panel_hi(), col, 0.16f32)
+    } else {
+        bloodybgp_video.canvas.col_panel()
+    }
+    if active {
+        bloodybgp_video.canvas.draw_glow(mut rgba, (x + w / 2i32).to_f32(), (y + h / 2i32).to_f32(), 66.0f32, col, 0.24f32 * alpha)
+    }
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, x, y, w, h, 8.0f32, bg, alpha * 0.96f32)
+    bloodybgp_video.canvas.stroke_round_rect(mut rgba, x, y, w, h, 8.0f32, if active { 2.0f32 } else { 1.4f32 }, col, alpha * (if active { 0.98f32 } else { 0.65f32 }))
+    bloodybgp_video.font.draw_text_centered(mut rgba, label, x + w / 2i32, y + (h - 14i32) / 2i32, 2i32, if active { bloodybgp_video.canvas.col_white() } else { col }, alpha, 1i32)
+}
+
+/// Beat 2 (2.5-5.5s, frames 75-164): Live Terminal + State-Machine Explorer.
+pub fn draw_beat_2(mut rgba: [u8], frame: u32, total_f: u32) {
+    let lf = frame - 75u32
+    let t = lf.to_f32() / 30.0f32
+    let enter = bloodybgp_video.math.ease_out_cubic(t / 0.28f32)
+
+    let c_crimson = bloodybgp_video.canvas.col_crimson()
+    let c_crimson_hi = bloodybgp_video.canvas.col_crimson_hi()
+    let c_emerald = bloodybgp_video.canvas.col_emerald()
+    let c_emerald_hi = bloodybgp_video.canvas.col_emerald_hi()
+    let c_cyan = bloodybgp_video.canvas.col_cyan()
+    let c_cyan_hi = bloodybgp_video.canvas.col_cyan_hi()
+    let c_white = bloodybgp_video.canvas.col_white()
+    let c_slate = bloodybgp_video.canvas.col_slate()
+    let c_muted = bloodybgp_video.canvas.col_muted()
+    let c_panel = bloodybgp_video.canvas.col_panel()
+    let c_panel_hi = bloodybgp_video.canvas.col_panel_hi()
+    let c_border = bloodybgp_video.canvas.col_border()
+
+    draw_chrome(mut rgba, frame, total_f, "02 / LIVE INSPECTOR", enter)
+
+    // Section title
+    bloodybgp_video.font.draw_text_centered(mut rgba, "TERMINAL + RFC 4271 STATE EXPLORER", 640i32, 74i32, 3i32, c_white, enter, 3i32)
+    bloodybgp_video.font.draw_text_centered(mut rgba, "DUAL-STACK CONTROL PLANE  •  POLICY GATE  •  RFC 7606", 640i32, 110i32, 2i32, c_muted, enter, 2i32)
+
+    // === LEFT: LIVE TERMINAL PANEL ===
+    let tx = 48i32
+    let ty = 148i32
+    let tw = 528i32
+    let th = 508i32
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, tx, ty, tw, th, 14.0f32, bloodybgp_video.canvas.rgb(10u8, 10u8, 14u8), enter * 0.98f32)
+    bloodybgp_video.canvas.stroke_round_rect(mut rgba, tx, ty, tw, th, 14.0f32, 1.8f32, c_border, enter * 0.96f32)
+    // Title bar
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, tx + 1i32, ty + 1i32, tw - 2i32, 42i32, 13.0f32, c_panel_hi, enter)
+    bloodybgp_video.canvas.fill_rect(mut rgba, tx + 1i32, ty + 30i32, tw - 2i32, 13i32, c_panel_hi, enter)
+    bloodybgp_video.canvas.fill_rect(mut rgba, tx, ty + 43i32, tw, 1i32, c_border, enter)
+    bloodybgp_video.canvas.fill_circle(mut rgba, (tx + 24i32).to_f32(), (ty + 21i32).to_f32(), 5.5f32, c_crimson_hi, enter)
+    bloodybgp_video.canvas.fill_circle(mut rgba, (tx + 44i32).to_f32(), (ty + 21i32).to_f32(), 5.5f32, bloodybgp_video.canvas.rgb(245u8, 158u8, 11u8), enter)
+    bloodybgp_video.canvas.fill_circle(mut rgba, (tx + 64i32).to_f32(), (ty + 21i32).to_f32(), 5.5f32, c_emerald, enter)
+    bloodybgp_video.font.draw_text(mut rgba, "BLOODYBGP@M1 - ZSH", tx + 92i32, ty + 14i32, 2i32, c_slate, enter, 1i32)
+
+    // Progressive command reveals (all visible well before frame 135 / t=4.5s)
+    let a_cmd1 = bloodybgp_video.math.ease_out_cubic(t / 0.25f32)
+    let a_out1 = bloodybgp_video.math.ease_out_cubic((t - 0.22f32) / 0.22f32)
+    let a_cmd2 = bloodybgp_video.math.ease_out_cubic((t - 0.45f32) / 0.22f32)
+    let a_out2 = bloodybgp_video.math.ease_out_cubic((t - 0.65f32) / 0.22f32)
+    let a_cmd3 = bloodybgp_video.math.ease_out_cubic((t - 0.90f32) / 0.22f32)
+    let a_out3 = bloodybgp_video.math.ease_out_cubic((t - 1.12f32) / 0.25f32)
+
+    let lx = tx + 24i32
+    // Block 1: blood check
+    bloodybgp_video.font.draw_text(mut rgba, "$ BLOOD CHECK", lx, ty + 70i32, 2i32, c_white, a_cmd1, 1i32)
+    bloodybgp_video.font.draw_pill(
+        mut rgba, lx + 256i32, ty + 64i32, 66i32, 26i32,
+        "OK", 2i32, 1i32,
+        bloodybgp_video.canvas.rgb(12u8, 36u8, 28u8), c_emerald, c_emerald_hi, .None, a_out1
+    )
+    bloodybgp_video.font.draw_text(mut rgba, "0 ERRORS  •  0 UNSAFE  •  0 GC", lx, ty + 102i32, 2i32, c_emerald_hi, a_out1, 1i32)
+    bloodybgp_video.canvas.fill_rect(mut rgba, lx, ty + 132i32, tw - 48i32, 1i32, c_border, a_out1 * 0.7f32)
+
+    // Block 2: blood test
+    bloodybgp_video.font.draw_text(mut rgba, "$ BLOOD TEST", lx, ty + 158i32, 2i32, c_white, a_cmd2, 1i32)
+    bloodybgp_video.font.draw_pill(
+        mut rgba, lx + 256i32, ty + 152i32, 148i32, 26i32,
+        "28 PASSED", 2i32, 1i32,
+        bloodybgp_video.canvas.rgb(12u8, 36u8, 28u8), c_emerald, c_emerald_hi, .None, a_out2
+    )
+    bloodybgp_video.font.draw_text(mut rgba, "FSM • MP-BGP • RFC 7606 • POLICY", lx, ty + 190i32, 2i32, c_slate, a_out2, 1i32)
+    bloodybgp_video.canvas.fill_rect(mut rgba, lx, ty + 220i32, tw - 48i32, 1i32, c_border, a_out2 * 0.7f32)
+
+    // Block 3: curl /rib
+    bloodybgp_video.font.draw_text(mut rgba, "$ CURL /RIB", lx, ty + 246i32, 2i32, c_white, a_cmd3, 1i32)
+    bloodybgp_video.font.draw_pill(
+        mut rgba, lx + 256i32, ty + 240i32, 148i32, 26i32,
+        "IPV4+IPV6", 2i32, 1i32,
+        bloodybgp_video.canvas.rgb(12u8, 30u8, 44u8), c_cyan, c_cyan_hi, .None, a_out3
+    )
+
+    // Simulated JSON/table lines from /rib
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, lx, ty + 286i32, tw - 48i32, 134i32, 8.0f32, c_panel, a_out3 * 0.92f32)
+    bloodybgp_video.canvas.stroke_round_rect(mut rgba, lx, ty + 286i32, tw - 48i32, 134i32, 8.0f32, 1.0f32, c_border, a_out3 * 0.85f32)
+    bloodybgp_video.font.draw_text(mut rgba, "IPV4  203.0.113.0/24", lx + 16i32, ty + 306i32, 2i32, c_white, a_out3, 1i32)
+    bloodybgp_video.font.draw_text(mut rgba, "LP 250 OK", lx + 332i32, ty + 306i32, 2i32, c_emerald_hi, a_out3, 1i32)
+
+    bloodybgp_video.font.draw_text(mut rgba, "IPV6  2001:DB8::/48", lx + 16i32, ty + 344i32, 2i32, c_white, a_out3, 1i32)
+    bloodybgp_video.font.draw_text(mut rgba, "LP 250 OK", lx + 332i32, ty + 344i32, 2i32, c_cyan_hi, a_out3, 1i32)
+
+    bloodybgp_video.font.draw_text(mut rgba, "DENY  10.0.0.0/12", lx + 16i32, ty + 382i32, 2i32, c_slate, a_out3, 1i32)
+    bloodybgp_video.font.draw_text(mut rgba, "REJECT", lx + 332i32, ty + 382i32, 2i32, c_crimson_hi, a_out3, 1i32)
+
+    // Blinking terminal prompt cursor
+    bloodybgp_video.font.draw_text(mut rgba, "$", lx, ty + 452i32, 2i32, c_crimson_hi, enter, 1i32)
+    bloodybgp_video.font.draw_text(mut rgba, "PEERS: 4 ESTABLISHED", lx + 24i32, ty + 452i32, 2i32, c_muted, a_out3, 1i32)
+    let blink_on = ((frame / 8u32) % 2u32) == 0u32
+    if blink_on {
+        bloodybgp_video.canvas.fill_rect(mut rgba, lx + 266i32, ty + 450i32, 11i32, 18i32, c_crimson_hi, enter)
+    }
+
+    // === RIGHT: RFC 4271 FSM + POLICY ENGINE EXPLORER ===
+    let rx = 600i32
+    let ry = 148i32
+    let rw = 632i32
+    let rh = 508i32
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, rx, ry, rw, rh, 14.0f32, c_panel, enter * 0.96f32)
+    bloodybgp_video.canvas.stroke_round_rect(mut rgba, rx, ry, rw, rh, 14.0f32, 1.8f32, c_border, enter * 0.95f32)
+
+    // Top sub-panel: RFC 4271 FSM Graph
+    bloodybgp_video.font.draw_text(mut rgba, "RFC 4271 FSM", rx + 26i32, ry + 22i32, 2i32, c_crimson_hi, enter, 2i32)
+    bloodybgp_video.font.draw_text(mut rgba, "SESSION ACTIVE", rx + 436i32, ry + 22i32, 2i32, c_emerald_hi, enter, 1i32)
+
+    // Connecting arrows between IDLE -> OPENSENT -> ESTABLISHED
+    let ny = ry + 62i32
+    let nh = 54i32
+    let mid_y = (ny + nh / 2i32).to_f32()
+    bloodybgp_video.canvas.draw_line(mut rgba, (rx + 150i32).to_f32(), mid_y, (rx + 214i32).to_f32(), mid_y, 3.0f32, c_slate, enter * 0.7f32)
+    bloodybgp_video.canvas.draw_line(mut rgba, (rx + 368i32).to_f32(), mid_y, (rx + 422i32).to_f32(), mid_y, 3.0f32, c_emerald, enter * 0.85f32)
+
+    // Traveling FSM state pulse dot
+    let u_fsm = (t * 0.72f32) % 1.0f32
+    let fpx = bloodybgp_video.math.lerpf((rx + 150i32).to_f32(), (rx + 422i32).to_f32(), u_fsm)
+    bloodybgp_video.canvas.draw_packet(mut rgba, fpx, mid_y, 5.2f32, c_emerald_hi, enter)
+
+    draw_fsm_node(mut rgba, rx + 26i32, ny, 124i32, nh, "IDLE", c_slate, false, enter)
+    draw_fsm_node(mut rgba, rx + 214i32, ny, 154i32, nh, "OPENSENT", c_cyan, false, enter)
+    draw_fsm_node(mut rgba, rx + 422i32, ny, 184i32, nh, "ESTABLISHED", c_emerald, true, enter)
+
+    bloodybgp_video.canvas.fill_rect(mut rgba, rx + 26i32, ry + 144i32, rw - 52i32, 1i32, c_border, enter * 0.85f32)
+
+    // Bottom sub-panel: POLICY ENGINE gate with glowing packet lanes
+    bloodybgp_video.font.draw_text(mut rgba, "POLICY ENGINE", rx + 26i32, ry + 166i32, 2i32, c_white, enter, 2i32)
+    bloodybgp_video.font.draw_text(mut rgba, "IMPORT FILTER", rx + 448i32, ry + 166i32, 2i32, c_muted, enter, 1i32)
+
+    let gate_x = rx + 240i32
+    let gate_y = ry + 204i32
+    let gate_w = 136i32
+    let gate_h = 248i32
+    let g_pulse = 0.5f32 + 0.5f32 * bloodybgp_video.math.sinf(t * 4.5f32)
+
+    // Guide tracks behind gate
+    let ly1 = (gate_y + 52i32).to_f32()
+    let ly2 = (gate_y + 124i32).to_f32()
+    let ly3 = (gate_y + 196i32).to_f32()
+    bloodybgp_video.canvas.draw_line(mut rgba, (rx + 26i32).to_f32(), ly1, (rx + 414i32).to_f32(), ly1, 2.5f32, c_emerald, enter * 0.35f32)
+    bloodybgp_video.canvas.draw_line(mut rgba, (rx + 26i32).to_f32(), ly2, (rx + 414i32).to_f32(), ly2, 2.5f32, c_cyan, enter * 0.35f32)
+    bloodybgp_video.canvas.draw_line(mut rgba, (rx + 26i32).to_f32(), ly3, (gate_x + gate_w).to_f32(), ly3, 2.5f32, c_crimson_hi, enter * 0.45f32)
+    bloodybgp_video.canvas.draw_line(mut rgba, (gate_x + gate_w).to_f32(), ly3, (rx + 414i32).to_f32(), ly3, 2.5f32, c_crimson_hi, enter * 0.55f32)
+
+    // Glowing Policy Gate body
+    bloodybgp_video.canvas.draw_glow(mut rgba, (gate_x + gate_w / 2i32).to_f32(), (gate_y + gate_h / 2i32).to_f32(), 118.0f32, c_crimson, enter * (0.20f32 + 0.10f32 * g_pulse))
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, gate_x, gate_y, gate_w, gate_h, 12.0f32, bloodybgp_video.canvas.rgb(20u8, 12u8, 18u8), enter * 0.96f32)
+    bloodybgp_video.canvas.stroke_round_rect(mut rgba, gate_x, gate_y, gate_w, gate_h, 12.0f32, 2.0f32, c_crimson_hi, enter * (0.78f32 + 0.22f32 * g_pulse))
+    bloodybgp_video.font.draw_text_centered(mut rgba, "POLICY", gate_x + gate_w / 2i32, gate_y + 16i32, 2i32, c_white, enter, 1i32)
+    bloodybgp_video.font.draw_text_centered(mut rgba, "PERMIT V4", gate_x + gate_w / 2i32, ly1.to_i32() - 7i32, 2i32, c_emerald_hi, enter, 0i32)
+    bloodybgp_video.font.draw_text_centered(mut rgba, "PERMIT V6", gate_x + gate_w / 2i32, ly2.to_i32() - 7i32, 2i32, c_cyan_hi, enter, 0i32)
+    bloodybgp_video.font.draw_text_centered(mut rgba, "DENY 10/8", gate_x + gate_w / 2i32, ly3.to_i32() - 7i32, 2i32, c_crimson_hi, enter, 0i32)
+
+    // Left prefix labels
+    bloodybgp_video.font.draw_text(mut rgba, "203.0.113.0/24", rx + 26i32, ly1.to_i32() - 28i32, 2i32, c_white, enter, 1i32)
+    bloodybgp_video.font.draw_text(mut rgba, "2001:DB8::/48", rx + 26i32, ly2.to_i32() - 28i32, 2i32, c_white, enter, 1i32)
+    bloodybgp_video.font.draw_text(mut rgba, "10.0.0.0/12", rx + 26i32, ly3.to_i32() - 28i32, 2i32, c_slate, enter, 1i32)
+
+    // Right verdict pills
+    bloodybgp_video.font.draw_pill(
+        mut rgba, rx + 414i32, ly1.to_i32() - 16i32, 192i32, 32i32,
+        "ACCEPT LP 250", 2i32, 1i32,
+        bloodybgp_video.canvas.rgb(12u8, 36u8, 28u8), c_emerald, c_emerald_hi, .Some(c_emerald), enter
+    )
+    bloodybgp_video.font.draw_pill(
+        mut rgba, rx + 414i32, ly2.to_i32() - 16i32, 192i32, 32i32,
+        "ACCEPT LP 250", 2i32, 1i32,
+        bloodybgp_video.canvas.rgb(12u8, 30u8, 44u8), c_cyan, c_cyan_hi, .Some(c_cyan), enter
+    )
+    bloodybgp_video.font.draw_pill(
+        mut rgba, rx + 414i32, ly3.to_i32() - 16i32, 192i32, 32i32,
+        "REJECT", 2i32, 1i32,
+        bloodybgp_video.canvas.rgb(48u8, 12u8, 20u8), c_crimson_hi, c_crimson_hi, .Some(c_crimson_hi), enter
+    )
+
+    // Animated packets flying across policy lanes
+    let u1 = (t * 0.58f32 + 0.12f32) % 1.0f32
+    let u2 = (t * 0.58f32 + 0.45f32) % 1.0f32
+    let u3 = (t * 0.58f32 + 0.78f32) % 1.0f32
+    bloodybgp_video.canvas.draw_packet(mut rgba, bloodybgp_video.math.lerpf((rx + 36i32).to_f32(), (rx + 406i32).to_f32(), u1), ly1, 6.2f32, c_emerald_hi, enter)
+    bloodybgp_video.canvas.draw_packet(mut rgba, bloodybgp_video.math.lerpf((rx + 36i32).to_f32(), (rx + 406i32).to_f32(), u2), ly2, 6.2f32, c_cyan_hi, enter)
+    let px3 = bloodybgp_video.math.lerpf((rx + 36i32).to_f32(), (rx + 406i32).to_f32(), u3)
+    bloodybgp_video.canvas.draw_packet(mut rgba, px3, ly3, 6.2f32, c_crimson_hi, enter)
+
+    // Footer status inside explorer
+    bloodybgp_video.font.draw_text(mut rgba, "LOC-RIB: 2 ACCEPTED  •  DROPPED: 1 BOGON", rx + 26i32, ry + 474i32, 2i32, c_muted, enter, 1i32)
+}
+
+/// Draw one racing benchmark comparison row for Beat 3 (lower is better!).
+fn draw_bench_row(
+    mut rgba: [u8],
+    y: i32,
+    metric: str,
+    delta_badge: str,
+    bloody_frac: f32,
+    rusty_frac: f32,
+    bloody_val: str,
+    rusty_val: str,
+    anim: f32,
+    alpha: f32
+) {
+    let c_white = bloodybgp_video.canvas.col_white()
+    let c_slate = bloodybgp_video.canvas.col_slate()
+    let c_muted = bloodybgp_video.canvas.col_muted()
+    let c_crimson = bloodybgp_video.canvas.col_crimson()
+    let c_crimson_hi = bloodybgp_video.canvas.col_crimson_hi()
+    let c_crimson_dk = bloodybgp_video.canvas.col_crimson_dk()
+    let c_bar_bg = bloodybgp_video.canvas.col_bar_bg()
+    let c_rust = bloodybgp_video.canvas.col_bar_rust()
+    let c_rust_dk = bloodybgp_video.canvas.col_bar_rust_dk()
+    let c_emerald = bloodybgp_video.canvas.col_emerald()
+
+    bloodybgp_video.font.draw_text(mut rgba, metric, 108i32, y + 6i32, 2i32, c_white, alpha, 2i32)
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 108i32, y + 32i32, 188i32, 24i32,
+        delta_badge, 2i32, 1i32,
+        bloodybgp_video.canvas.rgb(12u8, 34u8, 28u8), c_emerald,
+        bloodybgp_video.canvas.col_emerald_hi(), .None, alpha
+    )
+
+    let bx = 344i32
+    let bw = 640i32
+    let bh = 20i32
+
+    // Subtle 25% / 50% / 75% reference tick lines
+    bloodybgp_video.canvas.fill_rect(mut rgba, bx + 160i32, y + 4i32, 1i32, 54i32, c_muted, alpha * 0.16f32)
+    bloodybgp_video.canvas.fill_rect(mut rgba, bx + 320i32, y + 4i32, 1i32, 54i32, c_muted, alpha * 0.16f32)
+    bloodybgp_video.canvas.fill_rect(mut rgba, bx + 480i32, y + 4i32, 1i32, 54i32, c_muted, alpha * 0.16f32)
+
+    // BloodyBGP (crimson)
+    let by1 = y + 6i32
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, bx, by1, bw, bh, 5.0f32, c_bar_bg, alpha * 0.92f32)
+    let w1 = (bw.to_f32() * bloody_frac * anim).to_i32()
+    if w1 > 8i32 {
+        bloodybgp_video.canvas.fill_round_rect_hgrad(mut rgba, bx, by1, w1, bh, 5.0f32, c_crimson_dk, c_crimson_hi, alpha)
+        bloodybgp_video.canvas.draw_glow(mut rgba, (bx + w1).to_f32(), (by1 + bh / 2i32).to_f32(), 20.0f32, c_crimson, alpha * 0.40f32)
+    }
+    bloodybgp_video.font.draw_text(mut rgba, bloody_val, 1012i32, by1 + 3i32, 2i32, c_crimson_hi, alpha, 1i32)
+
+    // RustyBGP (slate)
+    let by2 = y + 34i32
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, bx, by2, bw, bh, 5.0f32, c_bar_bg, alpha * 0.92f32)
+    let w2 = (bw.to_f32() * rusty_frac * anim).to_i32()
+    if w2 > 8i32 {
+        bloodybgp_video.canvas.fill_round_rect_hgrad(mut rgba, bx, by2, w2, bh, 5.0f32, c_rust_dk, c_rust, alpha * 0.95f32)
+    }
+    bloodybgp_video.font.draw_text(mut rgba, rusty_val, 1012i32, by2 + 3i32, 2i32, c_slate, alpha, 1i32)
+
+    bloodybgp_video.canvas.fill_rect(mut rgba, 108i32, y + 66i32, 1064i32, 1i32, c_muted, alpha * 0.22f32)
+}
+
+/// Beat 3 (5.5-9.0s, frames 165-269): Terminal Benchmark Showdown (exact Milestone 3 M1 numbers).
+pub fn draw_beat_3(mut rgba: [u8], frame: u32, total_f: u32) {
+    let lf = frame - 165u32
+    let t = lf.to_f32() / 30.0f32
+    let enter = bloodybgp_video.math.ease_out_cubic(t / 0.25f32)
+
+    let c_white = bloodybgp_video.canvas.col_white()
+    let c_slate = bloodybgp_video.canvas.col_slate()
+    let c_muted = bloodybgp_video.canvas.col_muted()
+    let c_crimson_hi = bloodybgp_video.canvas.col_crimson_hi()
+    let c_rust = bloodybgp_video.canvas.col_bar_rust()
+    let c_panel = bloodybgp_video.canvas.col_panel()
+    let c_panel_hi = bloodybgp_video.canvas.col_panel_hi()
+    let c_border = bloodybgp_video.canvas.col_border()
+
+    draw_chrome(mut rgba, frame, total_f, "03 / BENCHMARK SHOWDOWN", enter)
+
+    bloodybgp_video.font.draw_text_centered(mut rgba, "APPLE M1 BENCHMARK SHOWDOWN", 640i32, 68i32, 4i32, c_white, enter, 3i32)
+    bloodybgp_video.font.draw_text_centered(mut rgba, "MILESTONE 3  •  BLOODYBGP VS RUSTYBGP  •  LOWER IS BETTER", 640i32, 112i32, 2i32, c_slate, enter, 2i32)
+
+    // Legend
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, 434i32, 146i32, 16i32, 12i32, 3.0f32, c_crimson_hi, enter)
+    bloodybgp_video.font.draw_text(mut rgba, "BLOODYBGP", 460i32, 145i32, 2i32, c_white, enter, 1i32)
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, 668i32, 146i32, 16i32, 12i32, 3.0f32, c_rust, enter)
+    bloodybgp_video.font.draw_text(mut rgba, "RUSTYBGP", 694i32, 145i32, 2i32, c_slate, enter, 1i32)
+
+    // Terminal-styled benchmark frame
+    let cx = 74i32
+    let cy = 176i32
+    let cw = 1132i32
+    let ch = 488i32
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, cx, cy, cw, ch, 16.0f32, c_panel, enter * 0.96f32)
+    bloodybgp_video.canvas.stroke_round_rect(mut rgba, cx, cy, cw, ch, 16.0f32, 1.8f32, c_border, enter * 0.94f32)
+
+    // Header bar
+    bloodybgp_video.canvas.fill_round_rect(mut rgba, cx + 1i32, cy + 1i32, cw - 2i32, 38i32, 15.0f32, c_panel_hi, enter)
+    bloodybgp_video.canvas.fill_rect(mut rgba, cx + 1i32, cy + 26i32, cw - 2i32, 13i32, c_panel_hi, enter)
+    bloodybgp_video.canvas.fill_rect(mut rgba, cx, cy + 39i32, cw, 1i32, c_border, enter)
+    bloodybgp_video.font.draw_text(mut rgba, "$ BENCH --COMPARE RUSTYBGP --ARCH ARM64-M1", 108i32, cy + 12i32, 2i32, c_crimson_hi, enter, 1i32)
+    bloodybgp_video.font.draw_text(mut rgba, "MEASURED", 1012i32, cy + 12i32, 2i32, c_muted, enter, 1i32)
+
+    // Staggered snappy racing bars (all settled before frame 225 / t=7.5s)
+    let a1 = bloodybgp_video.math.ease_out_cubic((t - 0.04f32) / 0.58f32)
+    let a2 = bloodybgp_video.math.ease_out_cubic((t - 0.14f32) / 0.58f32)
+    let a3 = bloodybgp_video.math.ease_out_cubic((t - 0.24f32) / 0.58f32)
+    let a4 = bloodybgp_video.math.ease_out_cubic((t - 0.34f32) / 0.58f32)
+    let a5 = bloodybgp_video.math.ease_out_cubic((t - 0.44f32) / 0.58f32)
+
+    draw_bench_row(mut rgba, 232i32, "IPV4 ENCODE", "2.00X FASTER", 0.500f32, 1.000f32, "33 MS", "66 MS", a1, enter)
+    draw_bench_row(mut rgba, 314i32, "IPV6 DECODE", "2.46X FASTER", 0.406f32, 1.000f32, "102 MS", "251 MS", a2, enter)
+    draw_bench_row(mut rgba, 396i32, "IPV6 ENCODE", "2.03X FASTER", 0.492f32, 1.000f32, "37 MS", "75 MS", a3, enter)
+    draw_bench_row(mut rgba, 478i32, "POLICY RIB", "2.25X FASTER", 0.444f32, 1.000f32, "2.5 MS", "5.5 MS", a4, enter)
+    draw_bench_row(mut rgba, 560i32, "BINARY SIZE", "8.1X SMALLER", 0.123f32, 1.000f32, "261 KB", "2.1 MB", a5, enter)
+}
+
+/// Beat 4 (9.0-12.0s, frames 270-359): Crimson Fluid Wave Outro (nod to blood-lang.org fluid sim).
+pub fn draw_beat_4(mut rgba: [u8], frame: u32, total_f: u32) {
+    let lf = frame - 270u32
+    let t = lf.to_f32() / 30.0f32
+    let enter = bloodybgp_video.math.ease_out_cubic(t / 0.35f32)
+
+    let c_crimson = bloodybgp_video.canvas.col_crimson()
+    let c_crimson_hi = bloodybgp_video.canvas.col_crimson_hi()
+    let c_emerald = bloodybgp_video.canvas.col_emerald()
+    let c_cyan = bloodybgp_video.canvas.col_cyan()
+    let c_white = bloodybgp_video.canvas.col_white()
+    let c_muted = bloodybgp_video.canvas.col_muted()
+    let c_panel = bloodybgp_video.canvas.col_panel()
+
+    // Layered animated crimson liquid waves behind content
+    bloodybgp_video.canvas.draw_crimson_waves(mut rgba, frame.to_f32() / 30.0f32, enter)
+
+    draw_chrome(mut rgba, frame, total_f, "04 / BLOODYBGP", enter)
+
+    // Subtle radial bloom & calm ring behind wordmark
+    bloodybgp_video.canvas.draw_glow(mut rgba, 640.0f32, 265.0f32, 340.0f32, c_crimson, enter * 0.22f32)
+    let pulse = (t * 0.50f32) % 1.0f32
+    bloodybgp_video.canvas.stroke_ring(mut rgba, 640.0f32, 265.0f32, 130.0f32 + pulse * 190.0f32, 1.8f32, c_crimson_hi, enter * (1.0f32 - pulse) * 0.32f32)
+
+    // Droplet emblem + bold title
+    let drop_y = 148.0f32 + (1.0f32 - enter) * 16.0f32
+    bloodybgp_video.canvas.draw_droplet_emblem(mut rgba, 640.0f32, drop_y, 1.05f32, enter)
+    bloodybgp_video.font.draw_text_centered(mut rgba, "BLOODYBGP", 640i32, 224i32, 10i32, c_white, enter, 8i32)
+
+    // Crisp crimson rule
+    let dw = (420.0f32 * enter).to_i32()
+    if dw > 6i32 {
+        bloodybgp_video.canvas.fill_round_rect_hgrad(
+            mut rgba, 640i32 - dw / 2i32, 314i32, dw, 4i32, 2.0f32,
+            c_crimson, c_crimson_hi, enter
+        )
+    }
+
+    // Core tagline
+    let tag_a = bloodybgp_video.math.ease_out_cubic((t - 0.12f32) / 0.35f32)
+    bloodybgp_video.font.draw_text_centered(mut rgba, "NO GC  •  NO UNSAFE  •  WASM + NATIVE", 640i32, 338i32, 3i32, c_white, tag_a, 2i32)
+
+    // 5 crisp feature pills centered across row (total width ~822px -> x=229..1051)
+    let pill_a = bloodybgp_video.math.ease_out_cubic((t - 0.22f32) / 0.35f32)
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 212i32, 392i32, 152i32, 40i32,
+        "IPV4/IPV6", 2i32, 1i32,
+        c_panel, c_cyan, c_white, .Some(c_cyan), pill_a
+    )
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 380i32, 392i32, 144i32, 40i32,
+        "RFC 7606", 2i32, 1i32,
+        c_panel, c_emerald, c_white, .Some(c_emerald), pill_a
+    )
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 540i32, 392i32, 214i32, 40i32,
+        "ROUTE REFLECTOR", 2i32, 1i32,
+        c_panel, c_crimson, c_white, .Some(c_crimson_hi), pill_a
+    )
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 770i32, 392i32, 190i32, 40i32,
+        "POLICY ENGINE", 2i32, 1i32,
+        c_panel, c_crimson, c_white, .Some(c_crimson_hi), pill_a
+    )
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 976i32, 392i32, 96i32, 40i32,
+        "WASM", 2i32, 1i32,
+        c_panel, c_white, c_white, .Some(c_white), pill_a
+    )
+
+    // GitHub CTA pill floating cleanly above the crimson waves
+    let cta_a = bloodybgp_video.math.ease_out_cubic((t - 0.34f32) / 0.35f32)
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 332i32, 474i32, 616i32, 56i32,
+        "GITHUB.COM/VAHIDTA/BLOODYBGP", 3i32, 2i32,
+        bloodybgp_video.canvas.rgb(18u8, 6u8, 10u8), c_crimson_hi,
+        c_white, .Some(c_crimson_hi), cta_a
+    )
+
+    // High-contrast translucent badge so footer reads crisply over the bright crimson wave
+    bloodybgp_video.font.draw_pill(
+        mut rgba, 372i32, 608i32, 536i32, 32i32,
+        "RENDERED + SCORED IN BLOOD + WEBASSEMBLY", 2i32, 1i32,
+        bloodybgp_video.canvas.rgb(12u8, 8u8, 10u8), c_crimson,
+        c_white, .None, cta_a * 0.90f32
+    )
+}

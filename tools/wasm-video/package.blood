@@ -1,0 +1,9 @@
+Package {
+    name: "bloodybgp_video"
+    src: "src"
+    entry: "bloodybgp_video.main"
+    ffi: Ffi {
+        symbols: ["render_frame", "render_audio", "frame_width", "frame_height"]
+        common: Link { ld_flags: ["--export-memory"] }
+    }
+}

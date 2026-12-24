@@ -1,0 +1,161 @@
+namespace bloodybgp_video.math
+
+/// Constant Pi.
+pub fn pi() -> f32 {
+    3.14159265f32
+}
+
+/// Constant 2 * Pi.
+pub fn two_pi() -> f32 {
+    6.28318530f32
+}
+
+/// Absolute value of an f32.
+pub fn absf(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+/// Minimum of two f32 values.
+pub fn minf(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// Maximum of two f32 values.
+pub fn maxf(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Clamp an f32 into [lo, hi].
+pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Clamp an i32 into [lo, hi].
+pub fn clampi(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Minimum of two i32 values.
+pub fn mini(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// Maximum of two i32 values.
+pub fn maxi(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+/// Linear interpolation between a and b.
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Hermite smoothstep from edge0 to edge1.
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0
+    if absf(denom) < 0.00001f32 {
+        return if x >= edge1 { 1.0f32 } else { 0.0f32 }
+    }
+    let t = clampf((x - edge0) / denom, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Ease-out cubic for t in [0, 1].
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = clampf(t, 0.0f32, 1.0f32)
+    let inv = 1.0f32 - u
+    1.0f32 - inv * inv * inv
+}
+
+/// Ease-in-out cubic for t in [0, 1].
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let u = clampf(t, 0.0f32, 1.0f32)
+    if u < 0.5f32 {
+        4.0f32 * u * u * u
+    } else {
+        let f = -2.0f32 * u + 2.0f32
+        1.0f32 - (f * f * f) * 0.5f32
+    }
+}
+
+/// Ease-out with subtle overshoot for node pop-in.
+pub fn ease_out_back(t: f32) -> f32 {
+    let u = clampf(t, 0.0f32, 1.0f32)
+    let c1 = 1.45f32
+    let c3 = c1 + 1.0f32
+    let m = u - 1.0f32
+    1.0f32 + c3 * m * m * m + c1 * m * m
+}
+
+/// Pure Blood square root using scaling + Newton-Raphson iterations.
+pub fn sqrtf(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    let g = x
+    if g < 1.0f32 {
+        g = 1.0f32
+    }
+    loop (cur: f32 = g, iter: u32 = 0u32) {
+        if iter >= 10u32 {
+            break cur
+        }
+        let next = 0.5f32 * (cur + x / cur)
+        if absf(next - cur) <= 0.0001f32 * next {
+            break next
+        }
+        continue(next, iter + 1u32)
+    }
+}
+
+/// Pure Blood sine approximation accurate across [-inf, inf].
+pub fn sinf(angle: f32) -> f32 {
+    let tp = two_pi()
+    let p = pi()
+    let k = (angle / tp).to_i32().to_f32()
+    let x = angle - k * tp
+    if x > p {
+        x = x - tp
+    } else if x < -p {
+        x = x + tp
+    }
+    // Fold into [-pi/2, pi/2] for crisp Taylor accuracy
+    let hp = 1.57079632f32
+    if x > hp {
+        x = p - x
+    } else if x < -hp {
+        x = -p - x
+    }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    let x9 = x7 * x2
+    x - x3 * 0.16666667f32 + x5 * 0.00833333f32 - x7 * 0.00019841f32 + x9 * 0.00000276f32
+}
+
+/// Pure Blood cosine approximation.
+pub fn cosf(angle: f32) -> f32 {
+    sinf(angle + 1.57079632f32)
+}
+
+/// Euclidean distance between two 2D points.
+pub fn distf(x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    sqrtf(dx * dx + dy * dy)
+}
+
+/// Signed distance from point (px, py) to segment (x0, y0)-(x1, y1).
+pub fn seg_dist(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let vx = x1 - x0
+    let vy = y1 - y0
+    let wx = px - x0
+    let wy = py - y0
+    let len_sq = vx * vx + vy * vy
+    if len_sq < 0.0001f32 {
+        return distf(px, py, x0, y0)
+    }
+    let t = clampf((wx * vx + wy * vy) / len_sq, 0.0f32, 1.0f32)
+    distf(px, py, x0 + t * vx, y0 + t * vy)
+}

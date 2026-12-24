@@ -1,0 +1,159 @@
+namespace bloodybgp_video
+
+@export("frame_width")
+pub fn frame_width() -> u32 {
+    1280u32
+}
+
+@export("frame_height")
+pub fn frame_height() -> u32 {
+    720u32
+}
+
+@export("render_frame")
+pub fn render_frame(frame: u32, total_frames: u32, mut rgba: [u8]) -> i32 {
+    let required = 1280u64 * 720u64 * 4u64
+    if rgba.len() < required {
+        return -1i32
+    }
+    let total = if total_frames == 0u32 { 360u32 } else { total_frames }
+    let f = if frame >= total { total - 1u32 } else { frame }
+    let time_s = f.to_f32() / 30.0f32
+
+    // High-contrast #09090B obsidian + razor grid + subtle scanlines
+    bloodybgp_video.canvas.draw_background(mut rgba, time_s, 0.50f32)
+
+    if f < 75u32 {
+        bloodybgp_video.scenes.draw_beat_1(mut rgba, f, total)
+    } else if f < 165u32 {
+        bloodybgp_video.scenes.draw_beat_2(mut rgba, f, total)
+    } else if f < 270u32 {
+        bloodybgp_video.scenes.draw_beat_3(mut rgba, f, total)
+    } else {
+        bloodybgp_video.scenes.draw_beat_4(mut rgba, f, total)
+    }
+
+    // Punchy fast 4-frame micro-cut flash/dip at exact beat boundaries (0, 75, 165, 270)
+    let cut_dist = if f < 75u32 {
+        f
+    } else if f < 165u32 {
+        f - 75u32
+    } else if f < 270u32 {
+        f - 165u32
+    } else {
+        f - 270u32
+    }
+    if cut_dist < 4u32 && f > 0u32 {
+        let k = (1.0f32 - cut_dist.to_f32() / 4.0f32) * 0.42f32
+        bloodybgp_video.canvas.apply_fade(mut rgba, k)
+    }
+    // Gentle outro fade on final 14 frames
+    let rem = if total > f + 1u32 { total - f - 1u32 } else { 0u32 }
+    if rem < 14u32 {
+        let out_k = 1.0f32 - rem.to_f32() / 14.0f32
+        bloodybgp_video.canvas.apply_fade(mut rgba, out_k * out_k * 0.90f32)
+    }
+
+    0i32
+}
+
+@overflow(wrap)
+fn lcg_next(rng: u32) -> u32 {
+    rng * 1664525u32 + 1013904223u32
+}
+
+/// Synthesize minimal 120 BPM electronic pulse (kick + hi-hat + dark sub-bass) as s16le mono PCM.
+@export("render_audio")
+pub fn render_audio(sample_rate: u32, total_samples: u32, mut pcm: [u8]) -> i32 {
+    if sample_rate == 0u32 || pcm.len() < total_samples.to_u64() * 2u64 {
+        return -1i32
+    }
+    let sr = sample_rate.to_f32()
+    let beat_len = 0.5f32 // 120 BPM
+    let dur = total_samples.to_f32() / sr
+    let two_pi = bloodybgp_video.math.two_pi()
+
+    // Simple deterministic LCG state for crisp minimal hi-hat ticks
+    loop (i: u32 = 0u32, rng: u32 = 305419896u32, prev_noise: f32 = 0.0f32) {
+        if i >= total_samples {
+            break
+        }
+        let t = i.to_f32() / sr
+        let beat_f = t / beat_len
+        let beat_idx = beat_f.to_i32()
+        let bt = t - beat_idx.to_f32() * beat_len // 0..0.5s inside beat
+
+        // Kick drum: pitch-swept sine (145 Hz -> 42 Hz) on every beat
+        let kick_env = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - bt * 4.8f32)
+        let k_env2 = kick_env * kick_env * kick_env
+        let k_phase = two_pi * (42.0f32 * bt + 103.0f32 * 0.042f32 * (1.0f32 - bloodybgp_video.math.maxf(0.0f32, 1.0f32 - bt * 14.0f32)))
+        let kick = bloodybgp_video.math.sinf(k_phase) * k_env2 * 0.52f32
+
+        // Extra impact sub-hit on scene cuts (0.0, 1.1, 2.5, 5.5, 9.0s)
+        let is_cut = (t >= 0.0f32 && t < 0.25f32)
+            || (t >= 1.10f32 && t < 1.35f32)
+            || (t >= 2.50f32 && t < 2.78f32)
+            || (t >= 5.50f32 && t < 5.78f32)
+            || (t >= 9.00f32 && t < 9.30f32)
+        let cut_t = if t < 1.10f32 {
+            t
+        } else if t < 2.50f32 {
+            t - 1.10f32
+        } else if t < 5.50f32 {
+            t - 2.50f32
+        } else if t < 9.00f32 {
+            t - 5.50f32
+        } else {
+            t - 9.00f32
+        }
+        let impact = if is_cut {
+            let ie = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - cut_t * 3.8f32)
+            bloodybgp_video.math.sinf(two_pi * 62.0f32 * cut_t) * ie * ie * 0.28f32
+        } else {
+            0.0f32
+        }
+
+        // Minimal off-beat hi-hat tick (at 0.25s inside beat) using high-pass LCG noise
+        let next_rng = lcg_next(rng)
+        let raw_n = ((next_rng >> 16u32).to_f32() / 32768.0f32) - 1.0f32
+        let hp_n = raw_n - prev_noise
+        let hat_t = if bt >= 0.25f32 { bt - 0.25f32 } else { bt + 0.25f32 }
+        let hat_on = t >= 0.50f32 && t < 11.4f32 && bt >= 0.25f32
+        let hat_env = if hat_on {
+            let he = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - hat_t * 28.0f32)
+            he * he * he
+        } else {
+            0.0f32
+        }
+        let hat = hp_n * hat_env * 0.09f32
+
+        // Dark analog-style sub-bass pulse (A1 55Hz, lifting to C2 65.4Hz on Benchmark beat)
+        let bass_hz = if t >= 5.5f32 && t < 9.0f32 { 65.406f32 } else { 55.0f32 }
+        let b_env = 0.55f32 + 0.45f32 * bloodybgp_video.math.clampf((bt - 0.04f32) * 3.5f32, 0.0f32, 1.0f32)
+        let bass = (
+            bloodybgp_video.math.sinf(two_pi * bass_hz * t) * 0.72f32
+            + bloodybgp_video.math.sinf(two_pi * bass_hz * 2.0f32 * t) * 0.18f32
+        ) * b_env * 0.20f32
+
+        // Smooth master envelope (50ms fade-in, 650ms fade-out)
+        let fi = bloodybgp_video.math.clampf(t / 0.05f32, 0.0f32, 1.0f32)
+        let fo = bloodybgp_video.math.clampf((dur - t) / 0.65f32, 0.0f32, 1.0f32)
+        let master = fi * fo * 0.88f32
+
+        let sample = bloodybgp_video.math.clampf((kick + impact + hat + bass) * master, -0.95f32, 0.95f32)
+        // Peak ~ -6 dBFS -> 0.50 * 32767 ≈ 16383
+        let s16 = bloodybgp_video.math.clampi((sample * 16500.0f32).to_i32(), -32767i32, 32767i32)
+        let u16_bits = s16.to_u16()
+        let idx = i.to_u64() * 2u64
+        pcm[idx] = (u16_bits & 255u16).to_u8()
+        pcm[idx + 1u64] = ((u16_bits >> 8u16) & 255u16).to_u8()
+
+        continue(i + 1u32, next_rng, raw_n)
+    }
+
+    0i32
+}
+
+pub fn main() -> u8 {
+    0u8
+}

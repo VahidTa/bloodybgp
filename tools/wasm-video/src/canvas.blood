@@ -1,0 +1,646 @@
+namespace bloodybgp_video.canvas
+
+/// Canvas width in pixels.
+pub fn width() -> i32 {
+    1280i32
+}
+
+/// Canvas height in pixels.
+pub fn height() -> i32 {
+    720i32
+}
+
+/// RGB color triple.
+@derive(Copy)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Construct an RGB color.
+pub fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b }
+}
+
+// Theme palette — blood-lang / Anomaly launch trailer aesthetic
+pub fn col_bg() -> Color { rgb(9u8, 9u8, 11u8) }             // #09090B near-black obsidian
+pub fn col_bg_deep() -> Color { rgb(5u8, 5u8, 7u8) }        // #050507
+pub fn col_grid() -> Color { rgb(24u8, 24u8, 30u8) }        // #18181E subtle razor grid
+pub fn col_panel() -> Color { rgb(14u8, 14u8, 18u8) }       // #0E0E12
+pub fn col_panel_hi() -> Color { rgb(22u8, 22u8, 28u8) }    // #16161C
+pub fn col_border() -> Color { rgb(42u8, 42u8, 52u8) }      // #2A2A34
+pub fn col_crimson() -> Color { rgb(220u8, 38u8, 38u8) }    // #DC2626 razor crimson
+pub fn col_crimson_hi() -> Color { rgb(225u8, 29u8, 72u8) } // #E11D48 vivid crimson
+pub fn col_crimson_dk() -> Color { rgb(153u8, 27u8, 27u8) } // #991B1B
+pub fn col_crimson_dp() -> Color { rgb(69u8, 10u8, 10u8) }  // #450A0A
+pub fn col_emerald() -> Color { rgb(16u8, 185u8, 129u8) }   // #10B981
+pub fn col_emerald_hi() -> Color { rgb(52u8, 211u8, 153u8) }// #34D399
+pub fn col_cyan() -> Color { rgb(56u8, 189u8, 248u8) }      // #38BDF8
+pub fn col_cyan_hi() -> Color { rgb(125u8, 211u8, 252u8) }  // #7DD3FC
+pub fn col_white() -> Color { rgb(250u8, 250u8, 250u8) }    // #FAFAFA bone-white
+pub fn col_slate() -> Color { rgb(161u8, 161u8, 170u8) }    // #A1A1AA zinc-400
+pub fn col_muted() -> Color { rgb(113u8, 113u8, 122u8) }    // #71717A zinc-500
+pub fn col_bar_bg() -> Color { rgb(24u8, 24u8, 30u8) }      // #18181E
+pub fn col_bar_rust() -> Color { rgb(113u8, 113u8, 122u8) } // #71717A
+pub fn col_bar_rust_dk() -> Color { rgb(63u8, 63u8, 70u8) } // #3F3F46
+pub fn col_black() -> Color { rgb(0u8, 0u8, 0u8) }
+
+/// Linearly blend two colors.
+pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let u = bloodybgp_video.math.clampf(t, 0.0f32, 1.0f32)
+    let inv = 1.0f32 - u
+    Color {
+        r: (a.r.to_f32() * inv + b.r.to_f32() * u + 0.5f32).to_u8()
+        g: (a.g.to_f32() * inv + b.g.to_f32() * u + 0.5f32).to_u8()
+        b: (a.b.to_f32() * inv + b.b.to_f32() * u + 0.5f32).to_u8()
+    }
+}
+
+/// Set an opaque pixel if inside bounds.
+pub fn set_px(mut rgba: [u8], x: i32, y: i32, c: Color) {
+    if x < 0i32 || y < 0i32 || x >= 1280i32 || y >= 720i32 {
+        return
+    }
+    let idx = (y * 1280i32 + x).to_u64() * 4u64
+    rgba[idx] = c.r
+    rgba[idx + 1u64] = c.g
+    rgba[idx + 2u64] = c.b
+    rgba[idx + 3u64] = 255u8
+}
+
+/// Alpha-blend a pixel onto the canvas if inside bounds.
+pub fn blend_px(mut rgba: [u8], x: i32, y: i32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || x < 0i32 || y < 0i32 || x >= 1280i32 || y >= 720i32 {
+        return
+    }
+    let a = bloodybgp_video.math.clampf(alpha, 0.0f32, 1.0f32)
+    let idx = (y * 1280i32 + x).to_u64() * 4u64
+    if a >= 0.996f32 {
+        rgba[idx] = c.r
+        rgba[idx + 1u64] = c.g
+        rgba[idx + 2u64] = c.b
+        rgba[idx + 3u64] = 255u8
+        return
+    }
+    let inv = 1.0f32 - a
+    let dr = rgba[idx].to_f32()
+    let dg = rgba[idx + 1u64].to_f32()
+    let db = rgba[idx + 2u64].to_f32()
+    rgba[idx] = (dr * inv + c.r.to_f32() * a + 0.5f32).to_u8()
+    rgba[idx + 1u64] = (dg * inv + c.g.to_f32() * a + 0.5f32).to_u8()
+    rgba[idx + 2u64] = (db * inv + c.b.to_f32() * a + 0.5f32).to_u8()
+    rgba[idx + 3u64] = 255u8
+}
+
+/// Additive-style glow blend clamped to 255 for crisp bloom accents.
+pub fn add_px(mut rgba: [u8], x: i32, y: i32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || x < 0i32 || y < 0i32 || x >= 1280i32 || y >= 720i32 {
+        return
+    }
+    let a = bloodybgp_video.math.clampf(alpha, 0.0f32, 1.0f32)
+    let idx = (y * 1280i32 + x).to_u64() * 4u64
+    let r = rgba[idx].to_f32() + c.r.to_f32() * a
+    let g = rgba[idx + 1u64].to_f32() + c.g.to_f32() * a
+    let b = rgba[idx + 2u64].to_f32() + c.b.to_f32() * a
+    rgba[idx] = if r > 255.0f32 { 255u8 } else { r.to_u8() }
+    rgba[idx + 1u64] = if g > 255.0f32 { 255u8 } else { g.to_u8() }
+    rgba[idx + 2u64] = if b > 255.0f32 { 255u8 } else { b.to_u8() }
+    rgba[idx + 3u64] = 255u8
+}
+
+/// Fill the entire canvas with #09090B obsidian, razor grid, and subtle CRT scanlines.
+pub fn draw_background(mut rgba: [u8], time_s: f32, grid_alpha: f32) {
+    let grid_step = 48i32
+    let scroll_x = (time_s * 14.0f32).to_i32() % grid_step
+    let scroll_y = (time_s * 5.0f32).to_i32() % grid_step
+    let base_r = 9.0f32
+    let base_g = 9.0f32
+    let base_b = 11.0f32
+    let gr = 28.0f32
+    let gg = 26.0f32
+    let gb = 34.0f32
+    let ga = bloodybgp_video.math.clampf(grid_alpha, 0.0f32, 1.0f32)
+    let inv_ga = 1.0f32 - ga
+
+    for y in 0i32..720i32 {
+        let fy = (y.to_f32() - 360.0f32) / 360.0f32
+        let vy = fy * fy
+        let gy_mod = (y + scroll_y) % grid_step
+        let is_gy = gy_mod == 0i32
+        let scan = if (y % 4i32) == 0i32 { 0.86f32 } else { 1.0f32 }
+        let row_base = y.to_u64() * 1280u64 * 4u64
+        for x in 0i32..1280i32 {
+            let fx = (x.to_f32() - 640.0f32) / 640.0f32
+            let vig = bloodybgp_video.math.clampf(1.0f32 - 0.30f32 * (fx * fx + vy), 0.52f32, 1.0f32)
+            let blush = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - (fx * fx * 1.6f32 + (fy + 0.35f32) * (fy + 0.35f32) * 2.2f32))
+            let r = (base_r * vig + blush * 11.0f32) * scan
+            let g = (base_g * vig + blush * 1.2f32) * scan
+            let b = (base_b * vig + blush * 2.5f32) * scan
+            let gx_mod = (x + scroll_x) % grid_step
+            let is_gx = gx_mod == 0i32
+            let fr = if is_gy || is_gx {
+                r * inv_ga + gr * ga + (if is_gy && is_gx { 18.0f32 * ga } else { 0.0f32 })
+            } else {
+                r
+            }
+            let fg = if is_gy || is_gx {
+                g * inv_ga + gg * ga + (if is_gy && is_gx { 10.0f32 * ga } else { 0.0f32 })
+            } else {
+                g
+            }
+            let fb = if is_gy || is_gx {
+                b * inv_ga + gb * ga + (if is_gy && is_gx { 14.0f32 * ga } else { 0.0f32 })
+            } else {
+                b
+            }
+            let idx = row_base + x.to_u64() * 4u64
+            rgba[idx] = if fr > 255.0f32 { 255u8 } else { fr.to_u8() }
+            rgba[idx + 1u64] = if fg > 255.0f32 { 255u8 } else { fg.to_u8() }
+            rgba[idx + 2u64] = if fb > 255.0f32 { 255u8 } else { fb.to_u8() }
+            rgba[idx + 3u64] = 255u8
+        }
+    }
+}
+
+/// Layered crimson fluid wave renderer for Beat 4 (nod to blood-lang.org fluid sim).
+pub fn draw_crimson_waves(mut rgba: [u8], time_s: f32, alpha: f32) {
+    let a = bloodybgp_video.math.clampf(alpha, 0.0f32, 1.0f32)
+    if a <= 0.002f32 {
+        return
+    }
+    let y_start = 260i32
+    for x in 0i32..1280i32 {
+        let fx = x.to_f32()
+        // Three layered harmonic fluid crests
+        let w1 = 528.0f32
+            + 38.0f32 * bloodybgp_video.math.sinf(fx * 0.0052f32 + time_s * 1.45f32)
+            + 16.0f32 * bloodybgp_video.math.sinf(fx * 0.0118f32 - time_s * 2.10f32)
+        let w2 = 574.0f32
+            + 32.0f32 * bloodybgp_video.math.sinf(fx * 0.0068f32 - time_s * 1.75f32 + 1.8f32)
+            + 14.0f32 * bloodybgp_video.math.cosf(fx * 0.0135f32 + time_s * 1.35f32)
+        let w3 = 626.0f32
+            + 24.0f32 * bloodybgp_video.math.sinf(fx * 0.0086f32 + time_s * 2.35f32 + 3.4f32)
+            + 10.0f32 * bloodybgp_video.math.sinf(fx * 0.0180f32 - time_s * 1.85f32)
+
+        // Subtle ambient high ribbon
+        let w0 = 468.0f32
+            + 42.0f32 * bloodybgp_video.math.sinf(fx * 0.0040f32 + time_s * 0.95f32 + 0.7f32)
+            + 18.0f32 * bloodybgp_video.math.cosf(fx * 0.0095f32 - time_s * 1.25f32)
+
+        let top_y = bloodybgp_video.math.maxi(
+            y_start,
+            bloodybgp_video.math.minf(w0, bloodybgp_video.math.minf(w1, w2)).to_i32() - 28i32
+        )
+        for y in top_y..720i32 {
+            let fy = y.to_f32()
+            let idx = (y.to_u64() * 1280u64 + x.to_u64()) * 4u64
+            let mut_r = rgba[idx].to_f32()
+            let mut_g = rgba[idx + 1u64].to_f32()
+            let mut_b = rgba[idx + 2u64].to_f32()
+
+            let d0 = fy - w0
+            let glow0 = if d0 > -28.0f32 && d0 < 12.0f32 {
+                let g0 = 1.0f32 - bloodybgp_video.math.absf(d0) / 28.0f32
+                bloodybgp_video.math.maxf(0.0f32, g0 * g0 * 0.36f32)
+            } else {
+                0.0f32
+            }
+
+            let c1 = if fy >= w1 {
+                let depth = bloodybgp_video.math.clampf((fy - w1) / 160.0f32, 0.0f32, 1.0f32)
+                let crest = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - (fy - w1) / 8.0f32)
+                0.38f32 * (1.0f32 - depth * 0.55f32) + crest * 0.55f32
+            } else if fy > w1 - 14.0f32 {
+                let g = 1.0f32 - (w1 - fy) / 14.0f32
+                g * g * 0.28f32
+            } else {
+                0.0f32
+            }
+
+            let c2 = if fy >= w2 {
+                let depth = bloodybgp_video.math.clampf((fy - w2) / 120.0f32, 0.0f32, 1.0f32)
+                let crest = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - (fy - w2) / 7.0f32)
+                0.56f32 * (1.0f32 - depth * 0.50f32) + crest * 0.65f32
+            } else if fy > w2 - 12.0f32 {
+                let g = 1.0f32 - (w2 - fy) / 12.0f32
+                g * g * 0.30f32
+            } else {
+                0.0f32
+            }
+
+            let c3 = if fy >= w3 {
+                let crest = bloodybgp_video.math.maxf(0.0f32, 1.0f32 - (fy - w3) / 6.0f32)
+                0.78f32 + crest * 0.45f32
+            } else {
+                0.0f32
+            }
+
+            // Liquid highlight shimmer along wave crests
+            let shimmer = (if bloodybgp_video.math.absf(fy - w1) < 2.2f32 { 0.48f32 } else { 0.0f32 })
+                + (if bloodybgp_video.math.absf(fy - w2) < 2.4f32 { 0.62f32 } else { 0.0f32 })
+                + (if bloodybgp_video.math.absf(fy - w3) < 2.4f32 { 0.72f32 } else { 0.0f32 })
+
+            let add_r = (glow0 * 180.0f32 + c1 * 155.0f32 + c2 * 185.0f32 + c3 * 120.0f32 + shimmer * 135.0f32) * a
+            let add_g = (glow0 * 14.0f32 + c1 * 18.0f32 + c2 * 22.0f32 + c3 * 12.0f32 + shimmer * 54.0f32) * a
+            let add_b = (glow0 * 28.0f32 + c1 * 28.0f32 + c2 * 38.0f32 + c3 * 18.0f32 + shimmer * 68.0f32) * a
+            let nr = mut_r + add_r
+            let ng = mut_g + add_g
+            let nb = mut_b + add_b
+            rgba[idx] = if nr > 255.0f32 { 255u8 } else { nr.to_u8() }
+            rgba[idx + 1u64] = if ng > 255.0f32 { 255u8 } else { ng.to_u8() }
+            rgba[idx + 2u64] = if nb > 255.0f32 { 255u8 } else { nb.to_u8() }
+        }
+    }
+}
+
+/// Draw a filled axis-aligned rectangle with alpha blending.
+pub fn fill_rect(mut rgba: [u8], x: i32, y: i32, w: i32, h: i32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let x0 = bloodybgp_video.math.maxi(x, 0i32)
+    let y0 = bloodybgp_video.math.maxi(y, 0i32)
+    let x1 = bloodybgp_video.math.mini(x + w, 1280i32)
+    let y1 = bloodybgp_video.math.mini(y + h, 720i32)
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let a = bloodybgp_video.math.clampf(alpha, 0.0f32, 1.0f32)
+    if a >= 0.996f32 {
+        for py in y0..y1 {
+            let row_base = py.to_u64() * 1280u64 * 4u64
+            for px in x0..x1 {
+                let idx = row_base + px.to_u64() * 4u64
+                rgba[idx] = c.r
+                rgba[idx + 1u64] = c.g
+                rgba[idx + 2u64] = c.b
+                rgba[idx + 3u64] = 255u8
+            }
+        }
+        return
+    }
+    let inv = 1.0f32 - a
+    let cr = c.r.to_f32() * a
+    let cg = c.g.to_f32() * a
+    let cb = c.b.to_f32() * a
+    for py in y0..y1 {
+        let row_base = py.to_u64() * 1280u64 * 4u64
+        for px in x0..x1 {
+            let idx = row_base + px.to_u64() * 4u64
+            rgba[idx] = (rgba[idx].to_f32() * inv + cr + 0.5f32).to_u8()
+            rgba[idx + 1u64] = (rgba[idx + 1u64].to_f32() * inv + cg + 0.5f32).to_u8()
+            rgba[idx + 2u64] = (rgba[idx + 2u64].to_f32() * inv + cb + 0.5f32).to_u8()
+            rgba[idx + 3u64] = 255u8
+        }
+    }
+}
+
+/// Signed distance to rounded box centered at (cx, cy) with half-extents (hx, hy) and corner radius r.
+fn round_box_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = bloodybgp_video.math.absf(px - cx) - (hx - r)
+    let qy = bloodybgp_video.math.absf(py - cy) - (hy - r)
+    let ox = bloodybgp_video.math.maxf(qx, 0.0f32)
+    let oy = bloodybgp_video.math.maxf(qy, 0.0f32)
+    let out_d = bloodybgp_video.math.sqrtf(ox * ox + oy * oy)
+    let in_d = bloodybgp_video.math.minf(bloodybgp_video.math.maxf(qx, qy), 0.0f32)
+    out_d + in_d - r
+}
+
+/// Draw an anti-aliased filled rounded rectangle.
+pub fn fill_round_rect(mut rgba: [u8], x: i32, y: i32, w: i32, h: i32, r: f32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let rad = bloodybgp_video.math.minf(r, bloodybgp_video.math.minf(w.to_f32(), h.to_f32()) * 0.5f32)
+    let hx = w.to_f32() * 0.5f32
+    let hy = h.to_f32() * 0.5f32
+    let cx = x.to_f32() + hx
+    let cy = y.to_f32() + hy
+    let x0 = bloodybgp_video.math.maxi(x - 1i32, 0i32)
+    let y0 = bloodybgp_video.math.maxi(y - 1i32, 0i32)
+    let x1 = bloodybgp_video.math.mini(x + w + 2i32, 1280i32)
+    let y1 = bloodybgp_video.math.mini(y + h + 2i32, 720i32)
+
+    for py in y0..y1 {
+        let fy = py.to_f32() + 0.5f32
+        for px in x0..x1 {
+            let fx = px.to_f32() + 0.5f32
+            let d = round_box_sdf(fx, fy, cx, cy, hx, hy, rad)
+            if d < 1.0f32 {
+                let cov = bloodybgp_video.math.clampf(0.5f32 - d, 0.0f32, 1.0f32)
+                if cov > 0.002f32 {
+                    blend_px(mut rgba, px, py, c, alpha * cov)
+                }
+            }
+        }
+    }
+}
+
+/// Draw an anti-aliased horizontal-gradient filled rounded rectangle.
+pub fn fill_round_rect_hgrad(mut rgba: [u8], x: i32, y: i32, w: i32, h: i32, r: f32, c0: Color, c1: Color, alpha: f32) {
+    if alpha <= 0.002f32 || w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let rad = bloodybgp_video.math.minf(r, bloodybgp_video.math.minf(w.to_f32(), h.to_f32()) * 0.5f32)
+    let hx = w.to_f32() * 0.5f32
+    let hy = h.to_f32() * 0.5f32
+    let cx = x.to_f32() + hx
+    let cy = y.to_f32() + hy
+    let wf = bloodybgp_video.math.maxf(w.to_f32(), 1.0f32)
+    let x0 = bloodybgp_video.math.maxi(x - 1i32, 0i32)
+    let y0 = bloodybgp_video.math.maxi(y - 1i32, 0i32)
+    let x1 = bloodybgp_video.math.mini(x + w + 2i32, 1280i32)
+    let y1 = bloodybgp_video.math.mini(y + h + 2i32, 720i32)
+
+    for py in y0..y1 {
+        let fy = py.to_f32() + 0.5f32
+        for px in x0..x1 {
+            let fx = px.to_f32() + 0.5f32
+            let d = round_box_sdf(fx, fy, cx, cy, hx, hy, rad)
+            if d < 1.0f32 {
+                let cov = bloodybgp_video.math.clampf(0.5f32 - d, 0.0f32, 1.0f32)
+                if cov > 0.002f32 {
+                    let t = bloodybgp_video.math.clampf((fx - x.to_f32()) / wf, 0.0f32, 1.0f32)
+                    let c = lerp_color(c0, c1, t)
+                    blend_px(mut rgba, px, py, c, alpha * cov)
+                }
+            }
+        }
+    }
+}
+
+/// Draw an anti-aliased rounded rectangle border.
+pub fn stroke_round_rect(mut rgba: [u8], x: i32, y: i32, w: i32, h: i32, r: f32, thickness: f32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || w <= 0i32 || h <= 0i32 || thickness <= 0.0f32 {
+        return
+    }
+    let rad = bloodybgp_video.math.minf(r, bloodybgp_video.math.minf(w.to_f32(), h.to_f32()) * 0.5f32)
+    let hx = w.to_f32() * 0.5f32
+    let hy = h.to_f32() * 0.5f32
+    let cx = x.to_f32() + hx
+    let cy = y.to_f32() + hy
+    let ht = thickness * 0.5f32
+    let pad = ht.to_i32() + 2i32
+    let x0 = bloodybgp_video.math.maxi(x - pad, 0i32)
+    let y0 = bloodybgp_video.math.maxi(y - pad, 0i32)
+    let x1 = bloodybgp_video.math.mini(x + w + pad + 1i32, 1280i32)
+    let y1 = bloodybgp_video.math.mini(y + h + pad + 1i32, 720i32)
+
+    for py in y0..y1 {
+        let fy = py.to_f32() + 0.5f32
+        let in_y = py > (y + pad) && py < (y + h - pad - 1i32)
+        for px in x0..x1 {
+            if in_y && px > (x + pad) && px < (x + w - pad - 1i32) {
+                continue
+            }
+            let fx = px.to_f32() + 0.5f32
+            let d = bloodybgp_video.math.absf(round_box_sdf(fx, fy, cx, cy, hx, hy, rad)) - ht
+            if d < 1.0f32 {
+                let cov = bloodybgp_video.math.clampf(0.5f32 - d, 0.0f32, 1.0f32)
+                if cov > 0.002f32 {
+                    blend_px(mut rgba, px, py, c, alpha * cov)
+                }
+            }
+        }
+    }
+}
+
+/// Draw an anti-aliased filled circle.
+pub fn fill_circle(mut rgba: [u8], cx: f32, cy: f32, r: f32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || r <= 0.0f32 {
+        return
+    }
+    let x0 = bloodybgp_video.math.maxi((cx - r - 2.0f32).to_i32(), 0i32)
+    let y0 = bloodybgp_video.math.maxi((cy - r - 2.0f32).to_i32(), 0i32)
+    let x1 = bloodybgp_video.math.mini((cx + r + 3.0f32).to_i32(), 1280i32)
+    let y1 = bloodybgp_video.math.mini((cy + r + 3.0f32).to_i32(), 720i32)
+    for py in y0..y1 {
+        let dy = py.to_f32() + 0.5f32 - cy
+        let dy2 = dy * dy
+        for px in x0..x1 {
+            let dx = px.to_f32() + 0.5f32 - cx
+            let d = bloodybgp_video.math.sqrtf(dx * dx + dy2) - r
+            if d < 1.0f32 {
+                let cov = bloodybgp_video.math.clampf(0.5f32 - d, 0.0f32, 1.0f32)
+                if cov > 0.002f32 {
+                    blend_px(mut rgba, px, py, c, alpha * cov)
+                }
+            }
+        }
+    }
+}
+
+/// Draw an anti-aliased ring (stroked circle).
+pub fn stroke_ring(mut rgba: [u8], cx: f32, cy: f32, r: f32, thickness: f32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || r <= 0.0f32 || thickness <= 0.0f32 {
+        return
+    }
+    let ht = thickness * 0.5f32
+    let outer = r + ht + 2.0f32
+    let inner = bloodybgp_video.math.maxf(r - ht - 2.0f32, 0.0f32)
+    let inner_sq = inner * inner
+    let outer_sq = outer * outer
+    let x0 = bloodybgp_video.math.maxi((cx - outer).to_i32(), 0i32)
+    let y0 = bloodybgp_video.math.maxi((cy - outer).to_i32(), 0i32)
+    let x1 = bloodybgp_video.math.mini((cx + outer + 1.0f32).to_i32(), 1280i32)
+    let y1 = bloodybgp_video.math.mini((cy + outer + 1.0f32).to_i32(), 720i32)
+    for py in y0..y1 {
+        let dy = py.to_f32() + 0.5f32 - cy
+        let dy2 = dy * dy
+        for px in x0..x1 {
+            let dx = px.to_f32() + 0.5f32 - cx
+            let d2 = dx * dx + dy2
+            if d2 < inner_sq || d2 > outer_sq {
+                continue
+            }
+            let d = bloodybgp_video.math.absf(bloodybgp_video.math.sqrtf(d2) - r) - ht
+            if d < 1.0f32 {
+                let cov = bloodybgp_video.math.clampf(0.5f32 - d, 0.0f32, 1.0f32)
+                if cov > 0.002f32 {
+                    blend_px(mut rgba, px, py, c, alpha * cov)
+                }
+            }
+        }
+    }
+}
+
+/// Draw a soft additive radial glow bloom.
+pub fn draw_glow(mut rgba: [u8], cx: f32, cy: f32, r: f32, c: Color, intensity: f32) {
+    if intensity <= 0.002f32 || r <= 1.0f32 {
+        return
+    }
+    let inv_r = 1.0f32 / r
+    let r2 = r * r
+    let x0 = bloodybgp_video.math.maxi((cx - r).to_i32(), 0i32)
+    let y0 = bloodybgp_video.math.maxi((cy - r).to_i32(), 0i32)
+    let x1 = bloodybgp_video.math.mini((cx + r + 1.0f32).to_i32(), 1280i32)
+    let y1 = bloodybgp_video.math.mini((cy + r + 1.0f32).to_i32(), 720i32)
+    for py in y0..y1 {
+        let dy = py.to_f32() + 0.5f32 - cy
+        let dy2 = dy * dy
+        for px in x0..x1 {
+            let dx = px.to_f32() + 0.5f32 - cx
+            let d2 = dx * dx + dy2
+            if d2 < r2 {
+                let norm = bloodybgp_video.math.sqrtf(d2) * inv_r
+                let f = 1.0f32 - norm
+                let a = f * f * intensity
+                if a > 0.003f32 {
+                    add_px(mut rgba, px, py, c, a)
+                }
+            }
+        }
+    }
+}
+
+/// Draw an anti-aliased thick line segment.
+pub fn draw_line(mut rgba: [u8], x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || thickness <= 0.0f32 {
+        return
+    }
+    let ht = thickness * 0.5f32
+    let pad = ht + 2.0f32
+    let bx0 = bloodybgp_video.math.maxi((bloodybgp_video.math.minf(x0, x1) - pad).to_i32(), 0i32)
+    let by0 = bloodybgp_video.math.maxi((bloodybgp_video.math.minf(y0, y1) - pad).to_i32(), 0i32)
+    let bx1 = bloodybgp_video.math.mini((bloodybgp_video.math.maxf(x0, x1) + pad + 1.0f32).to_i32(), 1280i32)
+    let by1 = bloodybgp_video.math.mini((bloodybgp_video.math.maxf(y0, y1) + pad + 1.0f32).to_i32(), 720i32)
+    for py in by0..by1 {
+        let fy = py.to_f32() + 0.5f32
+        for px in bx0..bx1 {
+            let fx = px.to_f32() + 0.5f32
+            let d = bloodybgp_video.math.seg_dist(fx, fy, x0, y0, x1, y1) - ht
+            if d < 1.0f32 {
+                let cov = bloodybgp_video.math.clampf(0.5f32 - d, 0.0f32, 1.0f32)
+                if cov > 0.002f32 {
+                    blend_px(mut rgba, px, py, c, alpha * cov)
+                }
+            }
+        }
+    }
+}
+
+/// Draw an anti-aliased filled diamond (rotated square) matching the BloodyBGP SVG emblem.
+pub fn fill_diamond(mut rgba: [u8], cx: f32, cy: f32, r: f32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 || r <= 0.0f32 {
+        return
+    }
+    let pad = r + 2.0f32
+    let x0 = bloodybgp_video.math.maxi((cx - pad).to_i32(), 0i32)
+    let y0 = bloodybgp_video.math.maxi((cy - pad).to_i32(), 0i32)
+    let x1 = bloodybgp_video.math.mini((cx + pad + 1.0f32).to_i32(), 1280i32)
+    let y1 = bloodybgp_video.math.mini((cy + pad + 1.0f32).to_i32(), 720i32)
+    let s = 0.70710678f32
+    let hr = r * s
+    for py in y0..y1 {
+        let dy = bloodybgp_video.math.absf(py.to_f32() + 0.5f32 - cy)
+        for px in x0..x1 {
+            let dx = bloodybgp_video.math.absf(px.to_f32() + 0.5f32 - cx)
+            let d = (dx + dy) * s - hr
+            if d < 1.0f32 {
+                let cov = bloodybgp_video.math.clampf(0.5f32 - d, 0.0f32, 1.0f32)
+                if cov > 0.002f32 {
+                    blend_px(mut rgba, px, py, c, alpha * cov)
+                }
+            }
+        }
+    }
+}
+
+/// Draw a glowing packet dot traveling along a path.
+pub fn draw_packet(mut rgba: [u8], x: f32, y: f32, radius: f32, c: Color, alpha: f32) {
+    if alpha <= 0.002f32 {
+        return
+    }
+    draw_glow(mut rgba, x, y, radius * 3.8f32, c, alpha * 0.65f32)
+    fill_circle(mut rgba, x, y, radius, c, alpha)
+    fill_circle(mut rgba, x, y, radius * 0.45f32, col_white(), alpha * 0.9f32)
+}
+
+/// Draw a stylized BloodyBGP droplet emblem with diamond BGP routing core.
+pub fn draw_droplet_emblem(mut rgba: [u8], cx: f32, cy: f32, scale: f32, alpha: f32) {
+    if alpha <= 0.002f32 {
+        return
+    }
+    let rx = 30.0f32 * scale
+    let top_y = cy - 46.0f32 * scale
+    let bot_y = cy + 40.0f32 * scale
+    let x0 = bloodybgp_video.math.maxi((cx - rx - 4.0f32).to_i32(), 0i32)
+    let y0 = bloodybgp_video.math.maxi((top_y - 4.0f32).to_i32(), 0i32)
+    let x1 = bloodybgp_video.math.mini((cx + rx + 5.0f32).to_i32(), 1280i32)
+    let y1 = bloodybgp_video.math.mini((bot_y + 5.0f32).to_i32(), 720i32)
+    let cy_bulb = cy + 10.0f32 * scale
+
+    // Ambient crimson aura
+    draw_glow(mut rgba, cx, cy + 4.0f32 * scale, 68.0f32 * scale, col_crimson(), 0.28f32 * alpha)
+
+    let c_top = col_crimson_hi()
+    let c_bot = col_crimson_dk()
+    for py in y0..y1 {
+        let fy = py.to_f32() + 0.5f32
+        let t_grad = bloodybgp_video.math.clampf((fy - top_y) / (bot_y - top_y), 0.0f32, 1.0f32)
+        let base_c = lerp_color(c_top, c_bot, t_grad)
+        for px in x0..x1 {
+            let fx = px.to_f32() + 0.5f32
+            let dx = fx - cx
+            // Teardrop profile: circular bulb below cy_bulb, smooth taper to apex at top_y
+            let d = if fy >= cy_bulb {
+                bloodybgp_video.math.sqrtf(dx * dx + (fy - cy_bulb) * (fy - cy_bulb)) - rx
+            } else {
+                let u = bloodybgp_video.math.clampf((fy - top_y) / (cy_bulb - top_y), 0.0f32, 1.0f32)
+                let half_w = rx * bloodybgp_video.math.sqrtf(u * u * (2.0f32 - u))
+                if fy < top_y {
+                    bloodybgp_video.math.sqrtf(dx * dx + (top_y - fy) * (top_y - fy))
+                } else {
+                    bloodybgp_video.math.absf(dx) - half_w
+                }
+            }
+            if d < 1.0f32 {
+                let cov = bloodybgp_video.math.clampf(0.5f32 - d, 0.0f32, 1.0f32)
+                // Glossy specular tint on upper-left
+                let gloss = if dx < -2.0f32 * scale && d < -3.0f32 * scale && fy < cy_bulb {
+                    bloodybgp_video.math.clampf((-dx / rx) * 0.22f32, 0.0f32, 0.22f32)
+                } else {
+                    0.0f32
+                }
+                let c = lerp_color(base_c, col_white(), gloss)
+                blend_px(mut rgba, px, py, c, alpha * cov)
+            }
+        }
+    }
+
+    // Inner BGP routing diamond + peering cross matching bloodybgp.svg
+    let hub_y = cy + 10.0f32 * scale
+    let span = 17.0f32 * scale
+    draw_line(mut rgba, cx, hub_y - span, cx, hub_y + span, 2.2f32 * scale, col_white(), alpha * 0.9f32)
+    draw_line(mut rgba, cx - span, hub_y, cx + span, hub_y, 2.2f32 * scale, col_white(), alpha * 0.9f32)
+    draw_line(mut rgba, cx, hub_y - span, cx + span, hub_y, 1.8f32 * scale, col_white(), alpha * 0.85f32)
+    draw_line(mut rgba, cx + span, hub_y, cx, hub_y + span, 1.8f32 * scale, col_white(), alpha * 0.85f32)
+    draw_line(mut rgba, cx, hub_y + span, cx - span, hub_y, 1.8f32 * scale, col_white(), alpha * 0.85f32)
+    draw_line(mut rgba, cx - span, hub_y, cx, hub_y - span, 1.8f32 * scale, col_white(), alpha * 0.85f32)
+    fill_circle(mut rgba, cx, hub_y - span, 3.8f32 * scale, col_white(), alpha)
+    fill_circle(mut rgba, cx, hub_y + span, 3.8f32 * scale, col_white(), alpha)
+    fill_circle(mut rgba, cx - span, hub_y, 3.8f32 * scale, col_white(), alpha)
+    fill_circle(mut rgba, cx + span, hub_y, 3.8f32 * scale, col_white(), alpha)
+    fill_diamond(mut rgba, cx, hub_y, 8.8f32 * scale, col_white(), alpha)
+    fill_diamond(mut rgba, cx, hub_y, 4.4f32 * scale, col_crimson_dk(), alpha)
+}
+
+/// Apply a smooth full-screen fade toward deep obsidian/black.
+pub fn apply_fade(mut rgba: [u8], black_alpha: f32) {
+    let a = bloodybgp_video.math.clampf(black_alpha, 0.0f32, 1.0f32)
+    if a <= 0.002f32 {
+        return
+    }
+    let keep = 1.0f32 - a
+    let tr = 6.0f32 * a
+    let tg = 7.0f32 * a
+    let tb = 12.0f32 * a
+    let total = 1280u64 * 720u64
+    for i in 0u64..total {
+        let idx = i * 4u64
+        rgba[idx] = (rgba[idx].to_f32() * keep + tr).to_u8()
+        rgba[idx + 1u64] = (rgba[idx + 1u64].to_f32() * keep + tg).to_u8()
+        rgba[idx + 2u64] = (rgba[idx + 2u64].to_f32() * keep + tb).to_u8()
+    }
+}

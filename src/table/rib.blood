@@ -296,13 +296,35 @@ fn sort_paths(mut paths: Vec<Path>) {
 
 /// Dual-stack BGP-4 / MP-BGP routing table storing IPv4 Adj-RIB-In keyed by packed `u64` prefix
 /// and IPv6 unicast Adj-RIB-In keyed by [[Ipv6Prefix]], each sorted best-first (index 0 = Loc-RIB best).
+/// Maintains per-peer reverse indexes (`peer_v4`, `peer_v6`) for O(peer's routes) peer-down withdrawal.
 pub struct RibTable {
     entries: Map<u64, Vec<Path>>,
     v6_entries: Map<Ipv6Prefix, Vec<Ipv6Path>>,
+    peer_v4: Map<u32, Vec<u64>>,
+    peer_v6: Map<u32, Vec<Ipv6Prefix>>,
 }
 
 pub fn RibTable.new() -> RibTable {
-    RibTable { entries: Map.new(), v6_entries: Map.new() }
+    RibTable {
+        entries: Map.new(),
+        v6_entries: Map.new(),
+        peer_v4: Map.new(),
+        peer_v6: Map.new(),
+    }
+}
+
+fn record_peer_v4(mut peer_v4: Map<u32, Vec<u64>>, peer_ip: u32, key: u64) {
+    match peer_v4.index_of_opt(peer_ip) {
+        .Some(pidx) => std.Map.push_at(mut peer_v4, pidx, key),
+        .None => peer_v4.insert(peer_ip, [key]),
+    }
+}
+
+fn record_peer_v6(mut peer_v6: Map<u32, Vec<Ipv6Prefix>>, peer_ip: u32, key: Ipv6Prefix) {
+    match peer_v6.index_of_opt(peer_ip) {
+        .Some(pidx) => std.Map.push_at(mut peer_v6, pidx, key),
+        .None => peer_v6.insert(peer_ip, [key]),
+    }
 }
 
 pub fn RibTable.prefix_count(t: RibTable) -> u64 {
@@ -336,6 +358,7 @@ pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
     let peer_ip: u32 = path.peer_ip
     let .Some(idx) = t.entries.index_of_opt(key) else {
         t.entries.insert(key, [move path])
+        record_peer_v4(mut t.peer_v4, peer_ip, key)
         return true
     }
 
@@ -353,6 +376,10 @@ pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
                 }
             }
         }
+    }
+
+    if existing_pos is .None {
+        record_peer_v4(mut t.peer_v4, peer_ip, key)
     }
 
     let prev_best_clone: Option<Path> = if had_entries && prev_best_peer == peer_ip {
@@ -424,12 +451,18 @@ pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -
 }
 
 /// Withdraw all paths learned from `peer_ip` (e.g. when a session drops).
+/// Runs in O(peer's routes) via the `peer_v4` reverse index.
 /// Returns the list of withdrawn prefixes that no longer have a best path.
 pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
+    let .Some(keys) = t.peer_v4.remove(peer_ip) else {
+        return []
+    }
     let removed_prefixes: Vec<Prefix> = []
     let empty_keys: Vec<u64> = []
-    let n: u64 = t.entries.len()
-    for idx in 0u64..n {
+    for key in keys {
+        let .Some(idx) = t.entries.index_of_opt(key) else {
+            continue
+        }
         t.entries.with_value_mut(idx) { mut ps =>
             let removed_prefix: Option<Prefix> = .None
             let i: u64 = 0u64
@@ -444,15 +477,19 @@ pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
             if removed_prefix is .Some(pfx) {
                 if ps.is_empty() {
                     removed_prefixes.push(pfx)
-                    empty_keys.push(pfx.to_key())
-                } else {
+                    empty_keys.push(key)
+                } else if ps.len() > 1u64 {
                     sort_paths(mut ps)
                 }
             }
         }
     }
-    for key in empty_keys {
-        let _ = t.entries.remove(key)
+    if empty_keys.len() == t.entries.len() {
+        t.entries = Map.new()
+    } else {
+        for key in empty_keys {
+            let _ = t.entries.remove(key)
+        }
     }
     removed_prefixes
 }
@@ -761,6 +798,7 @@ pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
     let peer_ip: u32 = path.peer_ip
     let .Some(idx) = t.v6_entries.index_of_opt(key) else {
         t.v6_entries.insert(key, [move path])
+        record_peer_v6(mut t.peer_v6, peer_ip, key)
         return true
     }
 
@@ -778,6 +816,10 @@ pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
                 }
             }
         }
+    }
+
+    if existing_pos is .None {
+        record_peer_v6(mut t.peer_v6, peer_ip, key)
     }
 
     let prev_best_clone: Option<Ipv6Path> = if had_entries && prev_best_peer == peer_ip {
@@ -846,10 +888,17 @@ pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip:
 }
 
 /// Withdraw all IPv6 unicast paths learned from `peer_ip`.
+/// Runs in O(peer's routes) via the `peer_v6` reverse index.
 pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefix> {
+    let .Some(keys) = t.peer_v6.remove(peer_ip) else {
+        return []
+    }
     let removed_prefixes: Vec<Ipv6Prefix> = []
-    let n: u64 = t.v6_entries.len()
-    for idx in 0u64..n {
+    let empty_keys: Vec<Ipv6Prefix> = []
+    for key in keys {
+        let .Some(idx) = t.v6_entries.index_of_opt(key) else {
+            continue
+        }
         t.v6_entries.with_value_mut(idx) { mut ps =>
             let removed_prefix: Option<Ipv6Prefix> = .None
             let i: u64 = 0u64
@@ -864,14 +913,19 @@ pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefi
             if removed_prefix is .Some(pfx) {
                 if ps.is_empty() {
                     removed_prefixes.push(pfx)
-                } else {
+                    empty_keys.push(key)
+                } else if ps.len() > 1u64 {
                     sort_v6_paths(mut ps)
                 }
             }
         }
     }
-    for pfx in removed_prefixes {
-        let _ = t.v6_entries.remove(pfx)
+    if empty_keys.len() == t.v6_entries.len() {
+        t.v6_entries = Map.new()
+    } else {
+        for pfx in empty_keys {
+            let _ = t.v6_entries.remove(pfx)
+        }
     }
     removed_prefixes
 }

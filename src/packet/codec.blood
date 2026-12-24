@@ -661,108 +661,117 @@ fn decode_ipv6_prefix(mut r: std.bytes.Reader) -> Ipv6Prefix fails { DecodeError
     Ipv6Prefix { addr: mask_ipv6(Ipv6Addr { hi, lo }, plen), len: plen }
 }
 
-fn push_attr_framed(flags: u8, code: u8, payload: [u8], mut out: std.bytes.Bytes) {
-    if payload.len() > 255u64 {
+fn push_attr_header(flags: u8, code: u8, payload_len: u64, mut out: std.bytes.Bytes) {
+    if payload_len > 255u64 {
         out.push_byte(flags | ATTR_FLAG_EXTENDED)
         out.push_byte(code)
-        out.push_u16_be(payload.len().to_u16())
+        out.push_u16_be(payload_len.to_u16())
     } else {
         out.push_byte(flags & (0xffu8 ^ ATTR_FLAG_EXTENDED))
         out.push_byte(code)
-        out.push_byte(payload.len().to_u8())
+        out.push_byte(payload_len.to_u8())
     }
-    out.push_bytes(payload)
+}
+
+fn ipv6_prefix_wire_len(p: Ipv6Prefix) -> u64 {
+    1u64 + (p.len.to_u64() + 7u64) / 8u64
 }
 
 fn encode_attr(attr: PathAttr, four_byte_as: bool, mut out: std.bytes.Bytes) {
     match attr {
         .Origin(o) => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
-            p.push_byte(o.rank())
-            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_ORIGIN, p.view_of(), mut out)
+            push_attr_header(ATTR_FLAG_TRANSITIVE, ATTR_ORIGIN, 1u64, mut out)
+            out.push_byte(o.rank())
         },
         .AsPath(segs) => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            let as_width: u64 = if four_byte_as { 4u64 } else { 2u64 }
+            let payload_len: u64 = 0u64
+            for seg in segs {
+                let count: u64 = seg.asns.len()
+                if count <= 255u64 {
+                    payload_len += 2u64 + count * as_width
+                }
+            }
+            push_attr_header(ATTR_FLAG_TRANSITIVE, ATTR_AS_PATH, payload_len, mut out)
             for seg in segs {
                 let seg_type: u8 = if seg.is_set { AS_SET } else { AS_SEQUENCE }
                 let count: u64 = seg.asns.len()
                 if count > 255u64 {
                     continue
                 }
-                p.push_byte(seg_type)
-                p.push_byte(count.to_u8())
+                out.push_byte(seg_type)
+                out.push_byte(count.to_u8())
                 for asn in seg.asns {
                     if four_byte_as {
-                        p.push_u32_be(asn)
+                        out.push_u32_be(asn)
                     } else {
                         let wire_as: u16 = if asn > 65535u32 { AS_TRANS } else { asn.to_u16() }
-                        p.push_u16_be(wire_as)
+                        out.push_u16_be(wire_as)
                     }
                 }
             }
-            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_AS_PATH, p.view_of(), mut out)
         },
         .NextHop(ip) => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
-            p.push_u32_be(ip)
-            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_NEXT_HOP, p.view_of(), mut out)
+            push_attr_header(ATTR_FLAG_TRANSITIVE, ATTR_NEXT_HOP, 4u64, mut out)
+            out.push_u32_be(ip)
         },
         .Med(med) => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
-            p.push_u32_be(med)
-            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_MED, p.view_of(), mut out)
+            push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MED, 4u64, mut out)
+            out.push_u32_be(med)
         },
         .LocalPref(pref) => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
-            p.push_u32_be(pref)
-            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_LOCAL_PREF, p.view_of(), mut out)
+            push_attr_header(ATTR_FLAG_TRANSITIVE, ATTR_LOCAL_PREF, 4u64, mut out)
+            out.push_u32_be(pref)
         },
         .AtomicAggregate => {
-            let empty: [u8; 0] = b""
-            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_ATOMIC_AGGREGATE, empty, mut out)
+            push_attr_header(ATTR_FLAG_TRANSITIVE, ATTR_ATOMIC_AGGREGATE, 0u64, mut out)
         },
         .Communities(comms) => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(comms.len() * 4u64)
+            push_attr_header(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_COMMUNITIES, comms.len() * 4u64, mut out)
             for c in comms {
-                p.push_u32_be(c)
+                out.push_u32_be(c)
             }
-            push_attr_framed(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_COMMUNITIES, p.view_of(), mut out)
         },
         .OriginatorId(id) => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
-            p.push_u32_be(id)
-            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_ORIGINATOR_ID, p.view_of(), mut out)
+            push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_ORIGINATOR_ID, 4u64, mut out)
+            out.push_u32_be(id)
         },
         .ClusterList(ids) => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ids.len() * 4u64)
+            push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_CLUSTER_LIST, ids.len() * 4u64, mut out)
             for id in ids {
-                p.push_u32_be(id)
+                out.push_u32_be(id)
             }
-            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_CLUSTER_LIST, p.view_of(), mut out)
         },
         .MpReachNlri { afi, safi, next_hop, nlri } => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.new()
-            p.push_u16_be(afi)
-            p.push_byte(safi)
-            p.push_byte(next_hop.len().to_u8())
-            p.push_bytes(next_hop.view_of())
-            p.push_byte(0u8) // reserved
+            let payload_len: u64 = 5u64 + next_hop.len()
             for pfx in nlri {
-                push_ipv6_prefix(pfx, mut p)
+                payload_len += ipv6_prefix_wire_len(pfx)
             }
-            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, p.view_of(), mut out)
+            push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, payload_len, mut out)
+            out.push_u16_be(afi)
+            out.push_byte(safi)
+            out.push_byte(next_hop.len().to_u8())
+            out.push_bytes(next_hop.view_of())
+            out.push_byte(0u8) // reserved
+            for pfx in nlri {
+                push_ipv6_prefix(pfx, mut out)
+            }
         },
         .MpUnreachNlri { afi, safi, withdrawn } => {
-            let p: std.bytes.Bytes = std.bytes.Bytes.new()
-            p.push_u16_be(afi)
-            p.push_byte(safi)
+            let payload_len: u64 = 3u64
             for pfx in withdrawn {
-                push_ipv6_prefix(pfx, mut p)
+                payload_len += ipv6_prefix_wire_len(pfx)
             }
-            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_MP_UNREACH_NLRI, p.view_of(), mut out)
+            push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MP_UNREACH_NLRI, payload_len, mut out)
+            out.push_u16_be(afi)
+            out.push_byte(safi)
+            for pfx in withdrawn {
+                push_ipv6_prefix(pfx, mut out)
+            }
         },
         .Unknown { flags, code, data } => {
-            push_attr_framed(flags, code, data.view_of(), mut out)
+            push_attr_header(flags, code, data.len(), mut out)
+            out.push_bytes(data.view_of())
         },
     }
 }
@@ -796,10 +805,9 @@ fn encode_capability(cap: Capability, mut out: std.bytes.Bytes) {
 /// Encode a [[BgpMessage]] onto `out` as RFC 4271 wire bytes.
 pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.Bytes) {
     let start: u64 = out.len()
-    // 16-byte 0xFF marker
-    for _ in 0u64..16u64 {
-        out.push_byte(0xffu8)
-    }
+    // 16-byte 0xFF marker written as two 64-bit stores
+    out.push_u64_be(0xffffffffffffffffu64)
+    out.push_u64_be(0xffffffffffffffffu64)
     // Placeholder length (2 bytes)
     out.push_u16_be(0u16)
     match msg {
@@ -812,15 +820,22 @@ pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.By
             if open.capabilities.is_empty() {
                 out.push_byte(0u8)
             } else {
-                let caps_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                let caps_len: u64 = 0u64
                 for cap in open.capabilities {
-                    encode_capability(cap, mut caps_buf)
+                    caps_len += match cap {
+                        .MultiProtocol { .. } => 6u64,
+                        .RouteRefresh => 2u64,
+                        .FourOctetAs { .. } => 6u64,
+                        .Unknown { data, .. } => 2u64 + data.len(),
+                    }
                 }
-                let opt_len: u64 = 2u64 + caps_buf.len()
+                let opt_len: u64 = 2u64 + caps_len
                 out.push_byte(opt_len.to_u8())
                 out.push_byte(OPT_PARAM_CAPABILITY)
-                out.push_byte(caps_buf.len().to_u8())
-                out.push_bytes(caps_buf.view_of())
+                out.push_byte(caps_len.to_u8())
+                for cap in open.capabilities {
+                    encode_capability(cap, mut out)
+                }
             }
         },
         .Update(upd) => {

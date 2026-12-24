@@ -13,6 +13,8 @@
 
 BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://github.com/osrg/rustybgp). It compiles to a tiny native binary with no garbage collector and no `unsafe` code.
 
+Watch the 12-second launch trailer rendered and audio-scored in pure Blood → WebAssembly: [`docs/assets/bloodybgp-demo.mp4`](docs/assets/bloodybgp-demo.mp4) (source in [`tools/wasm-video/`](tools/wasm-video/)).
+
 ## Contents
 
 - [What it does](#what-it-does) — Core protocol, peering, and API features
@@ -195,38 +197,39 @@ All workloads run the median of 3 runs after warmup:
 
 | Workload | Ops | BloodyBGP | RustyBGP | Per-op (Blood / Rust) | Faster |
 |---|---:|---:|---:|---:|---|
-| **IPv4 UPDATE decode** (91 B) | 500,000 | **79.21 ms** (6.31M/s) | 179.92 ms (2.78M/s) | **158.4 ns** / 359.8 ns | **BloodyBGP (2.27×)** |
-| **IPv4 UPDATE encode** (91 B) | 500,000 | 77.54 ms (6.45M/s) | **65.70 ms** (7.61M/s) | 155.0 ns / **131.4 ns** | **RustyBGP (1.18×)** |
-| **IPv4 RIB insert** (10k × 2 peers) | 20,000 | **1.63 ms** (12.28M/s) | 2.96 ms (6.76M/s) | **81.4 ns** / 147.9 ns | **BloodyBGP (1.82×)** |
-| **IPv4 RIB withdraw** (2 peers) | 20,000 | 1.37 ms (14.60M/s) | **1.22 ms** (16.37M/s) | 68.4 ns / **61.1 ns** | **RustyBGP (1.12×)** |
+| **IPv4 UPDATE decode** (91 B) | 500,000 | **79.08 ms** (6.32M/s) | 179.48 ms (2.79M/s) | **158.1 ns** / 359.0 ns | **BloodyBGP (2.27×)** |
+| **IPv4 UPDATE encode** (91 B) | 500,000 | **32.97 ms** (15.17M/s) | 65.96 ms (7.58M/s) | **65.9 ns** / 131.9 ns | **BloodyBGP (2.00×)** |
+| **IPv4 RIB insert** (10k × 2 peers) | 20,000 | **1.72 ms** (11.65M/s) | 3.15 ms (6.35M/s) | **85.8 ns** / 157.4 ns | **BloodyBGP (1.83×)** |
+| **IPv4 RIB withdraw** (2 full peers) | 20,000 | 1.65 ms (12.11M/s) | **1.28 ms** (15.68M/s) | 82.5 ns / **63.8 ns** | **RustyBGP (1.29×)** |
 
 ### IPv6 MP-BGP codec & RIB
 
 | Workload | Ops | BloodyBGP | RustyBGP | Per-op (Blood / Rust) | Faster |
 |---|---:|---:|---:|---:|---|
-| **IPv6 UPDATE decode** (131 / 132 B) | 500,000 | **101.96 ms** (4.90M/s) | 252.72 ms (1.98M/s) | **203.9 ns** / 505.4 ns | **BloodyBGP (2.48×)** |
-| **IPv6 UPDATE encode** (131 / 132 B) | 500,000 | 96.13 ms (5.20M/s) | **74.69 ms** (6.69M/s) | 192.2 ns / **149.4 ns** | **RustyBGP (1.29×)** |
-| **IPv6 RIB insert** (10k × 2 peers) | 20,000 | **1.80 ms** (11.12M/s) | 3.33 ms (6.01M/s) | **89.8 ns** / 166.4 ns | **BloodyBGP (1.85×)** |
-| **IPv6 RIB withdraw** (2 peers) | 20,000 | 1.71 ms (11.72M/s) | **1.13 ms** (17.71M/s) | 85.3 ns / **56.5 ns** | **RustyBGP (1.51×)** |
+| **IPv6 UPDATE decode** (131 / 132 B) | 500,000 | **102.15 ms** (4.89M/s) | 251.31 ms (1.99M/s) | **204.2 ns** / 502.6 ns | **BloodyBGP (2.46×)** |
+| **IPv6 UPDATE encode** (131 / 132 B) | 500,000 | **37.02 ms** (13.51M/s) | 75.28 ms (6.64M/s) | **74.0 ns** / 150.6 ns | **BloodyBGP (2.03×)** |
+| **IPv6 RIB insert** (10k × 2 peers) | 20,000 | **1.92 ms** (10.43M/s) | 3.38 ms (5.92M/s) | **95.9 ns** / 168.9 ns | **BloodyBGP (1.76×)** |
+| **IPv6 RIB withdraw** (2 full peers) | 20,000 | 2.12 ms (9.43M/s) | **1.20 ms** (16.61M/s) | 106.0 ns / **60.2 ns** | **RustyBGP (1.76×)** |
 
 ### Policy-filtered RIB insert
 
 | Workload | Ops | BloodyBGP | RustyBGP | Per-op (Blood / Rust) | Faster |
 |---|---:|---:|---:|---:|---|
-| **Policy RIB insert** (11,808 kept) | 20,000 | **2.32 ms** (8.64M/s) | 5.66 ms (3.53M/s) | **115.7 ns** / 283.0 ns | **BloodyBGP (2.44×)** |
+| **Policy RIB insert** (11,808 kept) | 20,000 | **2.46 ms** (8.13M/s) | 5.54 ms (3.61M/s) | **123.0 ns** / 277.1 ns | **BloodyBGP (2.25×)** |
 
 ### Binary size & memory
 
 | Metric | BloodyBGP | RustyBGP | Lower |
 |---|---:|---:|---|
-| **Release binary size** | **245 KB** | 2.07 MB | **BloodyBGP (8.65×)** |
-| **Peak RSS** (`/usr/bin/time -l`) | **21.59 MB** | 27.28 MB | **BloodyBGP (1.26×)** |
+| **Release binary size** | **261 KB** | 2.07 MB | **BloodyBGP (8.12×)** |
+| **Peak RSS** (`/usr/bin/time -l`) | **22.39 MB** | 26.83 MB | **BloodyBGP (1.20×)** |
 
 ### What's behind the numbers
 
-- **Why decode is 2.27–2.48× faster:** BloodyBGP tracks duplicate attributes with a **zero-alloc `u64` bitmask** (codes `< 64`) and canonical flag checks. RustyBGP allocates an `FnvHashSet`, sorts/deduplicates `PathAttributes`, and wraps them in `Arc`.
-- **Why policy RIB insert is 2.44× faster (and 8.65× smaller binary):** BloodyBGP pre-compiles policies into flat integer/bitmask conditions and mutates `Path` fields directly with zero regex dependencies. RustyBGP links the `regex` crate (lifting its benchmark binary from `631 KB` to `2.07 MB`) and formats/matches communities with regexes alongside `IpLookupTable` prefix lookups.
-- **Why RustyBGP wins encode & peer-drop withdraw:** RustyBGP's sequential encoding avoids Blood's always-on `--release` checked integer overflow, and its per-peer indexed structures let peer-wide drops avoid scanning every prefix bucket in the table.
+- **Why decode is 2.27–2.46× faster:** BloodyBGP tracks duplicate attributes with a **zero-alloc `u64` bitmask** (codes `< 64`) and canonical flag checks. RustyBGP allocates an `FnvHashSet`, sorts/deduplicates `PathAttributes`, and wraps them in `Arc`.
+- **Why encode is 2.00–2.03× faster:** BloodyBGP writes attribute headers and payloads **directly into the output buffer** with zero temporary `Bytes` allocations (2.35–2.60× faster than the earlier buffered encoder), and writes the 16-byte marker as two `u64` stores.
+- **Why policy RIB insert is 2.25× faster (and 8.12× smaller binary):** BloodyBGP pre-compiles policies into flat integer/bitmask conditions and mutates `Path` fields directly with zero regex dependencies. RustyBGP links the `regex` crate (lifting its benchmark binary from `631 KB` to `2.07 MB`) and formats/matches communities with regexes alongside `IpLookupTable` prefix lookups.
+- **Why RustyBGP still wins full-table peer-drop withdraw:** BloodyBGP's per-peer reverse index (`peer_v4` / `peer_v6`) makes dropping a small peer in a large RIB **O(peer's routes)** instead of scanning every prefix bucket. In this benchmark where both peers hold 100% of the table, the extra per-key map lookups make full-table drops slightly slower than RustyBGP's direct removal.
 
 ## Project layout
 
@@ -234,7 +237,10 @@ All workloads run the median of 3 runs after warmup:
 bloodybgp/
 ├── package.blood              # Manifest, entry point, and capability grants
 ├── package.lock               # Locked dependency versions
-├── docs/assets/bloodybgp.svg  # Logo
+├── docs/assets/
+│   ├── bloodybgp.svg          # Logo
+│   └── bloodybgp-demo.mp4     # Launch trailer (rendered in Blood WASM)
+├── tools/wasm-video/          # Blood → WebAssembly video + audio renderer
 └── src/
     ├── main.blood             # Entrypoint and env config
     ├── packet/codec.blood     # RFC 4271 wire codec, CIDR & 4-byte ASN helpers
