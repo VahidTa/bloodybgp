@@ -51,6 +51,12 @@ fn push_other_attrs(other: Option<Box<Vec<PathAttr>>>, to_ibgp: bool, mut attrs:
     }
 }
 
+/// Split horizon, reflection rules (RFC 4456) and well-known communities.
+fn path_may_go(from_ip: u32, is_ibgp: bool, is_local: bool, from_rr_client: bool, communities: Vec<u32>, peer_ip: u32, peer_is_ibgp: bool, peer_is_rr_client: bool) -> bool {
+    from_ip != peer_ip && !blocks_advertisement(communities, peer_is_ibgp)
+        && !(is_ibgp && !is_local && peer_is_ibgp && !from_rr_client && !peer_is_rr_client)
+}
+
 /// `path` as `peer_ip` is meant to see it, or `None` if split horizon, reflection rules (RFC 4456), a
 /// well-known community, or export policy keeps it back.
 pub fn export_v4_path(
@@ -59,34 +65,15 @@ pub fn export_v4_path(
     peer_ip: u32,
     peer_is_ibgp: bool,
     peer_is_rr_client: bool,
-    path: Path,
+    move path: Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<Path> {
-    if path.peer_ip == peer_ip || blocks_advertisement(path.communities, peer_is_ibgp) {
+    if !path_may_go(path.peer_ip, path.is_ibgp, path.is_local, path.from_rr_client, path.communities, peer_ip, peer_is_ibgp, peer_is_rr_client)
+        || !v4_path_as_sent(local_as, local_ip, peer_ip, peer_is_ibgp, export_policy, mut path)
+    {
         return .None
     }
-    if path.is_ibgp && !path.is_local && peer_is_ibgp && !path.from_rr_client && !peer_is_rr_client {
-        return .None
-    }
-    let w: Path = path.clone()
-    if !peer_is_ibgp && !path.is_local {
-        // RFC 4271 §5.1.4: a MED from one neighboring AS stays out of others. Policy may set a new one.
-        w.med = .None
-    }
-    if uses_self_next_hop(path.is_local, path.next_hop == 0u32, peer_is_ibgp) {
-        w.next_hop = local_ip
-    }
-    if export_policy is .Some(chain) {
-        let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut w, peer_ip)
-        if disp is .Reject {
-            return .None
-        }
-    }
-    if !peer_is_ibgp {
-        w.as_path = prepend_as_path(w.as_path, local_as)
-        drop_non_transitive(mut w.ext_communities)
-    }
-    .Some(w)
+    .Some(path)
 }
 
 /// IPv6 counterpart of [[export_v4_path]]. Without a known `local_v6` the next hop is left alone.
@@ -96,20 +83,44 @@ pub fn export_v6_path(
     peer_ip: u32,
     peer_is_ibgp: bool,
     peer_is_rr_client: bool,
-    path: Ipv6Path,
+    move path: Ipv6Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<Ipv6Path> {
-    if !v6_path_may_go(peer_ip, peer_is_ibgp, peer_is_rr_client, path) {
+    if !path_may_go(path.peer_ip, path.is_ibgp, path.is_local, path.from_rr_client, path.communities, peer_ip, peer_is_ibgp, peer_is_rr_client)
+        || !v6_path_as_sent(local_as, local_v6, peer_ip, peer_is_ibgp, export_policy, mut path)
+    {
         return .None
     }
-    let w: Ipv6Path = path.clone()
-    if v6_path_as_sent(local_as, local_v6, peer_ip, peer_is_ibgp, export_policy, mut w) { .Some(w) } else { .None }
+    .Some(path)
 }
 
-/// Split horizon, reflection rules (RFC 4456) and well-known communities.
-fn v6_path_may_go(peer_ip: u32, peer_is_ibgp: bool, peer_is_rr_client: bool, path: Ipv6Path) -> bool {
-    path.peer_ip != peer_ip && !blocks_advertisement(path.communities, peer_is_ibgp)
-        && !(path.is_ibgp && !path.is_local && peer_is_ibgp && !path.from_rr_client && !peer_is_rr_client)
+/// Change `w` into what the peer gets. Returns `false` if export policy keeps it back.
+fn v4_path_as_sent(
+    local_as: u32,
+    local_ip: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    export_policy: Option<CompiledPolicyChain>,
+    mut w: Path,
+) -> bool {
+    if !peer_is_ibgp && !w.is_local {
+        // RFC 4271 §5.1.4: a MED from one neighboring AS stays out of others. Policy may set a new one.
+        w.med = .None
+    }
+    if uses_self_next_hop(w.is_local, w.next_hop == 0u32, peer_is_ibgp) {
+        w.next_hop = local_ip
+    }
+    if export_policy is .Some(chain) {
+        let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut w, peer_ip)
+        if disp is .Reject {
+            return false
+        }
+    }
+    if !peer_is_ibgp {
+        prepend_own_as(mut w.as_path, local_as)
+        drop_non_transitive(mut w.ext_communities)
+    }
+    true
 }
 
 /// Change `w` into what the peer gets. Returns `false` if export policy keeps it back.
@@ -122,6 +133,7 @@ fn v6_path_as_sent(
     mut w: Ipv6Path,
 ) -> bool {
     if !peer_is_ibgp && !w.is_local {
+        // RFC 4271 §5.1.4: a MED from one neighboring AS stays out of others. Policy may set a new one.
         w.med = .None
     }
     if local_v6 is .Some(own) && uses_self_next_hop(w.is_local, w.next_hop == V6_UNSPECIFIED, peer_is_ibgp) {

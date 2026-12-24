@@ -53,7 +53,7 @@ fn DaemonState.drop_routes_without_policy(mut d: DaemonState) {
     for i in 0u64..d.peers.len() {
         if d.import_blocked_by_rfc8212(i) {
             let ip: u32 = d.peers[i].config.peer_ip
-            d.broadcast_v4_delta(d.rib.withdraw_peer_delta(ip))
+            d.broadcast_v4_changes(d.rib.withdraw_peer_changes(ip))
             d.broadcast_v6_changes(d.rib.withdraw_v6_peer_changes(ip))
             d.drop_family_routes(ip)
         }

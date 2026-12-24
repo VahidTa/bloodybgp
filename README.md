@@ -35,9 +35,9 @@ BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://git
 - **[API security](docs/api-security.md)** — one token protects both APIs, and the daemon refuses to open either on a non-loopback address without one. gRPC can use TLS.
 - **[Monitoring](docs/monitoring.md)** — Prometheus metrics and BMP (RFC 7854) to any number of collectors.
 - **[Declarative config](docs/configuration.md)** — one JSON file, validated as a whole and reloaded without dropping unchanged sessions.
-- **Tested** — 290 tests, plus live runs against GoBGP 3.12 and 4.12 for sessions, TCP MD5, TTL security, Graceful Restart, kernel routes and labelled VRF traffic.
+- **Tested** — 292 tests, plus live runs against GoBGP 3.12 and 4.12 for sessions, TCP MD5, TTL security, Graceful Restart, kernel routes and labelled VRF traffic.
 
-See [RFC support](docs/rfc-support.md) for the full list and for the deliberate differences from GoBGP and RustyBGP.
+See [Supported RFCs](docs/supported-rfcs.md) for the full list, and [RFC differences](docs/rfc-support.md) for what is missing and where it deliberately differs from GoBGP and RustyBGP.
 
 ## Quick start
 
@@ -118,25 +118,25 @@ Each program discards a warmup pass, then takes its median pass (3 for the codec
 
 | Workload | BloodyBGP | RustyBGP | GoBGP | vs RustyBGP | vs GoBGP |
 |---|---:|---:|---:|---|---|
-| **IPv4 UPDATE decode** | **160** | 286 | 1,069 | 1.8× faster | 6.7× faster |
-| **IPv4 UPDATE encode** | **63** | 118 | 760 | 1.9× faster | 12.1× faster |
-| **IPv6 UPDATE decode** | **192** | 425 | 1,302 | 2.2× faster | 6.8× faster |
-| **IPv6 UPDATE encode** | **62** | 133 | 854 | 2.1× faster | 13.8× faster |
+| **IPv4 UPDATE decode** | **161** | 285 | 1,074 | 1.8× faster | 6.7× faster |
+| **IPv4 UPDATE encode** | **64** | 118 | 755 | 1.9× faster | 11.9× faster |
+| **IPv6 UPDATE decode** | **193** | 428 | 1,308 | 2.2× faster | 6.8× faster |
+| **IPv6 UPDATE encode** | **63** | 133 | 859 | 2.1× faster | 13.7× faster |
 
 ### RIB & policy
 
 | Workload | BloodyBGP | RustyBGP | GoBGP | vs RustyBGP | vs GoBGP |
 |---|---:|---:|---:|---|---|
-| **Wire to table** (IPv4) | **452** | 514 | 2,759 | 1.1× faster | 6.1× faster |
-| **IPv4 insert** | **72** | 176 | 727 | 2.4× faster | 10.1× faster |
-| **IPv6 insert** | **50** | 195 | 741 | 3.9× faster | 14.7× faster |
-| **IPv4 policy insert** | **65** | 326 | 933 | 5.0× faster | 14.4× faster |
-| **IPv4 withdraw**, unique attributes | **137** | 146 | 860 | 1.1× faster | 6.3× faster |
-| **IPv4 withdraw**, shared attributes | 137 | **82** | — | 1.7× slower | — |
-| **IPv6 withdraw** | **54** | 144 | 930 | 2.7× faster | 17.4× faster |
-| **IPv6 withdraw**, shared attributes | **54** | 81 | — | 1.5× faster | — |
+| **Wire to table** (IPv4) | **377** | 514 | 2,836 | 1.4× faster | 7.5× faster |
+| **IPv4 insert** | **58** | 177 | 720 | 3.0× faster | 12.4× faster |
+| **IPv6 insert** | **63** | 194 | 750 | 3.1× faster | 12.0× faster |
+| **IPv4 policy insert** | **64** | 326 | 950 | 5.1× faster | 14.9× faster |
+| **IPv4 withdraw**, unique attributes | **52** | 144 | 894 | 2.8× faster | 17.1× faster |
+| **IPv4 withdraw**, shared attributes | **52** | 82 | — | 1.6× faster | — |
+| **IPv6 withdraw** | **53** | 141 | 937 | 2.7× faster | 17.8× faster |
+| **IPv6 withdraw**, shared attributes | **53** | 80 | — | 1.5× faster | — |
 
-"Shared attributes" means all of a peer's routes point at one attribute set, which RustyBGP stores once. BloodyBGP does the same for IPv6 routes that arrive in one `UPDATE`; for IPv4 it keeps a copy per route, so it is slower there. GoBGP was not measured with shared attributes.
+"Shared attributes" means all of a peer's routes point at one attribute set, which RustyBGP stores once. BloodyBGP does the same for the routes that arrive in one `UPDATE`. Its figures here are for routes with separate attributes in both rows; with 50 routes per `UPDATE`, IPv4 withdraw takes 8 ns. GoBGP was not measured with shared attributes.
 
 ### IPv6 with larger tables
 
@@ -144,16 +144,16 @@ A second set of programs, in nanoseconds **per route**, two peers unless stated,
 
 | Workload | BloodyBGP | RustyBGP | GoBGP | vs RustyBGP | vs GoBGP |
 |---|---:|---:|---:|---|---|
-| Export 10,000 routes to an eBGP peer | **225** | 347 | 1,983 | 1.5× faster | 8.8× faster |
-| Replace 10,000 best paths | **118** | 286 | 664 | 2.4× faster | 5.6× faster |
-| Wire to table, 100,000 routes, 1 per `UPDATE` | **426** | 836 | 2,799 | 2.0× faster | 6.6× faster |
-| Wire to table, 100,000 routes, 50 per `UPDATE` | **75** | 451 | 835 | 6.0× faster | 11.1× faster |
-| Insert 100,000 routes | **96** | 457 | 512 | 4.8× faster | 5.3× faster |
-| Export 100,000 routes to an eBGP peer | **237** | 554 | 2,181 | 2.3× faster | 9.2× faster |
-| Remove a peer with 100,000 routes | **74** | 492 | 593 | 6.7× faster | 8.0× faster |
-| Insert 10,000 prefixes from 8 peers | **102** | 318 | 721 | 3.1× faster | 7.1× faster |
+| Export 10,000 routes to an eBGP peer | **229** | 351 | 2,020 | 1.5× faster | 8.8× faster |
+| Replace 10,000 best paths | **112** | 294 | 662 | 2.6× faster | 5.9× faster |
+| Wire to table, 100,000 routes, 1 per `UPDATE` | **422** | 837 | 2,803 | 2.0× faster | 6.6× faster |
+| Wire to table, 100,000 routes, 50 per `UPDATE` | **73** | 452 | 838 | 6.2× faster | 11.5× faster |
+| Insert 100,000 routes | **90** | 449 | 506 | 5.0× faster | 5.6× faster |
+| Export 100,000 routes to an eBGP peer | **242** | 553 | 2,187 | 2.3× faster | 9.0× faster |
+| Remove a peer with 100,000 routes | **73** | 490 | 508 | 6.7× faster | 7.0× faster |
+| Insert 10,000 prefixes from 8 peers | **98** | 318 | 694 | 3.3× faster | 7.1× faster |
 
-"Remove a peer" here and "IPv6 withdraw" above are averages over removing both peers. BloodyBGP clears the IPv6 table in one step when the last peer goes, so removing just one of them can cost up to twice the figure shown. GoBGP is timed removing a peer's routes one at a time. RustyBGP's export rules are copied into its program, because its daemon does not build on macOS.
+"Remove a peer" here and "withdraw" above are averages over removing both peers, and BloodyBGP clears the table in one step when the last peer goes. Removing just one of two IPv4 peers takes 54 ns per route with separate attributes, or 14 ns with 50 routes per `UPDATE`. GoBGP is timed removing a peer's routes one at a time. RustyBGP's export rules are copied into its program, because its daemon does not build on macOS.
 
 ### Binary size
 
@@ -168,9 +168,9 @@ These are the benchmark programs, not the daemons. The full `bloodybgp` release 
 - **Decode:** BloodyBGP tracks duplicate attributes with a zero-alloc `u64` bitmask (codes `< 64`). RustyBGP allocates an `FnvHashSet` per `UPDATE`.
 - **Encode:** BloodyBGP writes attribute headers and payloads directly into the output buffer, with no temporary allocations.
 - **Policy:** BloodyBGP compiles policies into flat integer conditions and edits `Path` fields in place. RustyBGP matches communities with regular expressions.
-- **IPv6 table:** Attributes are stored once per `UPDATE`, and a route is a small fixed-size record that is ranked without following pointers. The routes of a peer form a list, so losing a peer never scans the table.
-- **IPv4 withdraw:** Bulk drops use a sequential bucket scan, and sparse drops use a per-peer reverse index. Moving IPv4 to the same storage as IPv6 is the clearest next improvement.
-- **Wire to table:** For IPv4, the lead over RustyBGP shrinks to about 14% once decode, validation, attribute copies, and insert are measured together, so the individual steps overstate the real-world difference.
+- **Route table:** IPv4 and IPv6 use the same storage. Attributes are stored once per `UPDATE`, and a route is a small fixed-size record that is ranked without following pointers. The routes of a peer form a list, so losing a peer never scans the table.
+- **Memory:** the whole daemon uses about 70 MB with 200,000 IPv4 routes on Linux when they arrive 900 per `UPDATE`. Routes with separate attributes need more.
+- **Wire to table:** The lead over RustyBGP for IPv4 is about 36% once decode, validation, attribute copies, and insert are measured together, so the individual steps overstate the real-world difference.
 
 ## Known limitations
 
@@ -179,7 +179,7 @@ These are the benchmark programs, not the daemons. The full `bloodybgp` release 
 - **No TLS client certificates.** The gRPC API accepts only a token as login.
 - **TCP MD5 and TTL security work on Linux only**, and TCP-AO is not supported.
 - **Rejected routes are not stored.** A new import policy asks the peer for its routes again; a peer without Route Refresh needs a session reset.
-- **Large tables:** each prefix is sent in its own `UPDATE`, and `max_prefixes` checks slow down as the RIB grows.
+- **Large tables:** each prefix is sent in its own `UPDATE`.
 
 [Performance and limits](docs/limits.md) has the full list.
 
@@ -215,7 +215,7 @@ bloodybgp/
     ├── kernel/netlink.blood   # Linux rtnetlink messages
     ├── table/
     │   ├── rib.blood          # Dual-stack Adj-RIB-In / Loc-RIB & best-path selection
-    │   ├── v6_table.blood     # Storage of the IPv6 routes, with shared attributes
+    │   ├── unicast_table.blood # Storage of the IPv4 and IPv6 routes, with shared attributes
     │   ├── next_hop.blood     # Which next hops can be reached
     │   ├── vrf.blood          # Route targets, route distinguishers and labels
     │   ├── family_rib.blood   # RIB for the non-unicast families

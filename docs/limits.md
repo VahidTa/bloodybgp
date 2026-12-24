@@ -6,20 +6,22 @@ The tables compare BloodyBGP with RustyBGP (`3492572`) and GoBGP (3.12.0) on an 
 
 | Operation | BloodyBGP | RustyBGP | GoBGP |
 |---|---:|---:|---:|
-| Decode an IPv4 UPDATE message | 160 | 286 | 1069 |
-| Encode an IPv4 UPDATE message | 63 | 118 | 760 |
-| Decode an IPv6 UPDATE message | 192 | 425 | 1302 |
-| Encode an IPv6 UPDATE message | 62 | 133 | 854 |
-| Decode an UPDATE message and add its route | 452 | 514 | 2759 |
-| Add an IPv4 route | 72 | 176 | 727 |
-| Add an IPv6 route | 50 | 195 | 741 |
-| Add an IPv4 route with a policy | 65 | 326 | 933 |
-| Remove an IPv4 route | 137 | 146 | 860 |
-| Remove an IPv6 route | 54 | 144 | 930 |
+| Decode an IPv4 UPDATE message | 161 | 285 | 1074 |
+| Encode an IPv4 UPDATE message | 64 | 118 | 755 |
+| Decode an IPv6 UPDATE message | 193 | 428 | 1308 |
+| Encode an IPv6 UPDATE message | 63 | 133 | 859 |
+| Decode an UPDATE message and add its route | 377 | 514 | 2836 |
+| Add an IPv4 route | 58 | 177 | 720 |
+| Add an IPv6 route | 63 | 194 | 750 |
+| Add an IPv4 route with a policy | 64 | 326 | 950 |
+| Remove an IPv4 route | 52 | 144 | 894 |
+| Remove an IPv6 route | 53 | 141 | 937 |
 
-RustyBGP removes IPv4 routes in 82 nanoseconds if all routes of a peer have the same attributes. It keeps such attributes only one time. BloodyBGP does this only for IPv6 routes. For IPv4, it keeps a copy for each route.
+RustyBGP removes routes in approximately 81 nanoseconds if all routes of a peer have the same attributes. It keeps such attributes only one time. BloodyBGP does the same for the routes of one UPDATE message, and then removes a route in approximately 8 nanoseconds.
 
-The value for "Remove an IPv6 route" is the average for two peers. BloodyBGP removes the routes of the last peer in one step. If you remove only one of the peers, the time can be two times as long.
+The values for "Remove" are the average for two peers. BloodyBGP removes the routes of the last peer in one step. If you remove only one of two IPv4 peers, the time for each route is approximately 54 nanoseconds. With 50 routes in each UPDATE message, it is approximately 14 nanoseconds.
+
+On Linux, the daemon uses approximately 70 MB of memory for 200,000 IPv4 routes, if each UPDATE message has 900 routes. Routes with different attributes use more memory.
 
 > **Note:** These tests measure the libraries, not daemons with peers. Results on your computer can be different.
 
@@ -50,7 +52,6 @@ The value for "Remove an IPv6 route" is the average for two peers. BloodyBGP rem
 ### Large tables
 
 - BloodyBGP sends each prefix in a different UPDATE message.
-- `max_prefixes` makes the daemon slower when the number of routes increases.
 
 ### Software
 

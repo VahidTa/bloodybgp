@@ -22,15 +22,6 @@ struct RankKey {
     path_id: u32,
 }
 
-fn rank_key_v4(p: Path) -> RankKey {
-    RankKey {
-        unusable: p.nh_unusable, local_pref: p.local_pref, as_len: as_path_len(p.as_path), origin: p.origin.rank(),
-        neighbor_as: first_as(p.as_path), med: p.med ?? 0u32, is_ibgp: p.is_ibgp,
-        router_id: p.originator_id ?? p.peer_bgp_id, cluster_len: p.cluster_list.len(),
-        peer_ip: p.peer_ip, path_id: p.path_id,
-    }
-}
-
 /// Everything before MED: a reachable next hop, LOCAL_PREF, AS_PATH length, ORIGIN.
 fn rank_before_med(a: RankKey, b: RankKey) -> Ordering {
     if a.unusable != b.unusable { return if b.unusable { Ordering.Less } else { Ordering.Greater } }
@@ -98,21 +89,4 @@ fn rank_order(keys: Vec<RankKey>) -> Vec<u64> {
         start = end
     }
     out
-}
-
-/// Where the route that belongs at `at` is now, after `at` swaps have already been made.
-fn rank_source(order: Vec<u64>, at: u64) -> u64 {
-    let src: u64 = order[at]
-    while src < at { src = order[src] }
-    src
-}
-
-fn rank_v4_paths(mut paths: Vec<Path>) {
-    let keys: Vec<RankKey> = Vec.with_capacity<RankKey>(paths.len())
-    for p in paths { keys.push(rank_key_v4(p)) }
-    let order: Vec<u64> = rank_order(keys)
-    for at in 0u64..order.len() {
-        let src: u64 = rank_source(order, at)
-        if src != at { std.Vec.swap(mut paths, at, src) }
-    }
 }

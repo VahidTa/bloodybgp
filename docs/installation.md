@@ -64,7 +64,15 @@ TCP MD5 passwords, TTL security, and [system routes](system-routes.md) operate o
    blood build --release bldctl.main -o bldctl
    ```
 
-The two programs are now in the current folder.
+The two programs are now in the current folder. To start them from this folder, write `./` before the name.
+
+## Install the programs
+
+This procedure is optional. It lets you start the programs from all folders, without `./`:
+
+```sh
+sudo install -m 755 bloodybgp bldctl /usr/local/bin/
+```
 
 ## Start the daemon
 

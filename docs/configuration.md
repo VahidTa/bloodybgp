@@ -10,6 +10,9 @@ The configuration file is a JSON file. Give its path when you start the daemon:
 ./bloodybgp --config /etc/bloodybgp/config.json
 ```
 
+- `./` tells the shell that the program is in the current folder. If you [installed the programs](installation.md#install-the-programs), write `bloodybgp` without `./`.
+- `/etc/bloodybgp/config.json` is an example. Use the path of your file.
+
 Every field has a default value, but a peer must have `peer_ip` and `remote_as`. The file [`examples/bloodybgp.json`](https://github.com/VahidTa/bloodybgp/blob/main/examples/bloodybgp.json) is a complete example.
 
 | Section | Contents |

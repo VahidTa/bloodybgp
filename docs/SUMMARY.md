@@ -28,7 +28,8 @@
 - [bldctl commands](bldctl.md)
 - [HTTP API](http-api.md)
 - [gRPC API](grpc-api.md)
-- [RFC support](rfc-support.md)
+- [Supported RFCs](supported-rfcs.md)
+- [RFC differences](rfc-support.md)
 - [Performance and limits](limits.md)
 
 # Development

@@ -73,27 +73,13 @@ pub fn RibTable.apply_next_hops(mut t: RibTable, results: Map<IpKey, bool>, touc
     let hit: NextHopImpact = NextHopImpact { best_v4: [], best_v6: [], moved_v4: [], moved_v6: [] }
     let changed: Map<IpKey, bool> = t.track.learn(results)
     if changed.is_empty() && touched.is_empty() { return hit }
-    for idx in 0u64..t.entries.len() {
-        t.entries.with_value_mut(idx) { mut ps =>
-            if ps.is_empty() { return }
-            let flipped: bool = false
-            let before: (bool, u32, u32) = (ps[0u64].nh_unusable, ps[0u64].peer_ip, ps[0u64].path_id)
-            for i in 0u64..ps.len() {
-                if ps[i].is_local { continue }
-                if changed.lookup(IpKey.v4(ps[i].next_hop)) is .Some(reachable) && ps[i].nh_unusable == reachable {
-                    ps[i].nh_unusable = !reachable
-                    flipped = true
-                }
-            }
-            if flipped { sort_paths(mut ps) }
-            if (ps[0u64].nh_unusable, ps[0u64].peer_ip, ps[0u64].path_id) != before {
-                hit.best_v4.push(ps[0u64].prefix)
-            } else if !ps[0u64].is_local && !ps[0u64].nh_unusable && touched.contains(IpKey.v4(ps[0u64].next_hop)) {
-                hit.moved_v4.push(ps[0u64].prefix)
-            }
-        }
-    }
-    let (best6, moved6): (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.update_v6_next_hops(
+    let (best4, moved4): (Vec<Prefix>, Vec<Prefix>) = t.v4.update_next_hops(
+        { ip => changed.lookup(IpKey.v4(ip)) },
+        { ip => touched.contains(IpKey.v4(ip)) },
+    )
+    hit.best_v4 = best4
+    hit.moved_v4 = moved4
+    let (best6, moved6): (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops(
         { ip => changed.lookup(IpKey.v6(ip).unmapped()) },
         { ip => touched.contains(IpKey.v6(ip).unmapped()) },
     )
@@ -106,10 +92,7 @@ pub fn RibTable.apply_next_hops(mut t: RibTable, results: Map<IpKey, bool>, touc
 /// Returns all next hops in the table when starting, and the routes that come back when stopping.
 pub fn RibTable.set_tracking(mut t: RibTable, on: bool) -> (Vec<IpKey>, NextHopImpact) {
     let all: Map<IpKey, bool> = Map.new()
-    t.entries.for_each { _k, ps =>
-        for p in ps { if !p.is_local { all.insert(IpKey.v4(p.next_hop), true) } }
-    }
-    for ip in t.v6_next_hops() { all.insert(IpKey.v6(ip).unmapped(), true) }
+    for ip in t.next_hops() { all.insert(ip, true) }
     let hit: NextHopImpact = t.apply_next_hops(all, Set.new<IpKey>())
     if !on { t.track = NextHopTracker.new() }
     t.track.on = on
@@ -169,10 +152,8 @@ fn NextHopTracker.keep(mut t: NextHopTracker, used: Set<IpKey>) {
 
 pub fn RibTable.next_hops(t: RibTable) -> Vec<IpKey> {
     let all: Set<IpKey> = Set.new<IpKey>()
-    t.entries.for_each { _k, ps =>
-        for p in ps { if !p.is_local { let _ = all.insert(IpKey.v4(p.next_hop)) } }
-    }
-    for ip in t.v6_next_hops() { let _ = all.insert(IpKey.v6(ip).unmapped()) }
+    for ip in t.v4.next_hops() { let _ = all.insert(IpKey.v4(ip)) }
+    for ip in t.v6.next_hops() { let _ = all.insert(IpKey.v6(ip).unmapped()) }
     all.items()
 }
 

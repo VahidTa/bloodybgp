@@ -63,12 +63,7 @@ fn push_stored_attrs(
 }
 
 fn DaemonState.stored_v4(d: DaemonState, p: Prefix, ip: u32, pid: u32) -> Option<Path> {
-    if d.rib.entries.get_view(p.to_key()) is .Some(ps) {
-        for i in 0u64..ps.len() {
-            if ps[i].peer_ip == ip && ps[i].path_id == pid { return .Some(ps[i].clone()) }
-        }
-    }
-    .None
+    d.rib.stored_v4_path(p, ip, pid)
 }
 
 fn DaemonState.stored_v6(d: DaemonState, p: Ipv6Prefix, ip: u32, pid: u32) -> Option<Ipv6Path> {

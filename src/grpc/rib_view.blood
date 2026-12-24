@@ -160,16 +160,14 @@ pub fn grpc_delete_all_routes(store: std.sync.Shared<std.sync.Mutex<DaemonState>
     let targets: Vec<GrpcNlri> = std.sync.Shared.with_mutex(store, { d =>
         let out: Vec<GrpcNlri> = []
         if v4 {
-            d.rib.entries.for_each { _k, ps =>
-                for p in ps {
-                    if p.is_local {
-                        out.push(.V4(p.prefix))
-                    }
+            d.rib.v4.for_each { p, r =>
+                if r.is_local {
+                    out.push(.V4(p))
                 }
             }
         }
         if v6 {
-            d.rib.for_each_v6_route { p, r =>
+            d.rib.v6.for_each { p, r =>
                 if r.is_local {
                     out.push(.V6(p))
                 }
@@ -244,12 +242,18 @@ fn grpc_compare_v6(a: Ipv6Prefix, b: Ipv6Prefix) -> std.Ordering {
     }
 }
 
+fn prefix_keys(prefixes: Vec<Prefix>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(prefixes.len())
+    for p in prefixes { out.push(p.to_key()) }
+    out
+}
+
 fn DaemonState.grpc_keys(d: DaemonState, table: GrpcTable, family: GrpcFamily) -> (Vec<u64>, Vec<Ipv6Prefix>) {
     match (table, family) {
-        (.Global, .V4) => (d.rib.entries.keys(), []),
-        (.Global, .V6) => ([], d.rib.v6_prefixes()),
-        (.AdjIn(ip), .V4) => (d.rib.peer_v4.lookup(ip) ?? [], []),
-        (.AdjIn(ip), .V6) => ([], d.rib.v6_peer_prefixes(ip)),
+        (.Global, .V4) => (prefix_keys(d.rib.v4.dests.keys()), []),
+        (.Global, .V6) => ([], d.rib.v6.dests.keys()),
+        (.AdjIn(ip), .V4) => (prefix_keys(d.rib.v4.prefixes_from(ip)), []),
+        (.AdjIn(ip), .V6) => ([], d.rib.v6.prefixes_from(ip)),
         (.AdjOut(ip), .V4) => match d.find_peer_index(ip) {
             .Some(i) => (d.peers[i].adj_rib_out_v4.keys(), []),
             .None => ([], []),
@@ -557,12 +561,11 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
     let out: Vec<GrpcRoute> = []
     match (table, nlri) {
         (.Global, .V4(p)) => {
-            if d.rib.entries.get_view(p.to_key()) is .Some(ps) {
-                for i in 0u64..ps.len() {
-                    let best: bool = i == 0u64 && !ps[i].nh_unusable
-                    if best || !best_only {
-                        out.push(grpc_route_from_v4(ps[i], best, have_roas))
-                    }
+            let ps: Vec<Path> = d.rib.stored_v4_paths(p, .None)
+            for i in 0u64..ps.len() {
+                let best: bool = i == 0u64 && !ps[i].nh_unusable
+                if best || !best_only {
+                    out.push(grpc_route_from_v4(ps[i], best, have_roas))
                 }
             }
         },
@@ -575,12 +578,8 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
             }
         },
         (.AdjIn(ip), .V4(p)) => {
-            if d.rib.entries.get_view(p.to_key()) is .Some(ps) {
-                for i in 0u64..ps.len() {
-                    if ps[i].peer_ip == ip {
-                        out.push(grpc_route_from_v4(ps[i], false, have_roas))
-                    }
-                }
+            for own in d.rib.stored_v4_paths(p, .Some(ip)) {
+                out.push(grpc_route_from_v4(own, false, have_roas))
             }
         },
         (.AdjIn(ip), .V6(p)) => {
@@ -770,17 +769,13 @@ pub fn grpc_get_table(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 dests = d.rib.v6_prefix_count()
                 paths = d.rib.v6_path_count()
             },
-            (.AdjIn(ip), .V4) => d.rib.entries.for_each { _k, ps =>
-                let n: u64 = 0u64
-                for p in ps {
-                    if p.peer_ip == ip { n += 1u64 }
-                }
-                paths += n
-                if n > 0u64 { dests += 1u64 }
+            (.AdjIn(ip), .V4) => {
+                dests = d.rib.v4.prefixes_from(ip).len()
+                paths = d.rib.v4.count_from(ip)
             },
             (.AdjIn(ip), .V6) => {
-                dests = d.rib.v6_peer_prefixes(ip).len()
-                paths = d.rib.v6_peer_route_count(ip)
+                dests = d.rib.v6.prefixes_from(ip).len()
+                paths = d.rib.v6.count_from(ip)
             },
             (.AdjOut(ip), .V4) => {
                 if d.find_peer_index(ip) is .Some(i) {

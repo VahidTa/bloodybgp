@@ -135,6 +135,16 @@ pub struct Prefix {
     pub len: u8,
 }
 
+/// Mixes one whole word; the derived hash goes byte by byte.
+impl Hash for Prefix {
+    @inline
+    @overflow(wrap)
+    fn hash(v: Prefix) -> u64 {
+        let h: u64 = ((v.addr.to_u64() << 8u64) | v.len.to_u64()) * 0x9E37_79B9_7F4A_7C15u64
+        h ^ (h >> 32u64)
+    }
+}
+
 pub fn Prefix.new(addr: u32, len: u8) -> Prefix fails { std.Malformed } {
     if len > 32u8 {
         fail std.Malformed { at: len.to_u64() }

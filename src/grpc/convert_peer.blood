@@ -386,13 +386,6 @@ pub fn grpc_peer_row(d: DaemonState, i: u64) -> GrpcPeerRow {
 
 /// Copy peers for `ListPeer`. Route counts take one pass over the table for all peers together.
 pub fn DaemonState.grpc_peer_rows(d: DaemonState, only: Option<u32>, advertised: bool) -> Vec<GrpcPeerRow> {
-    let c4: Map<u32, u64> = Map.new()
-    d.rib.entries.for_each { _k, ps =>
-        for p in ps {
-            let n: u64 = c4.lookup(p.peer_ip) ?? 0u64
-            c4.insert(p.peer_ip, n + 1u64)
-        }
-    }
     // Received and usable routes per peer and family; flowspec rules that are not feasible do not count as accepted.
     let cf: Map<(u32, u8), (u64, u64)> = Map.new()
     d.fam_rib.entries.for_each { k, ps =>
@@ -413,8 +406,8 @@ pub fn DaemonState.grpc_peer_rows(d: DaemonState, only: Option<u32>, advertised:
             out.push(row)
             continue
         }
-        row.received_v4 = c4.lookup(key) ?? 0u64
-        row.received_v6 = d.rib.v6_peer_route_count(key)
+        row.received_v4 = d.rib.v4.count_from(key)
+        row.received_v6 = d.rib.v6.count_from(key)
         for f in 0u8..=FAM_COUNT {
             let (n, ok): (u64, u64) = cf.lookup((key, f)) ?? (0u64, 0u64)
             row.received_fam.push(n)

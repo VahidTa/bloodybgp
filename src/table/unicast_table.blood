@@ -1,0 +1,815 @@
+/// Storage of the unicast routes, the same for IPv4 and IPv6: `P` is the prefix and `A` the address.
+///
+/// Routes that arrive in one UPDATE have the same attributes, so the attributes are stored once and
+/// every route refers to them. A route itself is a small fixed-size record with the values that best
+/// path selection needs. The routes of one prefix form a list, best first, and so do the routes of
+/// one peer. Nothing is allocated or freed per route. [[Path]] and [[Ipv6Path]] are
+/// built only when a route is read.
+namespace bloodybgp
+
+/// "No such route" and "end of list".
+const NO_ROUTE: u32 = 0xFFFF_FFFFu32
+
+/// A prefix or an address: a plain value, so a copy keeps no borrow of the table.
+trait UniKey {
+    fn own(v: Self) -> Self from {}
+}
+
+impl UniKey for Prefix { @inline fn own(v: Prefix) -> Prefix { v } }
+impl UniKey for Ipv6Prefix { @inline fn own(v: Ipv6Prefix) -> Ipv6Prefix { v } }
+impl UniKey for u32 { @inline fn own(v: u32) -> u32 { v } }
+impl UniKey for Ipv6Addr { @inline fn own(v: Ipv6Addr) -> Ipv6Addr { v } }
+
+/// Attributes shared by the `refs` routes that point here.
+struct UniAttrs<A> {
+    refs: u32 = 0u32,
+    origin: Origin = .Incomplete,
+    is_ibgp: bool = false,
+    as_path: Vec<AsPathSegment> = [],
+    next_hop: A,
+    med: Option<u32> = .None,
+    local_pref: u32 = 0u32,
+    peer_bgp_id: u32 = 0u32,
+    communities: Vec<u32> = [],
+    rare: Option<Box<RareAttrs>> = .None,
+}
+
+/// Attributes that few routes have, kept apart so that the others stay small.
+@derive(Eq)
+struct RareAttrs {
+    originator_id: Option<u32> = .None,
+    cluster_list: Vec<u32> = [],
+    ext_communities: Vec<ExtCommunity> = [],
+    large_communities: Vec<LargeCommunity> = [],
+    other_attrs: Option<Box<Vec<PathAttr>>> = .None,
+}
+
+@inline(always)
+fn rare_attrs(
+    originator_id: Option<u32>, move cluster_list: Vec<u32>, move ext_communities: Vec<ExtCommunity>,
+    move large_communities: Vec<LargeCommunity>, move other_attrs: Option<Box<Vec<PathAttr>>>,
+) -> Option<Box<RareAttrs>> {
+    if originator_id is .None && cluster_list.is_empty() && ext_communities.is_empty() && large_communities.is_empty() && other_attrs is .None {
+        return .None
+    }
+    .Some(Box.new(RareAttrs { originator_id, cluster_list, ext_communities, large_communities, other_attrs }))
+}
+
+/// What decides the rank of a route, taken from its attributes.
+@derive(Copy, Eq)
+struct RouteRank {
+    local_pref: u32,
+    as_len: u32,
+    med: u32,
+    neighbor_as: u32,
+    router_id: u32,
+    cluster_len: u32,
+    origin: u8,
+    has_neighbor: bool,
+    is_ibgp: bool,
+}
+
+fn RouteRank.neighbor(r: RouteRank) -> Option<u32> {
+    if r.has_neighbor { .Some(r.neighbor_as) } else { .None }
+}
+
+@derive(Copy)
+struct UniRoute {
+    attrs: u32,
+    peer_ip: u32,
+    path_id: u32,
+    /// Position of the prefix in `UniTable.dests`.
+    dest: u32,
+    /// Next best route of the prefix. In an unused record: the next unused one.
+    next: u32,
+    peer_prev: u32,
+    peer_next: u32,
+    rank: RouteRank,
+    received_at_ms: u64,
+    rpki_state: RpkiState,
+    stale: bool,
+    from_rr_client: bool,
+    is_local: bool,
+    nh_unusable: bool,
+}
+
+/// A received route, without attributes and rank.
+@inline(always)
+fn UniRoute.new(peer_ip: u32, path_id: u32, received_at_ms: u64, from_rr_client: bool) -> UniRoute {
+    UniRoute {
+        attrs: NO_ROUTE, peer_ip, path_id, dest: NO_ROUTE, next: NO_ROUTE, peer_prev: NO_ROUTE, peer_next: NO_ROUTE,
+        rank: RouteRank { local_pref: 0u32, as_len: 0u32, med: 0u32, neighbor_as: 0u32, router_id: 0u32, cluster_len: 0u32, origin: 0u8, has_neighbor: false, is_ibgp: false },
+        received_at_ms, rpki_state: .NotFound, stale: false, from_rr_client, is_local: false, nh_unusable: false,
+    }
+}
+
+@derive(Copy)
+struct UniDest {
+    best: u32,
+    /// The routes have different MEDs, so their order is not a plain sort order (see `ranking.blood`).
+    mixed_med: bool,
+}
+
+@derive(Copy)
+struct PeerRoutes {
+    first: u32,
+    last: u32,
+    count: u64,
+    /// Some route came with a path ID, so a prefix can have several routes of this peer (RFC 7911).
+    path_ids: bool,
+}
+
+pub struct UniTable<P, A> {
+    dests: Map<P, UniDest>,
+    peers: Map<u32, PeerRoutes>,
+    routes: Vec<UniRoute>,
+    free_route: u32,
+    live: u64,
+    attrs: Vec<UniAttrs<A>>,
+    free_attrs: Vec<u32>,
+    /// Working space of [[UniTable.rerank]].
+    ids: Vec<u32>,
+}
+
+fn UniTable.new<P: UniKey + Eq + Hash, A: UniKey + Eq>() -> UniTable<P, A> {
+    UniTable { dests: Map.new(), peers: Map.new(), routes: [], free_route: NO_ROUTE, live: 0u64, attrs: [], free_attrs: [], ids: [] }
+}
+
+/// Best-path changes, by prefix. Callers that send the new best route read it from the table.
+@derive(Eq, Show)
+pub struct RouteChanges<P> {
+    /// The prefix has a new best route.
+    pub changed: Vec<P>,
+    /// The prefix has no usable route any more.
+    pub withdrawn: Vec<P>,
+}
+
+/// Report that `prefix` has another best route after a [[UniTable.put]], or no usable one.
+fn UniTable.note_put<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, mut sink: RouteChanges<P>, prefix: P) {
+    if t.find_best(prefix) is .Some(_) { sink.changed.push(UniKey.own(prefix)) } else { sink.withdrawn.push(UniKey.own(prefix)) }
+}
+
+fn rank_of_attrs<A: UniKey + Eq>(a: UniAttrs<A>) -> RouteRank {
+    let neighbor: Option<u32> = first_as(a.as_path)
+    let r: RouteRank = RouteRank {
+        local_pref: a.local_pref, as_len: as_path_len(a.as_path).to_u32(), med: a.med ?? 0u32,
+        neighbor_as: neighbor ?? 0u32, router_id: a.peer_bgp_id, cluster_len: 0u32, origin: a.origin.rank(),
+        has_neighbor: neighbor is .Some(_), is_ibgp: a.is_ibgp,
+    }
+    if a.rare is .Some(b) {
+        for x in b.view_of() {
+            r.router_id = x.originator_id ?? r.router_id
+            r.cluster_len = x.cluster_list.len().to_u32()
+        }
+    }
+    r
+}
+
+fn rank_key_of(r: UniRoute) -> RankKey {
+    RankKey {
+        unusable: r.nh_unusable, local_pref: r.rank.local_pref, as_len: r.rank.as_len.to_u64(), origin: r.rank.origin,
+        neighbor_as: r.rank.neighbor(),
+        med: r.rank.med, is_ibgp: r.rank.is_ibgp, router_id: r.rank.router_id,
+        cluster_len: r.rank.cluster_len.to_u64(), peer_ip: r.peer_ip, path_id: r.path_id,
+    }
+}
+
+fn route_cmp_before_med(a: UniRoute, b: UniRoute) -> Ordering {
+    if a.nh_unusable != b.nh_unusable { return if b.nh_unusable { Ordering.Less } else { Ordering.Greater } }
+    if a.rank.local_pref != b.rank.local_pref { return if a.rank.local_pref > b.rank.local_pref { Ordering.Less } else { Ordering.Greater } }
+    if a.rank.as_len != b.rank.as_len { return if a.rank.as_len < b.rank.as_len { Ordering.Less } else { Ordering.Greater } }
+    if a.rank.origin != b.rank.origin { return if a.rank.origin < b.rank.origin { Ordering.Less } else { Ordering.Greater } }
+    .Equal
+}
+
+fn route_same_neighbor(a: UniRoute, b: UniRoute) -> bool {
+    a.rank.neighbor_as == b.rank.neighbor_as && a.rank.has_neighbor == b.rank.has_neighbor
+}
+
+fn route_before_after_med(a: UniRoute, b: UniRoute) -> bool {
+    if a.rank.is_ibgp != b.rank.is_ibgp { return b.rank.is_ibgp }
+    if a.rank.router_id != b.rank.router_id { return a.rank.router_id < b.rank.router_id }
+    if a.rank.cluster_len != b.rank.cluster_len { return a.rank.cluster_len < b.rank.cluster_len }
+    if a.peer_ip != b.peer_ip { return a.peer_ip < b.peer_ip }
+    a.path_id < b.path_id
+}
+
+/// `true` if `a` comes before `b`: the same rules as [[compare_paths]].
+fn route_before(a: UniRoute, b: UniRoute) -> bool {
+    let head: Ordering = route_cmp_before_med(a, b)
+    if !(head is .Equal) { return head is .Less }
+    if a.rank.med != b.rank.med && route_same_neighbor(a, b) { return a.rank.med < b.rank.med }
+    route_before_after_med(a, b)
+}
+
+/// Sort order that puts the routes of one neighboring AS together, lowest MED first.
+fn route_group_before(a: UniRoute, b: UniRoute) -> bool {
+    let head: Ordering = route_cmp_before_med(a, b)
+    if !(head is .Equal) { return head is .Less }
+    if a.rank.has_neighbor != b.rank.has_neighbor { return b.rank.has_neighbor }
+    if a.rank.neighbor_as != b.rank.neighbor_as { return a.rank.neighbor_as < b.rank.neighbor_as }
+    if a.rank.med != b.rank.med { return a.rank.med < b.rank.med }
+    route_before_after_med(a, b)
+}
+
+fn UniAttrs.same_as<A: UniKey + Eq>(a: UniAttrs<A>, b: UniAttrs<A>) -> bool {
+    a.origin == b.origin && a.is_ibgp == b.is_ibgp && a.next_hop == b.next_hop && a.med == b.med
+        && a.local_pref == b.local_pref && a.peer_bgp_id == b.peer_bgp_id
+        && a.as_path == b.as_path && a.communities == b.communities && a.rare == b.rare
+}
+
+/// Store attributes that no route uses yet. The caller holds one reference until it calls
+/// [[UniTable.release]].
+fn UniTable.hold<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, move a: UniAttrs<A>) -> u32 {
+    a.refs = 1u32
+    if (try t.free_attrs.pop()) is .Ok(at) {
+        t.attrs[at.to_u64()] = move a
+        return at
+    }
+    t.attrs.push(move a)
+    (t.attrs.len() - 1u64).to_u32()
+}
+
+fn UniTable.release<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, at: u32) {
+    let i: u64 = at.to_u64()
+    if t.attrs[i].refs > 1u32 {
+        t.attrs[i].refs = t.attrs[i].refs - 1u32
+        return
+    }
+    t.attrs[i].refs = 0u32
+    t.attrs[i].as_path = []
+    t.attrs[i].communities = []
+    t.attrs[i].rare = .None
+    t.free_attrs.push(at)
+}
+
+@inline
+fn UniTable.prefix_at<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, dest: u64) -> P {
+    UniKey.own(t.dests.keys_view()[dest])
+}
+
+@inline
+fn UniTable.set_dest<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, dest: u64, v: UniDest) {
+    let all: [UniDest] = t.dests.values_view_mut()
+    all[dest] = v
+}
+
+@inline
+fn UniTable.set_peer<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, pi: u64, v: PeerRoutes) {
+    let all: [PeerRoutes] = t.peers.values_view_mut()
+    all[pi] = v
+}
+
+/// The best route of a prefix, unless it cannot be used.
+fn UniTable.usable_best<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, dest: u64) -> u32 {
+    let best: u32 = t.dests.values_view()[dest].best
+    if best != NO_ROUTE && t.routes[best.to_u64()].nh_unusable { NO_ROUTE } else { best }
+}
+
+fn UniTable.find_best<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, prefix: P) -> Option<u32> {
+    let .Some(dest) = t.dests.index_of_opt(prefix) else { return .None }
+    let best: u32 = t.usable_best(dest)
+    if best == NO_ROUTE { .None } else { .Some(best) }
+}
+
+/// Most prefixes have fewer routes than this; more than that and [[rank_order]] is the faster way.
+const SMALL_RANK: u64 = 24u64
+
+/// Order all routes of a prefix again, with the MED rules of `ranking.blood`.
+fn UniTable.rerank<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, dest: u64) {
+    t.ids.clear()
+    let at: u32 = t.dests.values_view()[dest].best
+    let mixed: bool = false
+    while at != NO_ROUTE {
+        t.ids.push(at)
+        mixed = mixed || t.routes[t.ids[0u64].to_u64()].rank.med != t.routes[at.to_u64()].rank.med
+        at = t.routes[at.to_u64()].next
+    }
+    let n: u64 = t.ids.len()
+    let first: u32 = NO_ROUTE
+    if n <= SMALL_RANK {
+        first = t.rank_small(n)
+    } else {
+        let keys: Vec<RankKey> = Vec.with_capacity<RankKey>(n)
+        for id in t.ids { keys.push(rank_key_of(t.routes[id.to_u64()])) }
+        let order: Vec<u64> = rank_order(keys)
+        for i in 0u64..n {
+            let id: u32 = t.ids[order[n - 1u64 - i]]
+            t.routes[id.to_u64()].next = first
+            first = id
+        }
+    }
+    t.set_dest(dest, UniDest { best: first, mixed_med: mixed })
+}
+
+/// [[rank_order]] for the `n` routes in `ids`, without allocations: sort by neighboring AS and MED
+/// where nothing before MED decides, then take the best of the first routes of each AS every time.
+/// Links the routes and returns the best one.
+fn UniTable.rank_small<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, n: u64) -> u32 {
+    for i in 1u64..n {
+        let id: u32 = t.ids[i]
+        let j: u64 = i
+        while j > 0u64 && route_group_before(t.routes[id.to_u64()], t.routes[t.ids[j - 1u64].to_u64()]) {
+            t.ids[j] = t.ids[j - 1u64]
+            j -= 1u64
+        }
+        t.ids[j] = id
+    }
+    let first: u32 = NO_ROUTE
+    let last: u32 = NO_ROUTE
+    let start: u64 = 0u64
+    while start < n {
+        let end: u64 = start + 1u64
+        while end < n && route_cmp_before_med(t.routes[t.ids[start].to_u64()], t.routes[t.ids[end].to_u64()]) is .Equal { end += 1u64 }
+        // `start` moves over the routes that are placed already.
+        while start < end {
+            let pick: u64 = start
+            let group: u32 = t.ids[start]
+            for i in start + 1u64..end {
+                let id: u32 = t.ids[i]
+                if id == NO_ROUTE || route_same_neighbor(t.routes[id.to_u64()], t.routes[group.to_u64()]) { continue }
+                group = id
+                if route_before_after_med(t.routes[id.to_u64()], t.routes[t.ids[pick].to_u64()]) { pick = i }
+            }
+            let id: u32 = t.ids[pick]
+            if last == NO_ROUTE { first = id } else { t.routes[last.to_u64()].next = id }
+            last = id
+            t.ids[pick] = NO_ROUTE
+            while start < end && t.ids[start] == NO_ROUTE { start += 1u64 }
+        }
+    }
+    if last != NO_ROUTE { t.routes[last.to_u64()].next = NO_ROUTE }
+    first
+}
+
+/// Put a route that is not in the list of its prefix into its place there.
+fn UniTable.link_dest<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, at: u32) {
+    let dest: u64 = t.routes[at.to_u64()].dest.to_u64()
+    let d: UniDest = t.dests.values_view()[dest]
+    if d.best == NO_ROUTE {
+        t.routes[at.to_u64()].next = NO_ROUTE
+        t.set_dest(dest, UniDest { best: at, mixed_med: false })
+        return
+    }
+    let r: UniRoute = t.routes[at.to_u64()]
+    if d.mixed_med || t.routes[d.best.to_u64()].rank.med != r.rank.med {
+        t.routes[at.to_u64()].next = d.best
+        t.set_dest(dest, UniDest { best: at, mixed_med: d.mixed_med })
+        return t.rerank(dest)
+    }
+    let prev: u32 = NO_ROUTE
+    let cur: u32 = d.best
+    while cur != NO_ROUTE && !route_before(r, t.routes[cur.to_u64()]) {
+        prev = cur
+        cur = t.routes[cur.to_u64()].next
+    }
+    t.routes[at.to_u64()].next = cur
+    if prev == NO_ROUTE {
+        t.set_dest(dest, UniDest { best: at, mixed_med: d.mixed_med })
+    } else {
+        t.routes[prev.to_u64()].next = at
+    }
+}
+
+/// Take a route out of the list of its prefix. The prefix stays, even without routes. Returns `true`
+/// if the others may have to be ordered again.
+fn UniTable.unlink_dest<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, at: u32) -> bool {
+    let dest: u64 = t.routes[at.to_u64()].dest.to_u64()
+    let next: u32 = t.routes[at.to_u64()].next
+    let d: UniDest = t.dests.values_view()[dest]
+    if d.best == at {
+        t.set_dest(dest, UniDest { best: next, mixed_med: d.mixed_med })
+    } else {
+        let prev: u32 = d.best
+        while t.routes[prev.to_u64()].next != at { prev = t.routes[prev.to_u64()].next }
+        t.routes[prev.to_u64()].next = next
+    }
+    d.mixed_med
+}
+
+fn UniTable.link_peer<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, at: u32, peer_ip: u32) {
+    let pi: u64 = t.peers.ensure(peer_ip, PeerRoutes { first: NO_ROUTE, last: NO_ROUTE, count: 0u64, path_ids: false })
+    let p: PeerRoutes = t.peers.values_view()[pi]
+    if p.last == NO_ROUTE { p.first = at } else { t.routes[p.last.to_u64()].peer_next = at }
+    t.routes[at.to_u64()].peer_prev = p.last
+    t.routes[at.to_u64()].peer_next = NO_ROUTE
+    p.last = at
+    p.count += 1u64
+    p.path_ids = p.path_ids || t.routes[at.to_u64()].path_id != 0u32
+    t.set_peer(pi, p)
+}
+
+fn UniTable.unlink_peer<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, at: u32) {
+    let (ip, prev, next): (u32, u32, u32) = (t.routes[at.to_u64()].peer_ip, t.routes[at.to_u64()].peer_prev, t.routes[at.to_u64()].peer_next)
+    let .Some(pi) = t.peers.index_of_opt(ip) else { return }
+    let p: PeerRoutes = t.peers.values_view()[pi]
+    if prev == NO_ROUTE { p.first = next } else { t.routes[prev.to_u64()].peer_next = next }
+    if next == NO_ROUTE { p.last = prev } else { t.routes[next.to_u64()].peer_prev = prev }
+    p.count -= 1u64
+    if p.count == 0u64 {
+        let _ = t.peers.remove(ip)
+    } else {
+        t.set_peer(pi, p)
+    }
+}
+
+/// Give back the record and the attributes of a route that is in no list any more.
+fn UniTable.drop_route<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, at: u32) {
+    let attrs: u32 = t.routes[at.to_u64()].attrs
+    t.release(attrs)
+    t.routes[at.to_u64()].next = t.free_route
+    t.free_route = at
+    t.live -= 1u64
+}
+
+/// Forget a prefix without routes. The map moves its last prefix into the gap.
+fn UniTable.drop_dest<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, dest: u64) {
+    let prefix: P = t.prefix_at(dest)
+    let _ = t.dests.remove(prefix)
+    if dest < t.dests.len() {
+        let at: u32 = t.dests.values_view()[dest].best
+        while at != NO_ROUTE {
+            t.routes[at.to_u64()].dest = dest.to_u32()
+            at = t.routes[at.to_u64()].next
+        }
+    }
+}
+
+/// Remove everything and return the memory.
+fn UniTable.reset<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>) {
+    t.dests.clear()
+    t.peers.clear()
+    t.routes = []
+    t.free_route = NO_ROUTE
+    t.live = 0u64
+    t.attrs = []
+    t.free_attrs = []
+}
+
+/// The route `(peer_ip, path_id)` of a prefix.
+fn UniTable.find_route<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, dest: u64, peer_ip: u32, path_id: u32) -> u32 {
+    let at: u32 = t.dests.values_view()[dest].best
+    while at != NO_ROUTE {
+        let r = t.routes[at.to_u64()]
+        if r.peer_ip == peer_ip && r.path_id == path_id { break }
+        at = r.next
+    }
+    at
+}
+
+/// Store `route`, whose `attrs` the caller holds, for `prefix`, in place of an earlier route with the
+/// same peer and path ID. Returns `true` if the prefix has another best route now, or none.
+fn UniTable.put<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, prefix: P, route: UniRoute) -> bool {
+    let dest: u64 = t.dests.ensure(UniKey.own(prefix), UniDest { best: NO_ROUTE, mixed_med: false })
+    let at: u32 = t.find_route(dest, route.peer_ip, route.path_id)
+    let ai: u64 = route.attrs.to_u64()
+    t.attrs[ai].refs = t.attrs[ai].refs + 1u32
+    if at == NO_ROUTE { return t.add(dest, route) }
+    let old: UniRoute = t.routes[at.to_u64()]
+    let same: bool = route.attrs == old.attrs || (route.rank == old.rank && t.attrs[ai].same_as(t.attrs[old.attrs.to_u64()]))
+    let changed: bool = t.replace(dest, at, route, same)
+    t.release(old.attrs)
+    changed
+}
+
+/// Store a route of a new `(peer_ip, path_id)`.
+fn UniTable.add<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, dest: u64, route: UniRoute) -> bool {
+    let r: UniRoute = route
+    r.dest = dest.to_u32()
+    let before: u32 = t.usable_best(dest)
+    let at: u32 = t.free_route
+    if at != NO_ROUTE {
+        t.free_route = t.routes[at.to_u64()].next
+        t.routes[at.to_u64()] = r
+    } else {
+        at = t.routes.len().to_u32()
+        t.routes.push(r)
+    }
+    t.live += 1u64
+    t.link_peer(at, r.peer_ip)
+    t.link_dest(at)
+    t.usable_best(dest) != before
+}
+
+/// Overwrite the route `at` with `route`. `same_attrs`: the attributes are equal to the earlier ones.
+fn UniTable.replace<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, dest: u64, at: u32, route: UniRoute, same_attrs: bool) -> bool {
+    let r: UniRoute = route
+    let old: UniRoute = t.routes[at.to_u64()]
+    let before: u32 = t.usable_best(dest)
+    r.dest = old.dest
+    r.next = old.next
+    r.peer_prev = old.peer_prev
+    r.peer_next = old.peer_next
+    // Local bookkeeping is not part of the advertised route: ignore it so a plain re-advertisement
+    // (e.g. after ROUTE-REFRESH) is not sent to every peer again.
+    let same: bool = same_attrs && r.rpki_state == old.rpki_state && r.from_rr_client == old.from_rr_client
+        && r.is_local == old.is_local && r.nh_unusable == old.nh_unusable
+    if r.rank == old.rank && r.nh_unusable == old.nh_unusable {
+        // It keeps its place.
+        t.routes[at.to_u64()] = r
+    } else {
+        // The new route brings its own MED, so the order is made once, when it is linked.
+        let _ = t.unlink_dest(at)
+        t.routes[at.to_u64()] = r
+        t.link_dest(at)
+    }
+    let after: u32 = t.usable_best(dest)
+    after != before || (after == at && !same)
+}
+
+/// [[UniTable.put]] with attributes that no other route has.
+@inline(always)
+fn UniTable.insert<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, prefix: P, route: UniRoute, move a: UniAttrs<A>) -> bool {
+    let r: UniRoute = route
+    r.rank = rank_of_attrs(a)
+    a.refs = 1u32
+    let dest: u64 = t.dests.ensure(UniKey.own(prefix), UniDest { best: NO_ROUTE, mixed_med: false })
+    let at: u32 = t.find_route(dest, r.peer_ip, r.path_id)
+    if at == NO_ROUTE {
+        r.attrs = t.hold(move a)
+        return t.add(dest, r)
+    }
+    let old: UniRoute = t.routes[at.to_u64()]
+    let oi: u64 = old.attrs.to_u64()
+    let same: bool = r.rank == old.rank && a.same_as(t.attrs[oi])
+    if t.attrs[oi].refs == 1u32 {
+        // No other route uses the old attributes: overwrite them.
+        if !same { t.attrs[oi] = move a }
+        r.attrs = old.attrs
+        return t.replace(dest, at, r, same)
+    }
+    r.attrs = t.hold(move a)
+    let changed: bool = t.replace(dest, at, r, same)
+    t.release(old.attrs)
+    changed
+}
+
+/// Remove the route `(peer_ip, path_id)` of `prefix`, if there is one, and note the consequences.
+fn UniTable.withdraw<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, prefix: P, peer_ip: u32, path_id: u32, mut sink: RouteChanges<P>) -> bool {
+    let .Some(dest) = t.dests.index_of_opt(prefix) else { return false }
+    let at: u32 = t.find_route(dest, peer_ip, path_id)
+    if at == NO_ROUTE { return false }
+    let before: u32 = t.usable_best(dest)
+    t.unlink_peer(at)
+    if t.unlink_dest(at) { t.rerank(dest) }
+    t.drop_route(at)
+    t.note_removal(dest, prefix, before, mut sink)
+    if t.dests.values_view()[dest].best == NO_ROUTE { t.drop_dest(dest) }
+    true
+}
+
+/// Report what the removal of routes did to a prefix whose usable best route was `before`.
+@inline
+fn UniTable.note_removal<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, dest: u64, prefix: P, before: u32, mut sink: RouteChanges<P>) {
+    let after: u32 = t.usable_best(dest)
+    if after == before { return }
+    if after == NO_ROUTE { sink.withdrawn.push(UniKey.own(prefix)) } else { sink.changed.push(UniKey.own(prefix)) }
+}
+
+/// Remove the routes of `peer_ip`; with `only_stale`, just the ones marked stale.
+fn UniTable.withdraw_peer<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, peer_ip: u32, only_stale: bool, mut sink: RouteChanges<P>) {
+    let .Some(pi) = t.peers.index_of_opt(peer_ip) else { return }
+    let p: PeerRoutes = t.peers.values_view()[pi]
+    if !only_stale && p.count == t.live {
+        // Nothing else is stored.
+        for dest in 0u64..t.dests.len() {
+            if t.usable_best(dest) != NO_ROUTE { sink.withdrawn.push(t.prefix_at(dest)) }
+        }
+        return t.reset()
+    }
+    let emptied: Vec<P> = []
+    let at: u32 = p.first
+    while at != NO_ROUTE {
+        let next: u32 = t.routes[at.to_u64()].peer_next
+        if only_stale && !t.routes[at.to_u64()].stale {
+            at = next
+            continue
+        }
+        let dest: u64 = t.routes[at.to_u64()].dest.to_u64()
+        let before: u32 = t.usable_best(dest)
+        if p.path_ids {
+            // All routes for the prefix go in one step, so that none of them is reported as the new best.
+            let other: u32 = t.dests.values_view()[dest].best
+            while other != NO_ROUTE {
+                let o: UniRoute = t.routes[other.to_u64()]
+                if other != at && o.peer_ip == peer_ip && (!only_stale || o.stale) {
+                    if other == next { next = o.peer_next }
+                    t.unlink_peer(other)
+                    if t.unlink_dest(other) { t.rerank(dest) }
+                    t.drop_route(other)
+                    // The order can be a new one now.
+                    other = t.dests.values_view()[dest].best
+                } else {
+                    other = o.next
+                }
+            }
+        }
+        t.unlink_peer(at)
+        if t.unlink_dest(at) { t.rerank(dest) }
+        t.drop_route(at)
+        let prefix: P = t.prefix_at(dest)
+        if t.dests.values_view()[dest].best == NO_ROUTE {
+            emptied.push(UniKey.own(prefix))
+        }
+        t.note_removal(dest, prefix, before, mut sink)
+        at = next
+    }
+    if t.live == 0u64 {
+        t.reset()
+    } else if emptied.len() * 4u64 >= t.dests.len() {
+        t.dests.retain { _k, d => d.best != NO_ROUTE }
+        for dest in 0u64..t.dests.len() {
+            let r: u32 = t.dests.values_view()[dest].best
+            while r != NO_ROUTE {
+                t.routes[r.to_u64()].dest = dest.to_u32()
+                r = t.routes[r.to_u64()].next
+            }
+        }
+    } else {
+        for prefix in emptied {
+            if t.dests.index_of_opt(prefix) is .Some(dest) { t.drop_dest(dest) }
+        }
+    }
+}
+
+fn UniTable.mark_stale<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, peer_ip: u32) -> u64 {
+    let marked: u64 = 0u64
+    let at: u32 = match t.peers.lookup(peer_ip) {
+        .Some(p) => p.first,
+        .None => NO_ROUTE,
+    }
+    while at != NO_ROUTE {
+        if !t.routes[at.to_u64()].stale {
+            t.routes[at.to_u64()].stale = true
+            marked += 1u64
+        }
+        at = t.routes[at.to_u64()].peer_next
+    }
+    marked
+}
+
+/// The routes of one UPDATE: they share `base.attrs`, except where policy changes them.
+struct RouteBatch {
+    base: UniRoute,
+    /// The attributes policy made last: routes that get the same ones share them too.
+    changed: u32,
+    changed_rank: RouteRank,
+}
+
+fn UniTable.start_batch<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, route: UniRoute, move a: UniAttrs<A>) -> RouteBatch {
+    let base: UniRoute = route
+    base.rank = rank_of_attrs(a)
+    base.attrs = t.hold(move a)
+    RouteBatch { base, changed: NO_ROUTE, changed_rank: base.rank }
+}
+
+/// Give `r` the attributes `own`, which policy returned for it.
+fn UniTable.set_batch_attrs<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, mut b: RouteBatch, mut r: UniRoute, move own: UniAttrs<A>) {
+    if t.attrs[b.base.attrs.to_u64()].same_as(own) { return }
+    if b.changed == NO_ROUTE || !t.attrs[b.changed.to_u64()].same_as(own) {
+        if b.changed != NO_ROUTE { t.release(b.changed) }
+        b.changed_rank = rank_of_attrs(own)
+        b.changed = t.hold(move own)
+    }
+    r.attrs = b.changed
+    r.rank = b.changed_rank
+}
+
+fn UniTable.end_batch<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, b: RouteBatch) {
+    t.release(b.base.attrs)
+    if b.changed != NO_ROUTE { t.release(b.changed) }
+}
+
+/// Call `f` for every route: prefix by prefix, best route first.
+fn UniTable.for_each<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, f: (P, UniRoute) -> ()) {
+    for dest in 0u64..t.dests.len() {
+        let at: u32 = t.dests.values_view()[dest].best
+        while at != NO_ROUTE {
+            f(t.dests.keys_view()[dest], t.routes[at.to_u64()])
+            at = t.routes[at.to_u64()].next
+        }
+    }
+}
+
+/// The routes of `prefix`, best first. `only_peer` leaves out the routes of other peers.
+fn UniTable.routes_of<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, prefix: P, only_peer: Option<u32>, only_usable: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(dest) = t.dests.index_of_opt(prefix) else { return out }
+    let at: u32 = t.dests.values_view()[dest].best
+    while at != NO_ROUTE {
+        let r = t.routes[at.to_u64()]
+        // Unusable routes come last.
+        if only_usable && r.nh_unusable { break }
+        if only_peer is .None || only_peer == .Some(r.peer_ip) { out.push(at) }
+        at = r.next
+    }
+    out
+}
+
+/// The routes of `peer_ip`, oldest first.
+fn UniTable.routes_from<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, peer_ip: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u32 = match t.peers.lookup(peer_ip) {
+        .Some(p) => p.first,
+        .None => NO_ROUTE,
+    }
+    while at != NO_ROUTE {
+        out.push(at)
+        at = t.routes[at.to_u64()].peer_next
+    }
+    out
+}
+
+/// Prefixes that `peer_ip` has a route for, oldest first, each one once.
+fn UniTable.prefixes_from<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, peer_ip: u32) -> Vec<P> {
+    let out: Vec<P> = []
+    let seen: Set<u32> = Set.new<u32>()
+    for at in t.routes_from(peer_ip) {
+        let dest: u32 = t.routes[at.to_u64()].dest
+        if seen.insert(dest) { out.push(t.prefix_at(dest.to_u64())) }
+    }
+    out
+}
+
+fn UniTable.count_from<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, peer_ip: u32) -> u64 {
+    match t.peers.lookup(peer_ip) {
+        .Some(p) => p.count,
+        .None => 0u64,
+    }
+}
+
+/// Prefixes with a usable route.
+fn UniTable.usable_prefixes<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>) -> Vec<P> {
+    let out: Vec<P> = Vec.with_capacity<P>(t.dests.len())
+    for dest in 0u64..t.dests.len() {
+        if t.usable_best(dest) != NO_ROUTE { out.push(t.prefix_at(dest)) }
+    }
+    out
+}
+
+/// The best route of every prefix that has a usable one.
+fn UniTable.best_routes<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(t.dests.len())
+    for dest in 0u64..t.dests.len() {
+        let best: u32 = t.usable_best(dest)
+        if best != NO_ROUTE { out.push(best) }
+    }
+    out
+}
+
+/// Set the origin validation state of every route again.
+fn UniTable.revalidate<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, state: (P, Vec<AsPathSegment>) -> RpkiState) {
+    for dest in 0u64..t.dests.len() {
+        let prefix: P = t.prefix_at(dest)
+        let at: u32 = t.dests.values_view()[dest].best
+        while at != NO_ROUTE {
+            t.routes[at.to_u64()].rpki_state = state(prefix, t.attrs[t.routes[at.to_u64()].attrs.to_u64()].as_path)
+            at = t.routes[at.to_u64()].next
+        }
+    }
+}
+
+/// Next hops of all received routes, each one once.
+fn UniTable.next_hops<P: UniKey + Eq + Hash, A: UniKey + Clone + Eq + Hash>(t: UniTable<P, A>) -> Vec<A> {
+    let all: Set<A> = Set.new<A>()
+    t.for_each { _p, r =>
+        if !r.is_local { let _ = all.insert(UniKey.own(t.attrs[r.attrs.to_u64()].next_hop)) }
+    }
+    all.items()
+}
+
+/// Take over what is known about next hops now: `reachable` answers `None` where nothing changed.
+/// Returns the prefixes whose usable best route changed, and those that kept a best route with a next
+/// hop for which `touched` holds. Local routes have no next hop to check.
+fn UniTable.update_next_hops<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, reachable: A -> Option<bool>, touched: A -> bool) -> (Vec<P>, Vec<P>) {
+    let best: Vec<P> = []
+    let moved: Vec<P> = []
+    // Ask once per set of attributes, not once per route.
+    let verdicts: Vec<Option<bool>> = Vec.with_capacity<Option<bool>>(t.attrs.len())
+    let hits: Vec<bool> = Vec.with_capacity<bool>(t.attrs.len())
+    for a in t.attrs {
+        verdicts.push(if a.refs == 0u32 { .None } else { reachable(a.next_hop) })
+        hits.push(a.refs != 0u32 && touched(a.next_hop))
+    }
+    for dest in 0u64..t.dests.len() {
+        let before: u32 = t.usable_best(dest)
+        let flipped: bool = false
+        let at: u32 = t.dests.values_view()[dest].best
+        while at != NO_ROUTE {
+            let r: UniRoute = t.routes[at.to_u64()]
+            if !r.is_local && verdicts[r.attrs.to_u64()] is .Some(ok) && r.nh_unusable == ok {
+                t.routes[at.to_u64()].nh_unusable = !ok
+                flipped = true
+            }
+            at = r.next
+        }
+        if flipped { t.rerank(dest) }
+        let after: u32 = t.usable_best(dest)
+        if after != before {
+            best.push(t.prefix_at(dest))
+        } else if after != NO_ROUTE && !t.routes[after.to_u64()].is_local && hits[t.routes[after.to_u64()].attrs.to_u64()] {
+            moved.push(t.prefix_at(dest))
+        }
+    }
+    (best, moved)
+}

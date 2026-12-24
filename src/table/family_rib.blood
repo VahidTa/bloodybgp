@@ -1001,19 +1001,14 @@ fn more_specific_flow_check(rib: RibTable, mut checks: Vec<FlowCheck>) {
     }
     let conflicts: Set<u64> = Set.new<u64>()
     if !by4.is_empty() {
-        rib.entries.for_each { _k, ps =>
-            if !ps.is_empty() {
-                let u: Prefix = ps[0u64].prefix
-                for l in lens4 {
-                    if l < u.len {
-                        if by4.get_view(Prefix { addr: mask_ipv4(u.addr, l), len: l }.to_key()) is .Some(ids) {
-                            for x in 0u64..ps.len() {
-                                let nbr: Option<u32> = first_as(ps[x].as_path)
-                                for j in 0u64..ids.len() {
-                                    if checks[ids[j]].best is .Some(b) && b.neighbor_as != nbr {
-                                        let _ = conflicts.insert(ids[j])
-                                    }
-                                }
+        rib.v4.for_each { u, r =>
+            let nbr: Option<u32> = r.rank.neighbor()
+            for l in lens4 {
+                if l < u.len {
+                    if by4.get_view(Prefix { addr: mask_ipv4(u.addr, l), len: l }.to_key()) is .Some(ids) {
+                        for j in 0u64..ids.len() {
+                            if checks[ids[j]].best is .Some(b) && b.neighbor_as != nbr {
+                                let _ = conflicts.insert(ids[j])
                             }
                         }
                     }
@@ -1022,8 +1017,8 @@ fn more_specific_flow_check(rib: RibTable, mut checks: Vec<FlowCheck>) {
         }
     }
     if !by6.is_empty() {
-        rib.for_each_v6_route { u, r =>
-            let nbr: Option<u32> = if r.rank.has_neighbor { .Some(r.rank.neighbor_as) } else { .None }
+        rib.v6.for_each { u, r =>
+            let nbr: Option<u32> = r.rank.neighbor()
             for l in lens6 {
                 if l < u.len {
                     if by6.get_view(Ipv6Prefix { addr: mask_ipv6(u.addr, l), len: l }) is .Some(ids) {

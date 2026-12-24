@@ -189,7 +189,7 @@ fn DaemonState.gr_sweep_unicast(mut d: DaemonState, idx: u64, mask: u16) {
         d.peers[idx].gr_deadline_ms = 0u64
     }
     if (due & GR_V4_UNICAST) != 0u16 {
-        d.broadcast_v4_delta(d.rib.sweep_stale_peer_delta(peer_ip))
+        d.broadcast_v4_changes(d.rib.sweep_stale_peer_changes(peer_ip))
     }
     if (due & GR_V6_UNICAST) != 0u16 {
         d.broadcast_v6_changes(d.rib.sweep_v6_stale_peer_changes(peer_ip))
@@ -262,7 +262,7 @@ fn DaemonState.gr_session_down(mut d: DaemonState, idx: u64, reason: str, was_up
     if (keep & GR_V4_UNICAST) != 0u16 {
         let _ = d.rib.mark_peer_stale(peer_ip)
     } else {
-        d.broadcast_v4_delta(d.rib.withdraw_peer_delta(peer_ip))
+        d.broadcast_v4_changes(d.rib.withdraw_peer_changes(peer_ip))
     }
     if (keep & GR_V6_UNICAST) != 0u16 {
         let _ = d.rib.mark_v6_peer_stale(peer_ip)
