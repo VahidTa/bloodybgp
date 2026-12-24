@@ -47,6 +47,12 @@ pub struct PeerConfig {
     pub export_policies: Vec<str> = [],
     pub default_import_accept: bool = true,
     pub default_export_accept: bool = true,
+    pub gr_enabled: bool = false,
+    pub gr_restart_time: u16 = 120u16,
+    pub add_path_send: bool = false,
+    pub add_path_recv: bool = false,
+    pub add_path_max_paths: u8 = 4u8,
+    pub max_prefixes: u64 = 0u64,
 }
 
 /// Input event driving [[PeerFsm.step]].
@@ -63,6 +69,7 @@ pub enum FsmEvent {
     RecvRouteRefresh(RouteRefreshMessage),
     HoldTimerExpired,
     KeepaliveTimerExpired,
+    MaxPrefixesExceeded,
     DecodeFailed(DecodeError),
 }
 
@@ -91,12 +98,30 @@ pub struct PeerFsm {
     pub four_byte_as: bool,
     pub supports_ipv6: bool,
     pub supports_route_refresh: bool,
+    pub adv_gr_restart_time: Option<u16>,
+    pub adv_add_path_send: bool,
+    pub adv_add_path_recv: bool,
+    pub peer_gr_time: u16,
+    pub add_path_send_v4: bool,
+    pub add_path_recv_v4: bool,
+    pub add_path_send_v6: bool,
+    pub add_path_recv_v6: bool,
+    pub eor_v4_received: bool,
+    pub eor_v6_received: bool,
     pub msg_in: u64,
     pub msg_out: u64,
     pub last_error: str,
 }
 
-pub fn PeerFsm.new(local_as: u32, local_router_id: u32, remote_as: u32, hold_time: u16) -> PeerFsm {
+pub fn PeerFsm.new_with_caps(
+    local_as: u32,
+    local_router_id: u32,
+    remote_as: u32,
+    hold_time: u16,
+    gr_restart_time: Option<u16>,
+    add_path_send: bool,
+    add_path_recv: bool,
+) -> PeerFsm {
     PeerFsm {
         state: .Idle,
         local_as,
@@ -109,9 +134,39 @@ pub fn PeerFsm.new(local_as: u32, local_router_id: u32, remote_as: u32, hold_tim
         four_byte_as: false,
         supports_ipv6: false,
         supports_route_refresh: false,
+        adv_gr_restart_time: gr_restart_time,
+        adv_add_path_send: add_path_send,
+        adv_add_path_recv: add_path_recv,
+        peer_gr_time: 0u16,
+        add_path_send_v4: false,
+        add_path_recv_v4: false,
+        add_path_send_v6: false,
+        add_path_recv_v6: false,
+        eor_v4_received: false,
+        eor_v6_received: false,
         msg_in: 0u64,
         msg_out: 0u64,
         last_error: "",
+    }
+}
+
+pub fn PeerFsm.new(local_as: u32, local_router_id: u32, remote_as: u32, hold_time: u16) -> PeerFsm {
+    PeerFsm.new_with_caps(local_as, local_router_id, remote_as, hold_time, .None, false, false)
+}
+
+pub fn PeerFsm.decode_opts(f: PeerFsm) -> WireOpts {
+    WireOpts {
+        four_byte_as: f.four_byte_as,
+        add_path_v4: f.add_path_recv_v4,
+        add_path_v6: f.add_path_recv_v6,
+    }
+}
+
+pub fn PeerFsm.encode_opts(f: PeerFsm) -> WireOpts {
+    WireOpts {
+        four_byte_as: f.four_byte_as,
+        add_path_v4: f.add_path_send_v4,
+        add_path_v6: f.add_path_send_v6,
     }
 }
 
@@ -189,7 +244,14 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
         },
         .TcpConnected => {
             if f.state is .Idle || f.state is .Connect || f.state is .Active {
-                let open: OpenMessage = OpenMessage.new(f.local_as, f.configured_hold_time, f.local_router_id)
+                let open: OpenMessage = OpenMessage.new_with_caps(
+                    f.local_as,
+                    f.configured_hold_time,
+                    f.local_router_id,
+                    f.adv_gr_restart_time,
+                    f.adv_add_path_send,
+                    f.adv_add_path_recv,
+                )
                 actions.push(.Send(.Open(move open)))
                 f.msg_out += 1u64
                 f.state = .OpenSent
@@ -222,6 +284,15 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
                     f.four_byte_as = open.supports_four_byte_as()
                     f.supports_ipv6 = open.supports_ipv6()
                     f.supports_route_refresh = open.supports_route_refresh()
+                    f.peer_gr_time = open.gr_restart_time() ?? 0u16
+                    let peer_ap_v4: u8 = open.add_path_flags(AFI_IPV4, SAFI_UNICAST)
+                    let peer_ap_v6: u8 = open.add_path_flags(AFI_IPV6, SAFI_UNICAST)
+                    f.add_path_send_v4 = f.adv_add_path_send && (peer_ap_v4 & ADD_PATH_RECV) != 0u8
+                    f.add_path_recv_v4 = f.adv_add_path_recv && (peer_ap_v4 & ADD_PATH_SEND) != 0u8
+                    f.add_path_send_v6 = f.adv_add_path_send && (peer_ap_v6 & ADD_PATH_RECV) != 0u8
+                    f.add_path_recv_v6 = f.adv_add_path_recv && (peer_ap_v6 & ADD_PATH_SEND) != 0u8
+                    f.eor_v4_received = false
+                    f.eor_v6_received = false
                     actions.push(.Send(.Keepalive))
                     f.msg_out += 1u64
                     f.state = .OpenConfirm
@@ -306,6 +377,17 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
             if f.state is .OpenConfirm || f.state is .Established {
                 actions.push(.Send(.Keepalive))
                 f.msg_out += 1u64
+            }
+        },
+        .MaxPrefixesExceeded => {
+            if f.state is .Established {
+                actions.push(.Send(.Notification(NotificationMessage {
+                    code: ERR_CEASE,
+                    subcode: CEASE_SUB_MAX_PREFIXES,
+                    data: [],
+                })))
+                f.msg_out += 1u64
+                reset_to_idle(mut f, move "max prefixes exceeded", mut actions)
             }
         },
         .DecodeFailed(err) => {

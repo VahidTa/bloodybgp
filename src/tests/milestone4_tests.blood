@@ -1,0 +1,287 @@
+/// Tests for Milestone 4: Graceful Restart + EOR, ADD-PATH, Extended/Large Communities,
+/// per-peer max-prefix limits, and adaptive bulk/sparse RIB withdrawal.
+namespace bloodybgp
+
+test "Extended and Large Communities: parse, format, wire round-trip, RFC 7606, and policy" {
+    let ec_rt2: ExtCommunity = parse_ext_community("rt:65001:100")?
+    assert format_ext_community(ec_rt2) == "rt:65001:100"
+    let ec_ro4: ExtCommunity = parse_ext_community("ro:4200000001:77")?
+    assert format_ext_community(ec_ro4) == "ro:4200000001:77"
+    let ec_hex: ExtCommunity = parse_ext_community("0x0102030405060708")?
+    assert format_ext_community(ec_hex) == "0x0102030405060708"
+    assert (try parse_ext_community("bad:1:2")) is .Err(_)
+
+    let lc1: LargeCommunity = parse_large_community("65001:100:200")?
+    let lc2: LargeCommunity = parse_large_community("4200000099:1:2")?
+    assert format_large_community(lc1) == "65001:100:200"
+    assert format_large_community(lc2) == "4200000099:1:2"
+    assert (try parse_large_community("65001:100")) is .Err(_)
+
+    // Wire round-trip
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    let upd: UpdateMessage = UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+            .NextHop(parse_ipv4("192.0.2.1")?),
+            .ExtCommunities([ec_rt2, ec_ro4]),
+            .LargeCommunities([lc1, lc2]),
+        ],
+        nlri: [pfx],
+    }
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message(.Update(upd.clone()), true, mut wire)
+    let (decoded, consumed): (BgpMessage, u64) = decode_message(wire.view_of(), true)?
+    assert consumed == wire.len()
+    match decoded {
+        .Update(u) => {
+            assert u.rfc7606_action == .Normal
+            let saw_ec: bool = false
+            let saw_lc: bool = false
+            for a in u.attrs {
+                match a {
+                    .ExtCommunities(ecs) => saw_ec = ecs == [ec_rt2, ec_ro4],
+                    .LargeCommunities(lcs) => saw_lc = lcs == [lc1, lc2],
+                    _ => (),
+                }
+            }
+            assert saw_ec && saw_lc
+        },
+        _ => assert false,
+    }
+
+    // RFC 7606 malformed EXT_COMMUNITIES length (7 bytes != multiple of 8) -> treat-as-withdraw
+    let bad_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_buf.push_u64_be(0xffffffffffffffffu64)
+    bad_buf.push_u64_be(0xffffffffffffffffu64)
+    bad_buf.push_u16_be(0u16)
+    bad_buf.push_byte(MSG_UPDATE)
+    bad_buf.push_u16_be(0u16) // withdrawn len
+    bad_buf.push_u16_be(10u16) // attr len
+    bad_buf.push_byte(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE)
+    bad_buf.push_byte(ATTR_EXT_COMMUNITIES)
+    bad_buf.push_byte(7u8)
+    for _ in 0u64..7u64 {
+        bad_buf.push_byte(0x11u8)
+    }
+    bad_buf.push_byte(24u8)
+    bad_buf.push_byte(203u8)
+    bad_buf.push_byte(0u8)
+    bad_buf.push_byte(113u8)
+    bad_buf.put_u16_be(16u64, bad_buf.len().to_u16())
+    let (bad_msg, _): (BgpMessage, u64) = decode_message(bad_buf.view_of(), true)?
+    match bad_msg {
+        .Update(u) => {
+            assert u.rfc7606_action == .TreatAsWithdraw
+            assert u.withdrawn == [pfx]
+            assert u.nlri.is_empty()
+        },
+        _ => assert false,
+    }
+
+    // Policy match + rewrite for Extended and Large Communities
+    let eng: PolicyEngine = PolicyEngine.new()
+    eng.upsert_policy(RoutePolicy {
+        name: "ec-lc-pol",
+        statements: [
+            PolicyStatement {
+                name: "tag",
+                conditions: [
+                    .ExtCommunity { values: [ec_rt2], option: .Any },
+                    .LargeCommunity { values: [lc1], option: .Any },
+                ],
+                actions: PolicyActions {
+                    ext_community_actions: [ExtCommunityAction { kind: .Add, communities: [ec_ro4] }],
+                    large_community_actions: [LargeCommunityAction { kind: .Add, communities: [lc2] }],
+                },
+                disposition: .Accept,
+            },
+        ],
+    })?
+    let chain: CompiledPolicyChain = eng.compile(PolicyAssignment { default_action: .Reject, policy_names: ["ec-lc-pol"] })?
+    let p: Path = Path {
+        prefix: pfx,
+        peer_ip: parse_ipv4("10.0.0.2")?,
+        peer_bgp_id: parse_ipv4("10.0.0.2")?,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: parse_ipv4("10.0.0.2")?,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+        ext_communities: [ec_rt2],
+        large_communities: [lc1],
+    }
+    let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut p, parse_ipv4("10.0.0.2")?)
+    assert disp == .Accept
+    assert p.ext_communities == [ec_rt2, ec_ro4]
+    assert p.large_communities == [lc1, lc2]
+}
+
+test "Graceful Restart (RFC 4724) + End-of-RIB retains refreshed routes and sweeps stale" {
+    let ip_a: u32 = parse_ipv4("10.0.0.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+    let a: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    let b: DaemonState = mk_test_daemon(65002u32, "10.0.0.2")?
+
+    assert a.add_peer(PeerConfig { peer_ip: ip_b, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: false, description: "B", gr_enabled: true, gr_restart_time: 30u16 })
+    assert b.add_peer(PeerConfig { peer_ip: ip_a, peer_port: 1790u16, remote_as: 65001u32, hold_time: 90u16, passive: true, description: "A", gr_enabled: true, gr_restart_time: 30u16 })
+
+    // Establish session
+    let a_open: Vec<BgpMessage> = a.on_peer_connected(ip_b, 1000u64)
+    let b_open: Vec<BgpMessage> = b.on_peer_connected(ip_a, 1000u64)
+    let b_ka: Vec<BgpMessage> = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_open, true, 1010u64)
+    let a_ka: Vec<BgpMessage> = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_open, true, 1010u64)
+    let _ = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_ka, true, 1020u64)
+    let _ = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_ka, true, 1020u64)
+
+    // B advertises 2 prefixes to A
+    let p_keep: Prefix = parse_prefix("198.51.100.0/24")?
+    let p_stale: Prefix = parse_prefix("203.0.113.0/24")?
+    let b_upd: BgpMessage = .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip_b)],
+        nlri: [p_keep, p_stale],
+    })
+    let _ = exchange_wire_messages(mut b, ip_b, mut a, ip_a, [b_upd], true, 1100u64)
+    assert a.rib.best_path(p_keep) is .Some(_)
+    assert a.rib.best_path(p_stale) is .Some(_)
+
+    // Both sides see disconnect -> A preserves both routes marked stale
+    a.on_peer_disconnected(ip_b, 2000u64)
+    b.on_peer_disconnected(ip_a, 2000u64)
+    assert a.rib.best_path(p_keep) is .Some(pk) && pk.stale
+    assert a.rib.best_path(p_stale) is .Some(ps) && ps.stale
+    assert a.peers[0u64].gr_active
+
+    // Re-establish, refresh only p_keep, then send EOR -> p_keep survives, p_stale swept
+    let a_open2: Vec<BgpMessage> = a.on_peer_connected(ip_b, 3000u64)
+    let b_open2: Vec<BgpMessage> = b.on_peer_connected(ip_a, 3000u64)
+    let b_ka2: Vec<BgpMessage> = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_open2, true, 3010u64)
+    let a_ka2: Vec<BgpMessage> = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_open2, true, 3010u64)
+    let _ = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_ka2, true, 3020u64)
+    let _ = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_ka2, true, 3020u64)
+
+    let refresh_upd: BgpMessage = .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip_b)],
+        nlri: [p_keep],
+    })
+    let _ = exchange_wire_messages(mut b, ip_b, mut a, ip_a, [refresh_upd, .Update(UpdateMessage.eor_v4()), .Update(UpdateMessage.eor_v6())], true, 3100u64)
+    assert a.rib.best_path(p_keep) is .Some(pk2) && !pk2.stale
+    assert a.rib.best_path(p_stale) is .None
+    assert !a.peers[0u64].gr_active
+
+    // GR timer expiry sweep
+    a.on_peer_disconnected(ip_b, 4000u64)
+    assert a.rib.best_path(p_keep) is .Some(pk3) && pk3.stale
+    a.sweep_expired_gr(4000u64 + 31_000u64)
+    assert a.rib.best_path(p_keep) is .None
+    assert !a.peers[0u64].gr_active
+}
+
+test "ADD-PATH (RFC 7911) propagates multiple IPv4 and IPv6 paths over wire bytes" {
+    let ip_c1: u32 = parse_ipv4("10.0.0.1")?
+    let ip_c2: u32 = parse_ipv4("10.0.0.2")?
+    let ip_rx: u32 = parse_ipv4("10.0.0.3")?
+    let ip_rr: u32 = parse_ipv4("10.0.0.254")?
+
+    let rr: DaemonState = mk_test_daemon(65001u32, "10.0.0.254")?
+    let rx: DaemonState = mk_test_daemon(65001u32, "10.0.0.3")?
+
+    assert rr.add_peer(PeerConfig { peer_ip: ip_c1, peer_port: 1790u16, remote_as: 65001u32, hold_time: 90u16, passive: true, description: "c1", rr_client: true })
+    assert rr.add_peer(PeerConfig { peer_ip: ip_c2, peer_port: 1790u16, remote_as: 65001u32, hold_time: 90u16, passive: true, description: "c2", rr_client: true })
+    assert rr.add_peer(PeerConfig { peer_ip: ip_rx, peer_port: 1790u16, remote_as: 65001u32, hold_time: 90u16, passive: true, description: "rx", rr_client: true, add_path_send: true, add_path_max_paths: 4u8 })
+    assert rx.add_peer(PeerConfig { peer_ip: ip_rr, peer_port: 1790u16, remote_as: 65001u32, hold_time: 90u16, passive: false, description: "rr", rr_client: false, add_path_recv: true })
+
+    // Establish RR <-> RX with ADD-PATH negotiated
+    let rr_open: Vec<BgpMessage> = rr.on_peer_connected(ip_rx, 10u64)
+    let rx_open: Vec<BgpMessage> = rx.on_peer_connected(ip_rr, 10u64)
+    let rx_ka: Vec<BgpMessage> = exchange_wire_messages(mut rr, ip_rr, mut rx, ip_rx, rr_open, true, 20u64)
+    let rr_ka: Vec<BgpMessage> = exchange_wire_messages(mut rx, ip_rx, mut rr, ip_rr, rx_open, true, 20u64)
+    let _ = exchange_wire_messages(mut rr, ip_rr, mut rx, ip_rx, rr_ka, true, 30u64)
+    let _ = exchange_wire_messages(mut rx, ip_rx, mut rr, ip_rr, rx_ka, true, 30u64)
+    assert rr.peers[2u64].fsm.add_path_send_v4
+    assert rr.peers[2u64].fsm.add_path_send_v6
+    assert rx.peers[0u64].fsm.add_path_recv_v4
+    assert rx.peers[0u64].fsm.add_path_recv_v6
+
+    // Seed two distinct paths for the same IPv4 and IPv6 prefix on the RR
+    let pfx4: Prefix = parse_prefix("203.0.113.0/24")?
+    let pfx6: Ipv6Prefix = parse_ipv6_prefix("2001:db8:42::/48")?
+    let nh6_1: Ipv6Addr = parse_ipv6("2001:db8::1")?
+    let nh6_2: Ipv6Addr = parse_ipv6("2001:db8::2")?
+    let _ = rr.rib.insert_path(Path { prefix: pfx4, peer_ip: ip_c1, peer_bgp_id: ip_c1, is_ibgp: true, origin: .Igp, as_path: [AsPathSegment { is_set: false, asns: [65010u32] }], next_hop: ip_c1, med: .None, local_pref: 100u32, communities: [], received_at_ms: 40u64, from_rr_client: true })
+    let _ = rr.rib.insert_path(Path { prefix: pfx4, peer_ip: ip_c2, peer_bgp_id: ip_c2, is_ibgp: true, origin: .Igp, as_path: [AsPathSegment { is_set: false, asns: [65020u32] }], next_hop: ip_c2, med: .None, local_pref: 150u32, communities: [], received_at_ms: 41u64, from_rr_client: true })
+    let _ = rr.rib.insert_v6_path(Ipv6Path { prefix: pfx6, peer_ip: ip_c1, peer_bgp_id: ip_c1, is_ibgp: true, origin: .Igp, as_path: [AsPathSegment { is_set: false, asns: [65010u32] }], next_hop: nh6_1, med: .None, local_pref: 100u32, communities: [], received_at_ms: 40u64, from_rr_client: true })
+    let _ = rr.rib.insert_v6_path(Ipv6Path { prefix: pfx6, peer_ip: ip_c2, peer_bgp_id: ip_c2, is_ibgp: true, origin: .Igp, as_path: [AsPathSegment { is_set: false, asns: [65020u32] }], next_hop: nh6_2, med: .None, local_pref: 150u32, communities: [], received_at_ms: 41u64, from_rr_client: true })
+
+    // Trigger RR refresh dump to RX via Route Refresh and verify RX stores BOTH paths for v4 and v6
+    let dump: Vec<BgpMessage> = rr.on_peer_message(ip_rx, .RouteRefresh(RouteRefreshMessage { afi: AFI_IPV4, reserved: 0u8, safi: SAFI_UNICAST }), 50u64)
+    let _ = exchange_wire_messages(mut rr, ip_rr, mut rx, ip_rx, dump, true, 60u64)
+    let dump6: Vec<BgpMessage> = rr.on_peer_message(ip_rx, .RouteRefresh(RouteRefreshMessage { afi: AFI_IPV6, reserved: 0u8, safi: SAFI_UNICAST }), 65u64)
+    let _ = exchange_wire_messages(mut rr, ip_rr, mut rx, ip_rx, dump6, true, 70u64)
+
+    let rx_v4: Vec<Path> = rx.rib.paths_for_prefix(pfx4)
+    let rx_v6: Vec<Ipv6Path> = rx.rib.v6_paths_for_prefix(pfx6)
+    assert rx_v4.len() == 2u64
+    assert rx_v6.len() == 2u64
+    assert rx_v4[0u64].local_pref == 150u32
+    assert rx_v4[1u64].local_pref == 100u32
+    assert rx_v6[0u64].local_pref == 150u32
+    assert rx_v6[1u64].local_pref == 100u32
+}
+
+test "per-peer max-prefix limit triggers Cease NOTIFICATION and withdraws peer routes" {
+    let ip_a: u32 = parse_ipv4("10.0.0.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+    let a: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    assert a.add_peer(PeerConfig { peer_ip: ip_b, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "limited", max_prefixes: 2u64 })
+    a.peers[0u64].fsm.state = .Established
+    a.peers[0u64].connected = true
+
+    let upd: BgpMessage = .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip_b)],
+        nlri: [
+            parse_prefix("198.51.100.0/24")?,
+            parse_prefix("203.0.113.0/24")?,
+            parse_prefix("192.0.2.0/24")?,
+        ],
+    })
+    let outs: Vec<BgpMessage> = a.on_peer_message(ip_b, move upd, 100u64)
+    assert a.peers[0u64].fsm.state is .Idle
+    assert a.rib.prefix_count() == 0u64
+    let saw_cease: bool = false
+    for m in outs {
+        if m is .Notification(n) && n.code == ERR_CEASE && n.subcode == CEASE_SUB_MAX_PREFIXES {
+            saw_cease = true
+        }
+    }
+    assert saw_cease
+}
+
+test "adaptive withdraw handles sparse reverse-index drop and bulk sequential drop" {
+    let rib: RibTable = RibTable.new()
+    let big: u32 = parse_ipv4("10.0.0.1")?
+    let small: u32 = parse_ipv4("10.0.0.2")?
+    for i in 0u32..20u32 {
+        let pfx: Prefix = Prefix { addr: 0x0a000000u32 | (i << 8u32), len: 24u8 }
+        let _ = rib.insert_path(mk_path(pfx, big, big, false, .Igp, [65002u32], .None, 100u32))
+    }
+    // Small peer holds only 2 of 20 prefixes (keys.len() * 4 = 8 < 20 -> sparse path)
+    let _ = rib.insert_path(mk_path(parse_prefix("10.0.0.0/24")?, small, small, false, .Igp, [65003u32], .None, 100u32))
+    let _ = rib.insert_path(mk_path(parse_prefix("10.0.250.0/24")?, small, small, false, .Igp, [65003u32], .None, 100u32))
+
+    let small_wd: Vec<Prefix> = rib.withdraw_peer(small)
+    assert small_wd == [parse_prefix("10.0.250.0/24")?]
+    assert rib.prefix_count() == 20u64
+
+    // Big peer holds all 20 prefixes (keys.len() * 4 = 80 >= 20 -> bulk scan + clear)
+    let big_wd: Vec<Prefix> = rib.withdraw_peer(big)
+    assert big_wd.len() == 20u64
+    assert rib.prefix_count() == 0u64
+}

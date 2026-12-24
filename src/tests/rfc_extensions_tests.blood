@@ -317,12 +317,13 @@ test "end-to-end dual-stack IPv6 propagation and ROUTE_REFRESH over wire bytes" 
 
     assert b.rib.best_v6_path(pfx6) is .Some(p6) && p6.as_path[0u64].asns == [65001u32] && p6.next_hop == nh6
 
-    // B sends ROUTE-REFRESH for IPv6 unicast -> A replies with a dump containing pfx6
+    // B sends ROUTE-REFRESH for IPv6 unicast -> A replies with a dump containing pfx6 + IPv6 EOR
     assert b.request_route_refresh(ip_a, AFI_IPV6, SAFI_UNICAST)
     let (rr_msgs, _): (Vec<BgpMessage>, bool) = b.drain_peer_outbox(ip_a)
     let dump: Vec<BgpMessage> = exchange_wire_messages(mut b, ip_b, mut a, ip_a, rr_msgs, true, 50u64)
-    assert dump.len() == 1u64
+    assert dump.len() == 2u64
     assert dump[0u64] is .Update(_)
+    assert dump[1u64] is .Update(eor) && eor.is_eor_v6()
 
     // A withdraws the IPv6 route -> B removes it
     assert a.withdraw_local_v6_route(pfx6)

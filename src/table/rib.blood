@@ -20,6 +20,10 @@ pub struct Path {
     pub from_rr_client: bool = false,
     pub originator_id: Option<u32> = .None,
     pub cluster_list: Vec<u32> = [],
+    pub path_id: u32 = 0u32,
+    pub stale: bool = false,
+    pub ext_communities: Vec<ExtCommunity> = [],
+    pub large_communities: Vec<LargeCommunity> = [],
 }
 
 /// A single received or locally injected BGP IPv6 unicast path entry (RFC 4760).
@@ -39,6 +43,10 @@ pub struct Ipv6Path {
     pub from_rr_client: bool = false,
     pub originator_id: Option<u32> = .None,
     pub cluster_list: Vec<u32> = [],
+    pub path_id: u32 = 0u32,
+    pub stale: bool = false,
+    pub ext_communities: Vec<ExtCommunity> = [],
+    pub large_communities: Vec<LargeCommunity> = [],
 }
 
 /// Result of applying an IPv6 UPDATE delta to a [[RibTable]].
@@ -215,6 +223,10 @@ pub fn compare_paths(a: Path, b: Path) -> std.Ordering {
     if a.peer_ip != b.peer_ip {
         return if a.peer_ip < b.peer_ip { .Less } else { .Greater }
     }
+    // 8. Lowest ADD-PATH path_id wins (deterministic tie-breaker)
+    if a.path_id != b.path_id {
+        return if a.path_id < b.path_id { .Less } else { .Greater }
+    }
     .Equal
 }
 
@@ -253,6 +265,9 @@ pub fn compare_v6_paths(a: Ipv6Path, b: Ipv6Path) -> std.Ordering {
     }
     if a.peer_ip != b.peer_ip {
         return if a.peer_ip < b.peer_ip { .Less } else { .Greater }
+    }
+    if a.path_id != b.path_id {
+        return if a.path_id < b.path_id { .Less } else { .Greater }
     }
     .Equal
 }
@@ -351,11 +366,12 @@ pub fn RibTable.v6_path_count(t: RibTable) -> u64 {
     total
 }
 
-/// Insert or replace a path from `path.peer_ip` for `path.prefix`, then re-run best-path selection.
+/// Insert or replace a path from `(path.peer_ip, path.path_id)` for `path.prefix`, then re-run best-path selection.
 /// Returns `true` if the Loc-RIB best path changed.
 pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
     let key: u64 = path.prefix.to_key()
     let peer_ip: u32 = path.peer_ip
+    let path_id: u32 = path.path_id
     let .Some(idx) = t.entries.index_of_opt(key) else {
         t.entries.insert(key, [move path])
         record_peer_v4(mut t.peer_v4, peer_ip, key)
@@ -364,13 +380,15 @@ pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
 
     let existing_pos: Option<u64> = .None
     let prev_best_peer: u32 = 0u32
+    let prev_best_pid: u32 = 0u32
     let had_entries: bool = false
     t.entries.with_value_mut(idx) { mut ps =>
         if !ps.is_empty() {
             had_entries = true
             prev_best_peer = ps[0u64].peer_ip
+            prev_best_pid = ps[0u64].path_id
             for i in 0u64..ps.len() {
-                if ps[i].peer_ip == peer_ip {
+                if ps[i].peer_ip == peer_ip && ps[i].path_id == path_id {
                     existing_pos = .Some(i)
                     break
                 }
@@ -382,7 +400,7 @@ pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
         record_peer_v4(mut t.peer_v4, peer_ip, key)
     }
 
-    let prev_best_clone: Option<Path> = if had_entries && prev_best_peer == peer_ip {
+    let prev_best_clone: Option<Path> = if had_entries && prev_best_peer == peer_ip && prev_best_pid == path_id {
         match t.entries.get_view(key) {
             .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
             _ => .None,
@@ -391,7 +409,7 @@ pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
         .None
     }
 
-    // Append by move without cloning, then swap-replace if the same peer already had a path.
+    // Append by move without cloning, then swap-replace if the same (peer, path_id) already had a path.
     std.Map.push_at(mut t.entries, idx, move path)
 
     let changed: bool = false
@@ -407,7 +425,7 @@ pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
         if !had_entries {
             changed = true
         } else {
-            changed = ps[0u64].peer_ip != prev_best_peer
+            changed = ps[0u64].peer_ip != prev_best_peer || ps[0u64].path_id != prev_best_pid
         }
     }
     if prev_best_clone is .Some(pb) {
@@ -419,9 +437,9 @@ pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
     changed
 }
 
-/// Withdraw `prefix` learned from `peer_ip`.
+/// Withdraw `prefix` learned from `(peer_ip, path_id)`.
 /// Returns `true` if a matching path was removed.
-pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -> bool {
+pub fn RibTable.withdraw_prefix_path_id(mut t: RibTable, prefix: Prefix, peer_ip: u32, path_id: u32) -> bool {
     let key: u64 = prefix.to_key()
     let .Some(idx) = t.entries.index_of_opt(key) else {
         return false
@@ -430,7 +448,7 @@ pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -
     let became_empty: bool = false
     t.entries.with_value_mut(idx) { mut ps =>
         for i in 0u64..ps.len() {
-            if ps[i].peer_ip == peer_ip {
+            if ps[i].peer_ip == peer_ip && ps[i].path_id == path_id {
                 let _ = try std.Vec.swap_remove(mut ps, i)
                 found = true
                 break
@@ -439,7 +457,7 @@ pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -
         if found {
             if ps.is_empty() {
                 became_empty = true
-            } else {
+            } else if ps.len() > 1u64 {
                 sort_paths(mut ps)
             }
         }
@@ -450,14 +468,52 @@ pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -
     found
 }
 
+/// Withdraw `prefix` learned from `peer_ip` (`path_id = 0`).
+/// Returns `true` if a matching path was removed.
+pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -> bool {
+    t.withdraw_prefix_path_id(prefix, peer_ip, 0u32)
+}
+
 /// Withdraw all paths learned from `peer_ip` (e.g. when a session drops).
-/// Runs in O(peer's routes) via the `peer_v4` reverse index.
-/// Returns the list of withdrawn prefixes that no longer have a best path.
+/// Adaptive: uses a single sequential bucket scan + `clear()`/`retain()` for bulk drops
+/// and the `peer_v4` reverse index (O(peer's routes)) for sparse drops.
 pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
     let .Some(keys) = t.peer_v4.remove(peer_ip) else {
         return []
     }
     let removed_prefixes: Vec<Prefix> = []
+    let n: u64 = t.entries.len()
+    if keys.len() * 4u64 >= n {
+        let empty_count: u64 = 0u64
+        for idx in 0u64..n {
+            t.entries.with_value_mut(idx) { mut ps =>
+                let removed_prefix: Option<Prefix> = .None
+                let i: u64 = 0u64
+                while i < ps.len() {
+                    if ps[i].peer_ip == peer_ip {
+                        removed_prefix = .Some(ps[i].prefix)
+                        let _ = try std.Vec.swap_remove(mut ps, i)
+                    } else {
+                        i += 1u64
+                    }
+                }
+                if removed_prefix is .Some(pfx) {
+                    if ps.is_empty() {
+                        removed_prefixes.push(pfx)
+                        empty_count += 1u64
+                    } else if ps.len() > 1u64 {
+                        sort_paths(mut ps)
+                    }
+                }
+            }
+        }
+        if empty_count == n {
+            t.entries.clear()
+        } else if empty_count > 0u64 {
+            t.entries.retain { _k, ps => !ps.is_empty() }
+        }
+        return removed_prefixes
+    }
     let empty_keys: Vec<u64> = []
     for key in keys {
         let .Some(idx) = t.entries.index_of_opt(key) else {
@@ -485,13 +541,99 @@ pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
         }
     }
     if empty_keys.len() == t.entries.len() {
-        t.entries = Map.new()
+        t.entries.clear()
     } else {
         for key in empty_keys {
             let _ = t.entries.remove(key)
         }
     }
     removed_prefixes
+}
+
+/// Mark all IPv4 paths from `peer_ip` as stale (RFC 4724 Graceful Restart).
+pub fn RibTable.mark_peer_stale(mut t: RibTable, peer_ip: u32) -> u64 {
+    let marked: u64 = 0u64
+    let n: u64 = t.entries.len()
+    for idx in 0u64..n {
+        t.entries.with_value_mut(idx) { mut ps =>
+            for i in 0u64..ps.len() {
+                if ps[i].peer_ip == peer_ip && !ps[i].stale {
+                    ps[i].stale = true
+                    marked += 1u64
+                }
+            }
+        }
+    }
+    marked
+}
+
+/// Sweep stale IPv4 paths from `peer_ip` after EOR or GR timer expiration (RFC 4724).
+pub fn RibTable.sweep_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
+    let removed_prefixes: Vec<Prefix> = []
+    let n: u64 = t.entries.len()
+    let empty_count: u64 = 0u64
+    for idx in 0u64..n {
+        t.entries.with_value_mut(idx) { mut ps =>
+            let removed_prefix: Option<Prefix> = .None
+            let i: u64 = 0u64
+            while i < ps.len() {
+                if ps[i].peer_ip == peer_ip && ps[i].stale {
+                    removed_prefix = .Some(ps[i].prefix)
+                    let _ = try std.Vec.swap_remove(mut ps, i)
+                } else {
+                    i += 1u64
+                }
+            }
+            if removed_prefix is .Some(pfx) {
+                if ps.is_empty() {
+                    removed_prefixes.push(pfx)
+                    empty_count += 1u64
+                } else if ps.len() > 1u64 {
+                    sort_paths(mut ps)
+                }
+            }
+        }
+    }
+    if empty_count == n && n > 0u64 {
+        t.entries.clear()
+    } else if empty_count > 0u64 {
+        t.entries.retain { _k, ps => !ps.is_empty() }
+    }
+    removed_prefixes
+}
+
+/// Return all stored IPv4 paths for `prefix` (best-first, for ADD-PATH).
+pub fn RibTable.paths_for_prefix(t: RibTable, prefix: Prefix) -> Vec<Path> {
+    match t.entries.get_view(prefix.to_key()) {
+        .Some(ps) => {
+            let out: Vec<Path> = Vec.with_capacity<Path>(ps.len())
+            for p in ps.view_of() {
+                out.push(p.clone())
+            }
+            out
+        },
+        .None => [],
+    }
+}
+
+/// Count total live IPv4 + IPv6 paths currently learned from `peer_ip` (for max-prefix limit).
+pub fn RibTable.peer_prefix_count(t: RibTable, peer_ip: u32) -> u64 {
+    let total: u64 = 0u64
+    t.entries.for_each { _k, ps =>
+        for p in ps {
+            if p.peer_ip == peer_ip {
+                total += 1u64
+            }
+        }
+    }
+    t.v6_entries.for_each { _k, ps =>
+        for p in ps {
+            if p.peer_ip == peer_ip {
+                total += 1u64
+            }
+        }
+    }
+    total
 }
 
 /// Return the current best (Loc-RIB) path for `prefix`.
@@ -542,9 +684,11 @@ pub fn RibTable.apply_update_with_policy(
     let advertised: Vec<Path> = []
     let withdrawn: Vec<Prefix> = []
 
-    for pfx in upd.withdrawn {
+    for wi in 0u64..upd.withdrawn.len() {
+        let pfx: Prefix = upd.withdrawn[wi]
+        let wpid: u32 = path_id_at(upd.withdrawn_path_ids, wi)
         let prev: Option<Path> = t.best_path(pfx)
-        if t.withdraw_prefix(pfx, peer_ip) {
+        if t.withdraw_prefix_path_id(pfx, peer_ip, wpid) {
             let next: Option<Path> = t.best_path(pfx)
             match next {
                 .Some(np) => {
@@ -572,6 +716,8 @@ pub fn RibTable.apply_update_with_policy(
     let med: Option<u32> = .None
     let local_pref: u32 = DEFAULT_LOCAL_PREF
     let communities: Vec<u32> = []
+    let ext_communities: Vec<ExtCommunity> = []
+    let large_communities: Vec<LargeCommunity> = []
     let originator_id: Option<u32> = .None
     let cluster_list: Vec<u32> = []
 
@@ -588,6 +734,8 @@ pub fn RibTable.apply_update_with_policy(
             },
             .AtomicAggregate => (),
             .Communities(cs) => communities = cs.clone(),
+            .ExtCommunities(ecs) => ext_communities = ecs.clone(),
+            .LargeCommunities(lcs) => large_communities = lcs.clone(),
             .OriginatorId(oid) => {
                 if is_ibgp {
                     originator_id = .Some(oid)
@@ -611,7 +759,9 @@ pub fn RibTable.apply_update_with_policy(
         return UpdateDelta { advertised, withdrawn }
     }
 
-    for pfx in upd.nlri {
+    for ni in 0u64..upd.nlri.len() {
+        let pfx: Prefix = upd.nlri[ni]
+        let pid: u32 = path_id_at(upd.nlri_path_ids, ni)
         let p: Path = Path {
             prefix: pfx,
             peer_ip,
@@ -627,12 +777,16 @@ pub fn RibTable.apply_update_with_policy(
             from_rr_client,
             originator_id,
             cluster_list: cluster_list.clone(),
+            path_id: pid,
+            stale: false,
+            ext_communities: ext_communities.clone(),
+            large_communities: large_communities.clone(),
         }
         if import_policy is .Some(chain) {
             let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut p, peer_ip)
             if disp is .Reject {
                 let prev: Option<Path> = t.best_path(pfx)
-                if t.withdraw_prefix(pfx, peer_ip) {
+                if t.withdraw_prefix_path_id(pfx, peer_ip, pid) {
                     let next: Option<Path> = t.best_path(pfx)
                     match next {
                         .Some(np) => {
@@ -754,6 +908,12 @@ pub fn build_update_for_peer_policy(
     if !work_path.communities.is_empty() {
         attrs.push(.Communities(work_path.communities.clone()))
     }
+    if !work_path.ext_communities.is_empty() {
+        attrs.push(.ExtCommunities(work_path.ext_communities.clone()))
+    }
+    if !work_path.large_communities.is_empty() {
+        attrs.push(.LargeCommunities(work_path.large_communities.clone()))
+    }
     if reflecting {
         let oid: u32 = work_path.originator_id ?? work_path.peer_bgp_id
         attrs.push(.OriginatorId(oid))
@@ -764,6 +924,34 @@ pub fn build_update_for_peer_policy(
         attrs,
         nlri: [work_path.prefix],
     })
+}
+
+/// Build up to `max_paths` outbound IPv4 ADD-PATH UPDATEs (RFC 7911) with sequential path IDs.
+pub fn build_addpath_updates_for_peer(
+    local_as: u32,
+    local_ip: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    peer_is_rr_client: bool,
+    paths: Vec<Path>,
+    max_paths: u8,
+    export_policy: Option<CompiledPolicyChain>,
+) -> Vec<UpdateMessage> {
+    let out: Vec<UpdateMessage> = []
+    let limit: u64 = max_paths.to_u64()
+    let next_pid: u32 = 1u32
+    for p in paths {
+        if out.len() >= limit {
+            break
+        }
+        if build_update_for_peer_policy(local_as, local_ip, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, p, export_policy) is .Some(upd) {
+            upd.nlri_path_ids = [next_pid]
+            next_pid += 1u32
+            out.push(move upd)
+        }
+    }
+    out
 }
 
 /// Build an outbound IPv4 UPDATE for advertising `path`, applying split-horizon and
@@ -796,6 +984,7 @@ pub fn build_update_for_peer(
 pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
     let key: Ipv6Prefix = path.prefix
     let peer_ip: u32 = path.peer_ip
+    let path_id: u32 = path.path_id
     let .Some(idx) = t.v6_entries.index_of_opt(key) else {
         t.v6_entries.insert(key, [move path])
         record_peer_v6(mut t.peer_v6, peer_ip, key)
@@ -804,13 +993,15 @@ pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
 
     let existing_pos: Option<u64> = .None
     let prev_best_peer: u32 = 0u32
+    let prev_best_pid: u32 = 0u32
     let had_entries: bool = false
     t.v6_entries.with_value_mut(idx) { mut ps =>
         if !ps.is_empty() {
             had_entries = true
             prev_best_peer = ps[0u64].peer_ip
+            prev_best_pid = ps[0u64].path_id
             for i in 0u64..ps.len() {
-                if ps[i].peer_ip == peer_ip {
+                if ps[i].peer_ip == peer_ip && ps[i].path_id == path_id {
                     existing_pos = .Some(i)
                     break
                 }
@@ -822,7 +1013,7 @@ pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
         record_peer_v6(mut t.peer_v6, peer_ip, key)
     }
 
-    let prev_best_clone: Option<Ipv6Path> = if had_entries && prev_best_peer == peer_ip {
+    let prev_best_clone: Option<Ipv6Path> = if had_entries && prev_best_peer == peer_ip && prev_best_pid == path_id {
         match t.v6_entries.get_view(key) {
             .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
             _ => .None,
@@ -846,7 +1037,7 @@ pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
         if !had_entries {
             changed = true
         } else {
-            changed = ps[0u64].peer_ip != prev_best_peer
+            changed = ps[0u64].peer_ip != prev_best_peer || ps[0u64].path_id != prev_best_pid
         }
     }
     if prev_best_clone is .Some(pb) {
@@ -858,8 +1049,8 @@ pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
     changed
 }
 
-/// Withdraw an IPv6 unicast prefix learned from `peer_ip`.
-pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip: u32) -> bool {
+/// Withdraw an IPv6 unicast prefix learned from `(peer_ip, path_id)`.
+pub fn RibTable.withdraw_v6_prefix_path_id(mut t: RibTable, prefix: Ipv6Prefix, peer_ip: u32, path_id: u32) -> bool {
     let .Some(idx) = t.v6_entries.index_of_opt(prefix) else {
         return false
     }
@@ -867,7 +1058,7 @@ pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip:
     let became_empty: bool = false
     t.v6_entries.with_value_mut(idx) { mut ps =>
         for i in 0u64..ps.len() {
-            if ps[i].peer_ip == peer_ip {
+            if ps[i].peer_ip == peer_ip && ps[i].path_id == path_id {
                 let _ = try std.Vec.swap_remove(mut ps, i)
                 found = true
                 break
@@ -876,7 +1067,7 @@ pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip:
         if found {
             if ps.is_empty() {
                 became_empty = true
-            } else {
+            } else if ps.len() > 1u64 {
                 sort_v6_paths(mut ps)
             }
         }
@@ -887,13 +1078,51 @@ pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip:
     found
 }
 
+/// Withdraw an IPv6 unicast prefix learned from `peer_ip` (`path_id = 0`).
+pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip: u32) -> bool {
+    t.withdraw_v6_prefix_path_id(prefix, peer_ip, 0u32)
+}
+
 /// Withdraw all IPv6 unicast paths learned from `peer_ip`.
-/// Runs in O(peer's routes) via the `peer_v6` reverse index.
+/// Adaptive: uses a single sequential bucket scan + `clear()`/`retain()` for bulk drops
+/// and the `peer_v6` reverse index (O(peer's routes)) for sparse drops.
 pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefix> {
     let .Some(keys) = t.peer_v6.remove(peer_ip) else {
         return []
     }
     let removed_prefixes: Vec<Ipv6Prefix> = []
+    let n: u64 = t.v6_entries.len()
+    if keys.len() * 4u64 >= n {
+        let empty_count: u64 = 0u64
+        for idx in 0u64..n {
+            t.v6_entries.with_value_mut(idx) { mut ps =>
+                let removed_prefix: Option<Ipv6Prefix> = .None
+                let i: u64 = 0u64
+                while i < ps.len() {
+                    if ps[i].peer_ip == peer_ip {
+                        removed_prefix = .Some(ps[i].prefix)
+                        let _ = try std.Vec.swap_remove(mut ps, i)
+                    } else {
+                        i += 1u64
+                    }
+                }
+                if removed_prefix is .Some(pfx) {
+                    if ps.is_empty() {
+                        removed_prefixes.push(pfx)
+                        empty_count += 1u64
+                    } else if ps.len() > 1u64 {
+                        sort_v6_paths(mut ps)
+                    }
+                }
+            }
+        }
+        if empty_count == n {
+            t.v6_entries.clear()
+        } else if empty_count > 0u64 {
+            t.v6_entries.retain { _k, ps => !ps.is_empty() }
+        }
+        return removed_prefixes
+    }
     let empty_keys: Vec<Ipv6Prefix> = []
     for key in keys {
         let .Some(idx) = t.v6_entries.index_of_opt(key) else {
@@ -921,13 +1150,79 @@ pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefi
         }
     }
     if empty_keys.len() == t.v6_entries.len() {
-        t.v6_entries = Map.new()
+        t.v6_entries.clear()
     } else {
         for pfx in empty_keys {
             let _ = t.v6_entries.remove(pfx)
         }
     }
     removed_prefixes
+}
+
+/// Mark all IPv6 paths from `peer_ip` as stale (RFC 4724 Graceful Restart).
+pub fn RibTable.mark_v6_peer_stale(mut t: RibTable, peer_ip: u32) -> u64 {
+    let marked: u64 = 0u64
+    let n: u64 = t.v6_entries.len()
+    for idx in 0u64..n {
+        t.v6_entries.with_value_mut(idx) { mut ps =>
+            for i in 0u64..ps.len() {
+                if ps[i].peer_ip == peer_ip && !ps[i].stale {
+                    ps[i].stale = true
+                    marked += 1u64
+                }
+            }
+        }
+    }
+    marked
+}
+
+/// Sweep stale IPv6 paths from `peer_ip` after EOR or GR timer expiration (RFC 4724).
+pub fn RibTable.sweep_v6_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefix> {
+    let removed_prefixes: Vec<Ipv6Prefix> = []
+    let n: u64 = t.v6_entries.len()
+    let empty_count: u64 = 0u64
+    for idx in 0u64..n {
+        t.v6_entries.with_value_mut(idx) { mut ps =>
+            let removed_prefix: Option<Ipv6Prefix> = .None
+            let i: u64 = 0u64
+            while i < ps.len() {
+                if ps[i].peer_ip == peer_ip && ps[i].stale {
+                    removed_prefix = .Some(ps[i].prefix)
+                    let _ = try std.Vec.swap_remove(mut ps, i)
+                } else {
+                    i += 1u64
+                }
+            }
+            if removed_prefix is .Some(pfx) {
+                if ps.is_empty() {
+                    removed_prefixes.push(pfx)
+                    empty_count += 1u64
+                } else if ps.len() > 1u64 {
+                    sort_v6_paths(mut ps)
+                }
+            }
+        }
+    }
+    if empty_count == n && n > 0u64 {
+        t.v6_entries.clear()
+    } else if empty_count > 0u64 {
+        t.v6_entries.retain { _k, ps => !ps.is_empty() }
+    }
+    removed_prefixes
+}
+
+/// Return all stored IPv6 paths for `prefix` (best-first, for ADD-PATH).
+pub fn RibTable.v6_paths_for_prefix(t: RibTable, prefix: Ipv6Prefix) -> Vec<Ipv6Path> {
+    match t.v6_entries.get_view(prefix) {
+        .Some(ps) => {
+            let out: Vec<Ipv6Path> = Vec.with_capacity<Ipv6Path>(ps.len())
+            for p in ps.view_of() {
+                out.push(p.clone())
+            }
+            out
+        },
+        .None => [],
+    }
 }
 
 /// Return the current best IPv6 unicast path for `prefix`.
@@ -972,6 +1267,8 @@ pub fn RibTable.apply_v6_update_with_policy(
     let med: Option<u32> = .None
     let local_pref: u32 = DEFAULT_LOCAL_PREF
     let communities: Vec<u32> = []
+    let ext_communities: Vec<ExtCommunity> = []
+    let large_communities: Vec<LargeCommunity> = []
     let originator_id: Option<u32> = .None
     let cluster_list: Vec<u32> = []
     let mp_reach_nh: Option<Ipv6Addr> = .None
@@ -989,6 +1286,8 @@ pub fn RibTable.apply_v6_update_with_policy(
                 }
             },
             .Communities(cs) => communities = cs.clone(),
+            .ExtCommunities(ecs) => ext_communities = ecs.clone(),
+            .LargeCommunities(lcs) => large_communities = lcs.clone(),
             .OriginatorId(oid) => {
                 if is_ibgp {
                     originator_id = .Some(oid)
@@ -1018,9 +1317,11 @@ pub fn RibTable.apply_v6_update_with_policy(
         }
     }
 
-    for pfx in mp_unreach_nlri {
+    for wi in 0u64..mp_unreach_nlri.len() {
+        let pfx: Ipv6Prefix = mp_unreach_nlri[wi]
+        let wpid: u32 = path_id_at(upd.mp_unreach_path_ids, wi)
         let prev: Option<Ipv6Path> = t.best_v6_path(pfx)
-        if t.withdraw_v6_prefix(pfx, peer_ip) {
+        if t.withdraw_v6_prefix_path_id(pfx, peer_ip, wpid) {
             let next: Option<Ipv6Path> = t.best_v6_path(pfx)
             match next {
                 .Some(np) => {
@@ -1050,7 +1351,9 @@ pub fn RibTable.apply_v6_update_with_policy(
         return Ipv6UpdateDelta { advertised, withdrawn }
     }
 
-    for pfx in mp_reach_nlri {
+    for ni in 0u64..mp_reach_nlri.len() {
+        let pfx: Ipv6Prefix = mp_reach_nlri[ni]
+        let pid: u32 = path_id_at(upd.mp_reach_path_ids, ni)
         let p: Ipv6Path = Ipv6Path {
             prefix: pfx,
             peer_ip,
@@ -1066,12 +1369,16 @@ pub fn RibTable.apply_v6_update_with_policy(
             from_rr_client,
             originator_id,
             cluster_list: cluster_list.clone(),
+            path_id: pid,
+            stale: false,
+            ext_communities: ext_communities.clone(),
+            large_communities: large_communities.clone(),
         }
         if import_policy is .Some(chain) {
             let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut p, peer_ip)
             if disp is .Reject {
                 let prev: Option<Ipv6Path> = t.best_v6_path(pfx)
-                if t.withdraw_v6_prefix(pfx, peer_ip) {
+                if t.withdraw_v6_prefix_path_id(pfx, peer_ip, pid) {
                     let next: Option<Ipv6Path> = t.best_v6_path(pfx)
                     match next {
                         .Some(np) => {
@@ -1178,6 +1485,12 @@ pub fn build_v6_update_for_peer_policy(
     if !work_path.communities.is_empty() {
         attrs.push(.Communities(work_path.communities.clone()))
     }
+    if !work_path.ext_communities.is_empty() {
+        attrs.push(.ExtCommunities(work_path.ext_communities.clone()))
+    }
+    if !work_path.large_communities.is_empty() {
+        attrs.push(.LargeCommunities(work_path.large_communities.clone()))
+    }
     if reflecting {
         let oid: u32 = work_path.originator_id ?? work_path.peer_bgp_id
         attrs.push(.OriginatorId(oid))
@@ -1188,6 +1501,33 @@ pub fn build_v6_update_for_peer_policy(
         attrs,
         nlri: [],
     })
+}
+
+/// Build up to `max_paths` outbound IPv6 ADD-PATH UPDATEs (RFC 7911) with sequential path IDs.
+pub fn build_v6_addpath_updates_for_peer(
+    local_as: u32,
+    cluster_id: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    peer_is_rr_client: bool,
+    paths: Vec<Ipv6Path>,
+    max_paths: u8,
+    export_policy: Option<CompiledPolicyChain>,
+) -> Vec<UpdateMessage> {
+    let out: Vec<UpdateMessage> = []
+    let limit: u64 = max_paths.to_u64()
+    let next_pid: u32 = 1u32
+    for p in paths {
+        if out.len() >= limit {
+            break
+        }
+        if build_v6_update_for_peer_policy(local_as, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, p, export_policy) is .Some(upd) {
+            upd.mp_reach_path_ids = [next_pid]
+            next_pid += 1u32
+            out.push(move upd)
+        }
+    }
+    out
 }
 
 /// Build an outbound IPv6 unicast UPDATE (`MP_REACH_NLRI`) with split-horizon & RR rules.

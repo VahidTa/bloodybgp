@@ -220,6 +220,18 @@ pub struct CommunityAction {
     pub communities: Vec<u32>,
 }
 
+@derive(Eq, Show)
+pub struct ExtCommunityAction {
+    pub kind: CommunityActionKind,
+    pub communities: Vec<ExtCommunity>,
+}
+
+@derive(Eq, Show)
+pub struct LargeCommunityAction {
+    pub kind: CommunityActionKind,
+    pub communities: Vec<LargeCommunity>,
+}
+
 /// MED modification operation.
 @derive(Copy, Eq, Show)
 pub enum MedAction {
@@ -234,6 +246,8 @@ pub enum PolicyCondition {
     Neighbor(u32),
     AsPath(AsPathMatch),
     Community { values: Vec<u32>, option: MatchOption },
+    ExtCommunity { values: Vec<ExtCommunity>, option: MatchOption },
+    LargeCommunity { values: Vec<LargeCommunity>, option: MatchOption },
     LocalPrefEq(u32),
     MedEq(u32),
     Origin(Origin),
@@ -249,6 +263,8 @@ pub struct PolicyActions {
     pub as_prepend_asn: Option<u32> = .None,
     pub as_prepend_count: u8 = 0u8,
     pub community_actions: Vec<CommunityAction> = [],
+    pub ext_community_actions: Vec<ExtCommunityAction> = [],
+    pub large_community_actions: Vec<LargeCommunityAction> = [],
     pub next_hop_v4: Option<u32> = .None,
     pub next_hop_v6: Option<Ipv6Addr> = .None,
 }
@@ -283,6 +299,8 @@ pub enum CompiledCondition {
     Neighbor(u32),
     AsPath(AsPathMatch),
     Community { values: Vec<u32>, option: MatchOption },
+    ExtCommunity { values: Vec<ExtCommunity>, option: MatchOption },
+    LargeCommunity { values: Vec<LargeCommunity>, option: MatchOption },
     LocalPrefEq(u32),
     MedEq(u32),
     Origin(Origin),
@@ -419,6 +437,146 @@ fn apply_community_actions(mut comms: Vec<u32>, actions: Vec<CommunityAction>) {
     }
 }
 
+fn contains_ext(list: Vec<ExtCommunity>, val: ExtCommunity) -> bool {
+    for x in list {
+        if x == val {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_large(list: Vec<LargeCommunity>, val: LargeCommunity) -> bool {
+    for x in list {
+        if x == val {
+            return true
+        }
+    }
+    false
+}
+
+fn match_ext_communities(route_comms: Vec<ExtCommunity>, target_comms: Vec<ExtCommunity>, option: MatchOption) -> bool {
+    if target_comms.is_empty() {
+        return match option {
+            .Invert => true,
+            .Any | .All => false,
+        }
+    }
+    match option {
+        .Any => {
+            for t in target_comms {
+                if contains_ext(route_comms, t) {
+                    return true
+                }
+            }
+            false
+        },
+        .All => {
+            for t in target_comms {
+                if !contains_ext(route_comms, t) {
+                    return false
+                }
+            }
+            true
+        },
+        .Invert => {
+            for t in target_comms {
+                if contains_ext(route_comms, t) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+fn match_large_communities(route_comms: Vec<LargeCommunity>, target_comms: Vec<LargeCommunity>, option: MatchOption) -> bool {
+    if target_comms.is_empty() {
+        return match option {
+            .Invert => true,
+            .Any | .All => false,
+        }
+    }
+    match option {
+        .Any => {
+            for t in target_comms {
+                if contains_large(route_comms, t) {
+                    return true
+                }
+            }
+            false
+        },
+        .All => {
+            for t in target_comms {
+                if !contains_large(route_comms, t) {
+                    return false
+                }
+            }
+            true
+        },
+        .Invert => {
+            for t in target_comms {
+                if contains_large(route_comms, t) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+fn apply_ext_community_actions(mut comms: Vec<ExtCommunity>, actions: Vec<ExtCommunityAction>) {
+    for ca in actions {
+        match ca.kind {
+            .Add => {
+                for c in ca.communities {
+                    if !contains_ext(comms, c) {
+                        comms.push(c)
+                    }
+                }
+            },
+            .Remove => {
+                let kept: Vec<ExtCommunity> = Vec.with_capacity<ExtCommunity>(comms.len())
+                for c in comms {
+                    if !contains_ext(ca.communities, c) {
+                        kept.push(c)
+                    }
+                }
+                comms = kept
+            },
+            .Replace => {
+                comms = ca.communities.clone()
+            },
+        }
+    }
+}
+
+fn apply_large_community_actions(mut comms: Vec<LargeCommunity>, actions: Vec<LargeCommunityAction>) {
+    for ca in actions {
+        match ca.kind {
+            .Add => {
+                for c in ca.communities {
+                    if !contains_large(comms, c) {
+                        comms.push(c)
+                    }
+                }
+            },
+            .Remove => {
+                let kept: Vec<LargeCommunity> = Vec.with_capacity<LargeCommunity>(comms.len())
+                for c in comms {
+                    if !contains_large(ca.communities, c) {
+                        kept.push(c)
+                    }
+                }
+                comms = kept
+            },
+            .Replace => {
+                comms = ca.communities.clone()
+            },
+        }
+    }
+}
+
 fn statement_matches_v4(stmt: CompiledStatement, path: Path, match_peer_ip: u32) -> bool {
     for cond in stmt.conditions {
         let ok: bool = match cond {
@@ -426,6 +584,8 @@ fn statement_matches_v4(stmt: CompiledStatement, path: Path, match_peer_ip: u32)
             .Neighbor(ip) => match_peer_ip == ip,
             .AsPath(m) => matches_as_path(m, path.as_path),
             .Community { values, option } => match_communities(path.communities, values, option),
+            .ExtCommunity { values, option } => match_ext_communities(path.ext_communities, values, option),
+            .LargeCommunity { values, option } => match_large_communities(path.large_communities, values, option),
             .LocalPrefEq(lp) => path.local_pref == lp,
             .MedEq(m) => path.med == .Some(m),
             .Origin(o) => path.origin == o,
@@ -445,6 +605,8 @@ fn statement_matches_v6(stmt: CompiledStatement, path: Ipv6Path, match_peer_ip: 
             .Neighbor(ip) => match_peer_ip == ip,
             .AsPath(m) => matches_as_path(m, path.as_path),
             .Community { values, option } => match_communities(path.communities, values, option),
+            .ExtCommunity { values, option } => match_ext_communities(path.ext_communities, values, option),
+            .LargeCommunity { values, option } => match_large_communities(path.large_communities, values, option),
             .LocalPrefEq(lp) => path.local_pref == lp,
             .MedEq(m) => path.med == .Some(m),
             .Origin(o) => path.origin == o,
@@ -486,6 +648,12 @@ pub fn CompiledPolicyChain.eval_v4(
             if !stmt.actions.community_actions.is_empty() {
                 apply_community_actions(mut path.communities, stmt.actions.community_actions)
             }
+            if !stmt.actions.ext_community_actions.is_empty() {
+                apply_ext_community_actions(mut path.ext_communities, stmt.actions.ext_community_actions)
+            }
+            if !stmt.actions.large_community_actions.is_empty() {
+                apply_large_community_actions(mut path.large_communities, stmt.actions.large_community_actions)
+            }
             if stmt.actions.next_hop_v4 is .Some(nh) {
                 path.next_hop = nh
                 nh_override = .Some(nh)
@@ -526,6 +694,12 @@ pub fn CompiledPolicyChain.eval_v6(
             }
             if !stmt.actions.community_actions.is_empty() {
                 apply_community_actions(mut path.communities, stmt.actions.community_actions)
+            }
+            if !stmt.actions.ext_community_actions.is_empty() {
+                apply_ext_community_actions(mut path.ext_communities, stmt.actions.ext_community_actions)
+            }
+            if !stmt.actions.large_community_actions.is_empty() {
+                apply_large_community_actions(mut path.large_communities, stmt.actions.large_community_actions)
             }
             if stmt.actions.next_hop_v6 is .Some(nh) {
                 path.next_hop = nh
@@ -663,6 +837,8 @@ pub fn PolicyEngine.compile(e: PolicyEngine, assignment: PolicyAssignment) -> Co
                     .Neighbor(ip) => cconds.push(.Neighbor(ip)),
                     .AsPath(m) => cconds.push(.AsPath(m)),
                     .Community { values, option } => cconds.push(.Community { values: values.clone(), option }),
+                    .ExtCommunity { values, option } => cconds.push(.ExtCommunity { values: values.clone(), option }),
+                    .LargeCommunity { values, option } => cconds.push(.LargeCommunity { values: values.clone(), option }),
                     .LocalPrefEq(lp) => cconds.push(.LocalPrefEq(lp)),
                     .MedEq(m) => cconds.push(.MedEq(m)),
                     .Origin(o) => cconds.push(.Origin(o)),

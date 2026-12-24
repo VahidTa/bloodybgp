@@ -19,11 +19,18 @@ pub const AFI_IPV4: u16 = 1u16
 pub const AFI_IPV6: u16 = 2u16
 pub const SAFI_UNICAST: u8 = 1u8
 
-// OPEN optional parameter and capability codes (RFC 5492, RFC 6793)
+// OPEN optional parameter and capability codes (RFC 5492, RFC 6793, RFC 4724, RFC 7911)
 pub const OPT_PARAM_CAPABILITY: u8 = 2u8
 pub const CAP_MULTI_PROTOCOL: u8 = 1u8
 pub const CAP_ROUTE_REFRESH: u8 = 2u8
+pub const CAP_GRACEFUL_RESTART: u8 = 64u8
 pub const CAP_FOUR_OCTET_AS: u8 = 65u8
+pub const CAP_ADD_PATH: u8 = 69u8
+
+// ADD-PATH send/receive capability flags (RFC 7911 §4)
+pub const ADD_PATH_RECV: u8 = 1u8
+pub const ADD_PATH_SEND: u8 = 2u8
+pub const ADD_PATH_BOTH: u8 = 3u8
 
 // AS_PATH segment types (RFC 4271 §4.3)
 pub const AS_SET: u8 = 1u8
@@ -35,7 +42,7 @@ pub const ATTR_FLAG_TRANSITIVE: u8 = 0x40u8
 pub const ATTR_FLAG_PARTIAL: u8 = 0x20u8
 pub const ATTR_FLAG_EXTENDED: u8 = 0x10u8
 
-// Path attribute type codes (RFC 4271 §5.1, RFC 1997, RFC 4456, RFC 4760)
+// Path attribute type codes (RFC 4271 §5.1, RFC 1997, RFC 4360, RFC 4456, RFC 4760, RFC 8092)
 pub const ATTR_ORIGIN: u8 = 1u8
 pub const ATTR_AS_PATH: u8 = 2u8
 pub const ATTR_NEXT_HOP: u8 = 3u8
@@ -47,6 +54,8 @@ pub const ATTR_ORIGINATOR_ID: u8 = 9u8
 pub const ATTR_CLUSTER_LIST: u8 = 10u8
 pub const ATTR_MP_REACH_NLRI: u8 = 14u8
 pub const ATTR_MP_UNREACH_NLRI: u8 = 15u8
+pub const ATTR_EXT_COMMUNITIES: u8 = 16u8
+pub const ATTR_LARGE_COMMUNITIES: u8 = 32u8
 
 // NOTIFICATION error codes (RFC 4271 §4.5)
 pub const ERR_HEADER: u8 = 1u8
@@ -55,6 +64,7 @@ pub const ERR_UPDATE: u8 = 3u8
 pub const ERR_HOLD_TIMER: u8 = 4u8
 pub const ERR_FSM: u8 = 5u8
 pub const ERR_CEASE: u8 = 6u8
+pub const CEASE_SUB_MAX_PREFIXES: u8 = 1u8
 
 // NOTIFICATION OPEN error subcodes
 pub const OPEN_SUB_UNSUPPORTED_VERSION: u8 = 1u8
@@ -412,6 +422,158 @@ pub fn parse_community(s: str) -> u32 fails { std.Malformed } {
     (hi.to_u32() << 16u32) | lo.to_u32()
 }
 
+/// 8-byte RFC 4360 BGP Extended Community stored in network byte order inside a `u64`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtCommunity {
+    pub raw: u64,
+}
+
+/// 12-byte RFC 8092 BGP Large Community `(global_admin:local_data1:local_data2)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct LargeCommunity {
+    pub global_admin: u32,
+    pub local_data1: u32,
+    pub local_data2: u32,
+}
+
+fn parse_hex_u64(s: str) -> u64 fails { std.Malformed } {
+    if s.is_empty() || s.len() > 16u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            fail std.Malformed { at: i }
+        }
+        val = (val << 4u64) | d
+    }
+    val
+}
+
+fn push_hex_u64_padded(v: u64, mut out: str) {
+    let digits: str = "0123456789abcdef"
+    for idx in 0u64..16u64 {
+        let shift: u64 = (15u64 - idx) * 4u64
+        let nib: u64 = (v >> shift) & 0xfu64
+        let b: u8 = digits.byte(nib)
+        let s: str = std.text.from_utf8_slice([b]) ?? "0"
+        out.push(s)
+    }
+}
+
+/// Parse an RFC 4360 Extended Community: `"rt:AA:NN"`, `"ro:AA:NN"` (2-byte or 4-byte AS), or 16-hex `"0x..."`.
+pub fn parse_ext_community(s: str) -> ExtCommunity fails { std.Malformed } {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        if s.len() != 18u64 {
+            fail std.Malformed { at: 0u64 }
+        }
+        return ExtCommunity { raw: parse_hex_u64(s[2u64..18u64])? }
+    }
+    let parts: Vec<str> = s.split(":")
+    if parts.len() == 1u64 && s.len() == 16u64 {
+        return ExtCommunity { raw: parse_hex_u64(s)? }
+    }
+    if parts.len() != 3u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let kind: str = parts[0u64].clone()
+    let sub: u64 = if kind == "rt" || kind == "RT" {
+        2u64
+    } else if kind == "ro" || kind == "RO" {
+        3u64
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let ga: u64 = try {
+        std.num.parse_u64(parts[1u64].clone())?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow => fail std.Malformed { at: 0u64 },
+    }
+    let nn: u64 = try {
+        std.num.parse_u64(parts[2u64].clone())?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow => fail std.Malformed { at: 0u64 },
+    }
+    if ga <= 65535u64 && nn <= 4294967295u64 {
+        let raw: u64 = (sub << 48u64) | (ga << 32u64) | nn
+        ExtCommunity { raw }
+    } else if ga <= 4294967295u64 && nn <= 65535u64 {
+        let raw: u64 = (2u64 << 56u64) | (sub << 48u64) | (ga << 16u64) | nn
+        ExtCommunity { raw }
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+/// Format an RFC 4360 Extended Community as `"rt:AA:NN"`, `"ro:AA:NN"`, or `"0x<16-hex>"`.
+pub fn format_ext_community(c: ExtCommunity) -> str {
+    let typ: u64 = (c.raw >> 56u64) & 0xffu64
+    let sub: u64 = (c.raw >> 48u64) & 0xffu64
+    if typ == 0u64 && (sub == 2u64 || sub == 3u64) {
+        let prefix: str = if sub == 2u64 { "rt" } else { "ro" }
+        let ga: u64 = (c.raw >> 32u64) & 0xffffu64
+        let nn: u64 = c.raw & 0xffffffffu64
+        return "$prefix:$ga:$nn"
+    }
+    if typ == 2u64 && (sub == 2u64 || sub == 3u64) {
+        let prefix: str = if sub == 2u64 { "rt" } else { "ro" }
+        let ga: u64 = (c.raw >> 16u64) & 0xffffffffu64
+        let nn: u64 = c.raw & 0xffffu64
+        return "$prefix:$ga:$nn"
+    }
+    let out: str = "0x"
+    push_hex_u64_padded(c.raw, mut out)
+    out
+}
+
+/// Parse an RFC 8092 Large Community `"GA:LD1:LD2"`.
+pub fn parse_large_community(s: str) -> LargeCommunity fails { std.Malformed } {
+    let parts: Vec<str> = s.split(":")
+    if parts.len() != 3u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let ga: u64 = try {
+        std.num.parse_u64(parts[0u64].clone())?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow => fail std.Malformed { at: 0u64 },
+    }
+    let d1: u64 = try {
+        std.num.parse_u64(parts[1u64].clone())?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow => fail std.Malformed { at: 0u64 },
+    }
+    let d2: u64 = try {
+        std.num.parse_u64(parts[2u64].clone())?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow => fail std.Malformed { at: 0u64 },
+    }
+    if ga > 4294967295u64 || d1 > 4294967295u64 || d2 > 4294967295u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    LargeCommunity {
+        global_admin: ga.to_u32(),
+        local_data1: d1.to_u32(),
+        local_data2: d2.to_u32(),
+    }
+}
+
+/// Format an RFC 8092 Large Community as `"GA:LD1:LD2"`.
+pub fn format_large_community(c: LargeCommunity) -> str {
+    "${c.global_admin}:${c.local_data1}:${c.local_data2}"
+}
+
 /// BGP ORIGIN attribute values (RFC 4271 §5.1.1).
 @derive(Copy, Eq, Show)
 pub enum Origin {
@@ -455,13 +617,39 @@ pub struct AsPathSegment {
     pub asns: Vec<u32>,
 }
 
-/// BGP optional capability (RFC 5492).
+/// Graceful Restart per-AFI/SAFI state tuple (RFC 4724 §3).
+@derive(Copy, Eq, Show)
+pub struct GrAfiState {
+    pub afi: u16,
+    pub safi: u8,
+    pub flags: u8,
+}
+
+/// ADD-PATH per-AFI/SAFI capability tuple (RFC 7911 §4).
+@derive(Copy, Eq, Show)
+pub struct AddPathCap {
+    pub afi: u16,
+    pub safi: u8,
+    pub flags: u8,
+}
+
+/// BGP optional capability (RFC 5492, RFC 4724, RFC 7911).
 @derive(Eq, Show)
 pub enum Capability {
     MultiProtocol { afi: u16, safi: u8 },
     RouteRefresh,
+    GracefulRestart { restart_flags: u8, restart_time: u16, afis: Vec<GrAfiState> },
     FourOctetAs { asn: u32 },
+    AddPath(Vec<AddPathCap>),
     Unknown { code: u8, data: Vec<u8> },
+}
+
+/// Per-session wire encoding/decoding options.
+@derive(Copy, Eq, Show)
+pub struct WireOpts {
+    pub four_byte_as: bool = true,
+    pub add_path_v4: bool = false,
+    pub add_path_v6: bool = false,
 }
 
 /// BGP OPEN message (RFC 4271 §4.2).
@@ -510,8 +698,37 @@ pub fn OpenMessage.supports_route_refresh(m: OpenMessage) -> bool {
     false
 }
 
-/// Build an OPEN message announcing IPv4/IPv6 unicast, Route Refresh, and 4-byte ASN capabilities.
-pub fn OpenMessage.new(local_as: u32, hold_time: u16, bgp_id: u32) -> OpenMessage {
+pub fn OpenMessage.gr_restart_time(m: OpenMessage) -> Option<u16> {
+    for cap in m.capabilities {
+        if cap is .GracefulRestart { restart_time, .. } {
+            return .Some(restart_time)
+        }
+    }
+    .None
+}
+
+pub fn OpenMessage.add_path_flags(m: OpenMessage, afi: u16, safi: u8) -> u8 {
+    for cap in m.capabilities {
+        if cap is .AddPath(entries) {
+            for e in entries {
+                if e.afi == afi && e.safi == safi {
+                    return e.flags
+                }
+            }
+        }
+    }
+    0u8
+}
+
+/// Build an OPEN message with optional Graceful Restart (RFC 4724) and ADD-PATH (RFC 7911) capabilities.
+pub fn OpenMessage.new_with_caps(
+    local_as: u32,
+    hold_time: u16,
+    bgp_id: u32,
+    gr_restart_time: Option<u16>,
+    add_path_send: bool,
+    add_path_recv: bool,
+) -> OpenMessage {
     let my_as: u16 = if local_as > 65535u32 { AS_TRANS } else { local_as.to_u16() }
     let caps: Vec<Capability> = [
         .MultiProtocol { afi: AFI_IPV4, safi: SAFI_UNICAST },
@@ -519,6 +736,24 @@ pub fn OpenMessage.new(local_as: u32, hold_time: u16, bgp_id: u32) -> OpenMessag
         .RouteRefresh,
         .FourOctetAs { asn: local_as },
     ]
+    if gr_restart_time is .Some(rt) {
+        caps.push(.GracefulRestart {
+            restart_flags: 0u8,
+            restart_time: rt & 0x0fffu16,
+            afis: [
+                GrAfiState { afi: AFI_IPV4, safi: SAFI_UNICAST, flags: 0u8 },
+                GrAfiState { afi: AFI_IPV6, safi: SAFI_UNICAST, flags: 0u8 },
+            ],
+        })
+    }
+    let ap_flags: u8 = (if add_path_recv { ADD_PATH_RECV } else { 0u8 })
+        | (if add_path_send { ADD_PATH_SEND } else { 0u8 })
+    if ap_flags != 0u8 {
+        caps.push(.AddPath([
+            AddPathCap { afi: AFI_IPV4, safi: SAFI_UNICAST, flags: ap_flags },
+            AddPathCap { afi: AFI_IPV6, safi: SAFI_UNICAST, flags: ap_flags },
+        ]))
+    }
     OpenMessage {
         version: BGP_VERSION,
         my_as,
@@ -528,6 +763,11 @@ pub fn OpenMessage.new(local_as: u32, hold_time: u16, bgp_id: u32) -> OpenMessag
     }
 }
 
+/// Build an OPEN message announcing IPv4/IPv6 unicast, Route Refresh, and 4-byte ASN capabilities.
+pub fn OpenMessage.new(local_as: u32, hold_time: u16, bgp_id: u32) -> OpenMessage {
+    OpenMessage.new_with_caps(local_as, hold_time, bgp_id, .None, false, false)
+}
+
 /// Outcome of RFC 7606 UPDATE error handling.
 @derive(Copy, Eq, Show)
 pub enum UpdateAction {
@@ -535,7 +775,7 @@ pub enum UpdateAction {
     TreatAsWithdraw,
 }
 
-/// BGP path attribute (RFC 4271 §5.1, RFC 4456, RFC 4760).
+/// BGP path attribute (RFC 4271 §5.1, RFC 4360, RFC 4456, RFC 4760, RFC 8092).
 @derive(Eq, Show)
 pub enum PathAttr {
     Origin(Origin),
@@ -549,10 +789,12 @@ pub enum PathAttr {
     ClusterList(Vec<u32>),
     MpReachNlri { afi: u16, safi: u8, next_hop: Vec<u8>, nlri: Vec<Ipv6Prefix> },
     MpUnreachNlri { afi: u16, safi: u8, withdrawn: Vec<Ipv6Prefix> },
+    ExtCommunities(Vec<ExtCommunity>),
+    LargeCommunities(Vec<LargeCommunity>),
     Unknown { flags: u8, code: u8, data: Vec<u8> },
 }
 
-/// BGP UPDATE message (RFC 4271 §4.3, RFC 7606).
+/// BGP UPDATE message (RFC 4271 §4.3, RFC 7606, RFC 7911).
 @derive(Eq, Show)
 pub struct UpdateMessage {
     pub withdrawn: Vec<Prefix>,
@@ -560,6 +802,38 @@ pub struct UpdateMessage {
     pub nlri: Vec<Prefix>,
     pub rfc7606_action: UpdateAction = .Normal,
     pub discarded_attrs: u8 = 0u8,
+    pub withdrawn_path_ids: Vec<u32> = [],
+    pub nlri_path_ids: Vec<u32> = [],
+    pub mp_reach_path_ids: Vec<u32> = [],
+    pub mp_unreach_path_ids: Vec<u32> = [],
+}
+
+/// Build an IPv4 unicast End-of-RIB (EOR) marker (RFC 4724 §2).
+pub fn UpdateMessage.eor_v4() -> UpdateMessage {
+    UpdateMessage { withdrawn: [], attrs: [], nlri: [] }
+}
+
+/// Build an IPv6 unicast End-of-RIB (EOR) marker (RFC 4724 §2).
+pub fn UpdateMessage.eor_v6() -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: [],
+        attrs: [.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: [] }],
+        nlri: [],
+    }
+}
+
+pub fn UpdateMessage.is_eor_v4(u: UpdateMessage) -> bool {
+    u.withdrawn.is_empty() && u.attrs.is_empty() && u.nlri.is_empty()
+}
+
+pub fn UpdateMessage.is_eor_v6(u: UpdateMessage) -> bool {
+    if !u.withdrawn.is_empty() || !u.nlri.is_empty() || u.attrs.len() != 1u64 {
+        return false
+    }
+    match u.attrs[0u64] {
+        .MpUnreachNlri { afi, safi, withdrawn } => afi == AFI_IPV6 && safi == SAFI_UNICAST && withdrawn.is_empty(),
+        _ => false,
+    }
 }
 
 /// BGP ROUTE-REFRESH message (RFC 2918).
@@ -677,7 +951,18 @@ fn ipv6_prefix_wire_len(p: Ipv6Prefix) -> u64 {
     1u64 + (p.len.to_u64() + 7u64) / 8u64
 }
 
-fn encode_attr(attr: PathAttr, four_byte_as: bool, mut out: std.bytes.Bytes) {
+fn path_id_at(ids: Vec<u32>, idx: u64) -> u32 {
+    if idx < ids.len() { ids[idx] } else { 0u32 }
+}
+
+fn encode_attr(
+    attr: PathAttr,
+    opts: WireOpts,
+    mp_reach_path_ids: Vec<u32>,
+    mp_unreach_path_ids: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    let four_byte_as: bool = opts.four_byte_as
     match attr {
         .Origin(o) => {
             push_attr_header(ATTR_FLAG_TRANSITIVE, ATTR_ORIGIN, 1u64, mut out)
@@ -742,9 +1027,27 @@ fn encode_attr(attr: PathAttr, four_byte_as: bool, mut out: std.bytes.Bytes) {
                 out.push_u32_be(id)
             }
         },
+        .ExtCommunities(ecs) => {
+            push_attr_header(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_EXT_COMMUNITIES, ecs.len() * 8u64, mut out)
+            for ec in ecs {
+                out.push_u64_be(ec.raw)
+            }
+        },
+        .LargeCommunities(lcs) => {
+            push_attr_header(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_LARGE_COMMUNITIES, lcs.len() * 12u64, mut out)
+            for lc in lcs {
+                out.push_u32_be(lc.global_admin)
+                out.push_u32_be(lc.local_data1)
+                out.push_u32_be(lc.local_data2)
+            }
+        },
         .MpReachNlri { afi, safi, next_hop, nlri } => {
+            let with_pid: bool = opts.add_path_v6 && afi == AFI_IPV6 && safi == SAFI_UNICAST
             let payload_len: u64 = 5u64 + next_hop.len()
             for pfx in nlri {
+                if with_pid {
+                    payload_len += 4u64
+                }
                 payload_len += ipv6_prefix_wire_len(pfx)
             }
             push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, payload_len, mut out)
@@ -753,20 +1056,30 @@ fn encode_attr(attr: PathAttr, four_byte_as: bool, mut out: std.bytes.Bytes) {
             out.push_byte(next_hop.len().to_u8())
             out.push_bytes(next_hop.view_of())
             out.push_byte(0u8) // reserved
-            for pfx in nlri {
-                push_ipv6_prefix(pfx, mut out)
+            for i in 0u64..nlri.len() {
+                if with_pid {
+                    out.push_u32_be(path_id_at(mp_reach_path_ids, i))
+                }
+                push_ipv6_prefix(nlri[i], mut out)
             }
         },
         .MpUnreachNlri { afi, safi, withdrawn } => {
+            let with_pid: bool = opts.add_path_v6 && afi == AFI_IPV6 && safi == SAFI_UNICAST
             let payload_len: u64 = 3u64
             for pfx in withdrawn {
+                if with_pid {
+                    payload_len += 4u64
+                }
                 payload_len += ipv6_prefix_wire_len(pfx)
             }
             push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MP_UNREACH_NLRI, payload_len, mut out)
             out.push_u16_be(afi)
             out.push_byte(safi)
-            for pfx in withdrawn {
-                push_ipv6_prefix(pfx, mut out)
+            for i in 0u64..withdrawn.len() {
+                if with_pid {
+                    out.push_u32_be(path_id_at(mp_unreach_path_ids, i))
+                }
+                push_ipv6_prefix(withdrawn[i], mut out)
             }
         },
         .Unknown { flags, code, data } => {
@@ -789,10 +1102,30 @@ fn encode_capability(cap: Capability, mut out: std.bytes.Bytes) {
             out.push_byte(CAP_ROUTE_REFRESH)
             out.push_byte(0u8)
         },
+        .GracefulRestart { restart_flags, restart_time, afis } => {
+            out.push_byte(CAP_GRACEFUL_RESTART)
+            out.push_byte((2u64 + afis.len() * 4u64).to_u8())
+            let header_word: u16 = ((restart_flags.to_u16() & 0x0fu16) << 12u16) | (restart_time & 0x0fffu16)
+            out.push_u16_be(header_word)
+            for a in afis {
+                out.push_u16_be(a.afi)
+                out.push_byte(a.safi)
+                out.push_byte(a.flags)
+            }
+        },
         .FourOctetAs { asn } => {
             out.push_byte(CAP_FOUR_OCTET_AS)
             out.push_byte(4u8)
             out.push_u32_be(asn)
+        },
+        .AddPath(entries) => {
+            out.push_byte(CAP_ADD_PATH)
+            out.push_byte((entries.len() * 4u64).to_u8())
+            for e in entries {
+                out.push_u16_be(e.afi)
+                out.push_byte(e.safi)
+                out.push_byte(e.flags)
+            }
         },
         .Unknown { code, data } => {
             out.push_byte(code)
@@ -802,8 +1135,8 @@ fn encode_capability(cap: Capability, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Encode a [[BgpMessage]] onto `out` as RFC 4271 wire bytes.
-pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.Bytes) {
+/// Encode a [[BgpMessage]] onto `out` with explicit [[WireOpts]] (4-byte AS, ADD-PATH).
+pub fn encode_message_with_opts(msg: BgpMessage, opts: WireOpts, mut out: std.bytes.Bytes) {
     let start: u64 = out.len()
     // 16-byte 0xFF marker written as two 64-bit stores
     out.push_u64_be(0xffffffffffffffffu64)
@@ -825,7 +1158,9 @@ pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.By
                     caps_len += match cap {
                         .MultiProtocol { .. } => 6u64,
                         .RouteRefresh => 2u64,
+                        .GracefulRestart { afis, .. } => 4u64 + afis.len() * 4u64,
                         .FourOctetAs { .. } => 6u64,
+                        .AddPath(entries) => 2u64 + entries.len() * 4u64,
                         .Unknown { data, .. } => 2u64 + data.len(),
                     }
                 }
@@ -842,8 +1177,11 @@ pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.By
             out.push_byte(MSG_UPDATE)
             let wlen_at: u64 = out.len()
             out.push_u16_be(0u16)
-            for p in upd.withdrawn {
-                push_prefix(p, mut out)
+            for i in 0u64..upd.withdrawn.len() {
+                if opts.add_path_v4 {
+                    out.push_u32_be(path_id_at(upd.withdrawn_path_ids, i))
+                }
+                push_prefix(upd.withdrawn[i], mut out)
             }
             let wlen: u64 = out.len() - (wlen_at + 2u64)
             out.put_u16_be(wlen_at, wlen.to_u16())
@@ -851,13 +1189,16 @@ pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.By
             let alen_at: u64 = out.len()
             out.push_u16_be(0u16)
             for attr in upd.attrs {
-                encode_attr(attr, four_byte_as, mut out)
+                encode_attr(attr, opts, upd.mp_reach_path_ids, upd.mp_unreach_path_ids, mut out)
             }
             let alen: u64 = out.len() - (alen_at + 2u64)
             out.put_u16_be(alen_at, alen.to_u16())
 
-            for p in upd.nlri {
-                push_prefix(p, mut out)
+            for i in 0u64..upd.nlri.len() {
+                if opts.add_path_v4 {
+                    out.push_u32_be(path_id_at(upd.nlri_path_ids, i))
+                }
+                push_prefix(upd.nlri[i], mut out)
             }
         },
         .Notification(notif) => {
@@ -878,6 +1219,11 @@ pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.By
     }
     let total_len: u64 = out.len() - start
     out.put_u16_be(start + 16u64, total_len.to_u16())
+}
+
+/// Encode a [[BgpMessage]] onto `out` as RFC 4271 wire bytes.
+pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.Bytes) {
+    encode_message_with_opts(msg, WireOpts { four_byte_as, add_path_v4: false, add_path_v6: false }, mut out)
 }
 
 fn decode_open(body: [u8]) -> OpenMessage fails { DecodeError } {
@@ -911,10 +1257,33 @@ fn decode_open(body: [u8]) -> OpenMessage fails { DecodeError } {
                     caps.push(.MultiProtocol { afi, safi })
                 } else if code == CAP_ROUTE_REFRESH && cval.len() == 0u64 {
                     caps.push(.RouteRefresh)
+                } else if code == CAP_GRACEFUL_RESTART && cval.len() >= 2u64 && ((cval.len() - 2u64) % 4u64) == 0u64 {
+                    let grr: std.bytes.Reader = std.bytes.Reader.new(cval)
+                    let hdr: u16 = grr.u16_be() ?? 0u16
+                    let restart_flags: u8 = ((hdr >> 12u16) & 0x0fu16).to_u8()
+                    let restart_time: u16 = hdr & 0x0fffu16
+                    let afis: Vec<GrAfiState> = []
+                    while grr.remaining() >= 4u64 {
+                        let afi: u16 = grr.u16_be() ?? 0u16
+                        let safi: u8 = grr.u8() ?? 0u8
+                        let flags: u8 = grr.u8() ?? 0u8
+                        afis.push(GrAfiState { afi, safi, flags })
+                    }
+                    caps.push(.GracefulRestart { restart_flags, restart_time, afis })
                 } else if code == CAP_FOUR_OCTET_AS && cval.len() == 4u64 {
                     let ar: std.bytes.Reader = std.bytes.Reader.new(cval)
                     let asn: u32 = ar.u32_be() ?? 0u32
                     caps.push(.FourOctetAs { asn })
+                } else if code == CAP_ADD_PATH && (cval.len() % 4u64) == 0u64 {
+                    let apr: std.bytes.Reader = std.bytes.Reader.new(cval)
+                    let entries: Vec<AddPathCap> = []
+                    while apr.remaining() >= 4u64 {
+                        let afi: u16 = apr.u16_be() ?? 0u16
+                        let safi: u8 = apr.u8() ?? 0u8
+                        let flags: u8 = apr.u8() ?? 0u8
+                        entries.push(AddPathCap { afi, safi, flags })
+                    }
+                    caps.push(.AddPath(move entries))
                 } else {
                     caps.push(.Unknown { code, data: cval.to_vec() })
                 }
@@ -953,7 +1322,7 @@ fn canonical_attr_flags(code: u8) -> Option<u8> {
     match code {
         1u8 | 2u8 | 3u8 | 5u8 | 6u8 => .Some(ATTR_FLAG_TRANSITIVE),
         4u8 | 9u8 | 10u8 | 14u8 | 15u8 => .Some(ATTR_FLAG_OPTIONAL),
-        8u8 => .Some(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE),
+        8u8 | 16u8 | 32u8 => .Some(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE),
         _ => .None,
     }
 }
@@ -967,10 +1336,17 @@ fn convert_to_treat_as_withdraw(
     move withdrawn: Vec<Prefix>,
     move attrs: Vec<PathAttr>,
     move nlri: Vec<Prefix>,
+    move withdrawn_path_ids: Vec<u32>,
+    move nlri_path_ids: Vec<u32>,
+    move mp_reach_path_ids: Vec<u32>,
+    move mp_unreach_path_ids: Vec<u32>,
     discarded_attrs: u8,
 ) -> UpdateMessage {
     for p in nlri {
         withdrawn.push(p)
+    }
+    for pid in nlri_path_ids {
+        withdrawn_path_ids.push(pid)
     }
     let out_attrs: Vec<PathAttr> = []
     for attr in move attrs {
@@ -984,28 +1360,43 @@ fn convert_to_treat_as_withdraw(
             _ => (),
         }
     }
+    for pid in mp_reach_path_ids {
+        mp_unreach_path_ids.push(pid)
+    }
     UpdateMessage {
         withdrawn,
         attrs: out_attrs,
         nlri: [],
         rfc7606_action: .TreatAsWithdraw,
         discarded_attrs,
+        withdrawn_path_ids,
+        nlri_path_ids: [],
+        mp_reach_path_ids: [],
+        mp_unreach_path_ids,
     }
 }
 
-fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { DecodeError } {
+fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeError } {
+    let four_byte_as: bool = opts.four_byte_as
     let r: std.bytes.Reader = std.bytes.Reader.new(body)
     let .Some(wlen) = r.u16_be() else { fail DecodeError.Truncated }
     let .Some(wbytes) = r.take(wlen.to_u64()) else { fail DecodeError.Truncated }
     let withdrawn: Vec<Prefix> = []
+    let withdrawn_path_ids: Vec<u32> = []
     let wr: std.bytes.Reader = std.bytes.Reader.new(wbytes)
     while wr.remaining() > 0u64 {
+        if opts.add_path_v4 {
+            let .Some(pid) = wr.u32_be() else { fail DecodeError.Truncated }
+            withdrawn_path_ids.push(pid)
+        }
         withdrawn.push(decode_prefix(mut wr)?)
     }
 
     let .Some(alen) = r.u16_be() else { fail DecodeError.Truncated }
     let .Some(abytes) = r.take(alen.to_u64()) else { fail DecodeError.Truncated }
     let attrs: Vec<PathAttr> = []
+    let mp_reach_path_ids: Vec<u32> = []
+    let mp_unreach_path_ids: Vec<u32> = []
     let ar: std.bytes.Reader = std.bytes.Reader.new(abytes)
 
     // RFC 7606 zero-alloc duplicate tracking: 64-bit mask for codes 0..63, Vec only for >= 64.
@@ -1175,6 +1566,10 @@ fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { Decode
                     fail DecodeError.BadUpdate { subcode: 1u8 }
                 }
                 while mpr.remaining() > 0u64 {
+                    if opts.add_path_v6 {
+                        let .Some(pid) = mpr.u32_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+                        mp_reach_path_ids.push(pid)
+                    }
                     mp_nlri.push(decode_ipv6_prefix(mut mpr)?)
                 }
             }
@@ -1186,21 +1581,65 @@ fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { Decode
             let mp_wd: Vec<Ipv6Prefix> = []
             if afi == AFI_IPV6 && safi == SAFI_UNICAST {
                 while mpu.remaining() > 0u64 {
+                    if opts.add_path_v6 {
+                        let .Some(pid) = mpu.u32_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+                        mp_unreach_path_ids.push(pid)
+                    }
                     mp_wd.push(decode_ipv6_prefix(mut mpu)?)
                 }
             }
             attrs.push(.MpUnreachNlri { afi, safi, withdrawn: mp_wd })
+        } else if code == ATTR_EXT_COMMUNITIES {
+            if (val.len() % 8u64) != 0u64 {
+                treat_as_withdraw = true
+                continue
+            }
+            let ecr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let ecs: Vec<ExtCommunity> = Vec.with_capacity<ExtCommunity>(val.len() / 8u64)
+            while ecr.remaining() > 0u64 {
+                let raw: u64 = ecr.u64_be() ?? 0u64
+                ecs.push(ExtCommunity { raw })
+            }
+            attrs.push(.ExtCommunities(move ecs))
+        } else if code == ATTR_LARGE_COMMUNITIES {
+            if (val.len() % 12u64) != 0u64 {
+                treat_as_withdraw = true
+                continue
+            }
+            let lcr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let lcs: Vec<LargeCommunity> = Vec.with_capacity<LargeCommunity>(val.len() / 12u64)
+            while lcr.remaining() > 0u64 {
+                let ga: u32 = lcr.u32_be() ?? 0u32
+                let d1: u32 = lcr.u32_be() ?? 0u32
+                let d2: u32 = lcr.u32_be() ?? 0u32
+                lcs.push(LargeCommunity { global_admin: ga, local_data1: d1, local_data2: d2 })
+            }
+            attrs.push(.LargeCommunities(move lcs))
         } else {
             attrs.push(.Unknown { flags, code, data: val.to_vec() })
         }
     }
 
     let nlri: Vec<Prefix> = []
+    let nlri_path_ids: Vec<u32> = []
     while r.remaining() > 0u64 {
+        if opts.add_path_v4 {
+            let .Some(pid) = r.u32_be() else { fail DecodeError.Truncated }
+            nlri_path_ids.push(pid)
+        }
         nlri.push(decode_prefix(mut r)?)
     }
     if treat_as_withdraw {
-        return convert_to_treat_as_withdraw(move withdrawn, move attrs, move nlri, discarded_attrs)
+        return convert_to_treat_as_withdraw(
+            move withdrawn,
+            move attrs,
+            move nlri,
+            move withdrawn_path_ids,
+            move nlri_path_ids,
+            move mp_reach_path_ids,
+            move mp_unreach_path_ids,
+            discarded_attrs,
+        )
     }
     UpdateMessage {
         withdrawn,
@@ -1208,6 +1647,10 @@ fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { Decode
         nlri,
         rfc7606_action: .Normal,
         discarded_attrs,
+        withdrawn_path_ids,
+        nlri_path_ids,
+        mp_reach_path_ids,
+        mp_unreach_path_ids,
     }
 }
 
@@ -1236,9 +1679,8 @@ fn decode_notification(body: [u8]) -> NotificationMessage fails { DecodeError } 
     NotificationMessage { code, subcode, data }
 }
 
-/// Decode one BGP-4 message from the front of `buf`.
-/// Returns `(message, bytes_consumed)`, or fails with `DecodeError.Incomplete` if more bytes are needed.
-pub fn decode_message(buf: [u8], four_byte_as: bool) -> (BgpMessage, u64) fails { DecodeError } {
+/// Decode one BGP-4 message from the front of `buf` with explicit [[WireOpts]].
+pub fn decode_message_with_opts(buf: [u8], opts: WireOpts) -> (BgpMessage, u64) fails { DecodeError } {
     if buf.len() < BGP_HEADER_LEN {
         fail DecodeError.Incomplete
     }
@@ -1260,7 +1702,7 @@ pub fn decode_message(buf: [u8], four_byte_as: bool) -> (BgpMessage, u64) fails 
     let body: [u8] = buf[BGP_HEADER_LEN..msg_len]
     let msg: BgpMessage = match msg_type {
         1u8 => .Open(decode_open(body)?),
-        2u8 => .Update(decode_update(body, four_byte_as)?),
+        2u8 => .Update(decode_update(body, opts)?),
         3u8 => .Notification(decode_notification(body)?),
         4u8 => {
             if body.len() != 0u64 {
@@ -1272,4 +1714,10 @@ pub fn decode_message(buf: [u8], four_byte_as: bool) -> (BgpMessage, u64) fails 
         _ => fail DecodeError.UnknownType { msg_type },
     }
     (msg, msg_len)
+}
+
+/// Decode one BGP-4 message from the front of `buf`.
+/// Returns `(message, bytes_consumed)`, or fails with `DecodeError.Incomplete` if more bytes are needed.
+pub fn decode_message(buf: [u8], four_byte_as: bool) -> (BgpMessage, u64) fails { DecodeError } {
+    decode_message_with_opts(buf, WireOpts { four_byte_as, add_path_v4: false, add_path_v6: false })?
 }

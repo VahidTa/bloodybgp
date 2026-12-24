@@ -98,6 +98,12 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 export_policies: payload.export_policies.clone(),
                 default_import_accept: payload.default_import_accept,
                 default_export_accept: payload.default_export_accept,
+                gr_enabled: payload.gr_enabled,
+                gr_restart_time: payload.gr_restart_time,
+                add_path_send: payload.add_path_send,
+                add_path_recv: payload.add_path_recv,
+                add_path_max_paths: payload.add_path_max_paths,
+                max_prefixes: payload.max_prefixes,
             }
             let added: bool = std.sync.Shared.with_mutex(store, { mut d => d.add_peer(move cfg) })
             if !added {
@@ -155,6 +161,24 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 }
                 comms.push(c)
             }
+            let ext_comms: Vec<ExtCommunity> = Vec.with_capacity<ExtCommunity>(payload.ext_communities.len())
+            for ecs in payload.ext_communities {
+                let ec: ExtCommunity = try {
+                    parse_ext_community(ecs)?
+                } catch {
+                    std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ext_community", "ext_community must be rt:AA:NN, ro:AA:NN, or 0x<16-hex>"),
+                }
+                ext_comms.push(ec)
+            }
+            let large_comms: Vec<LargeCommunity> = Vec.with_capacity<LargeCommunity>(payload.large_communities.len())
+            for lcs in payload.large_communities {
+                let lc: LargeCommunity = try {
+                    parse_large_community(lcs)?
+                } catch {
+                    std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_large_community", "large_community must be GA:LD1:LD2"),
+                }
+                large_comms.push(lc)
+            }
             if payload.prefix.contains(":") {
                 let pfx6: Ipv6Prefix = try {
                     parse_ipv6_prefix(payload.prefix)?
@@ -180,6 +204,8 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                         local_pref: payload.local_pref,
                         communities: comms,
                         received_at_ms: now_ms,
+                        ext_communities: ext_comms,
+                        large_communities: large_comms,
                     }
                     let rv: RouteView = v6_path_to_route_view(p6)
                     d.inject_v6_route(move p6)
@@ -211,6 +237,8 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                     local_pref: payload.local_pref,
                     communities: comms,
                     received_at_ms: now_ms,
+                    ext_communities: ext_comms,
+                    large_communities: large_comms,
                 }
                 let rv: RouteView = path_to_route_view(p)
                 d.inject_route(move p)
