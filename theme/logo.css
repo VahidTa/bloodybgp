@@ -1,0 +1,8 @@
+/* Logo above the table of contents. */
+.sidebar .sidebar-scrollbox::before {
+    content: "";
+    display: block;
+    height: 48px;
+    margin: 4px 0 14px;
+    background: url("../assets/bloodybgp.svg") left center / contain no-repeat;
+}

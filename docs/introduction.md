@@ -1,3 +1,5 @@
+<img src="assets/bloodybgp.svg" alt="BloodyBGP" width="460">
+
 # Introduction
 
 BloodyBGP is a BGP-4 routing daemon in the Blood programming language.

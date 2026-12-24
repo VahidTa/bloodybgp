@@ -10,5 +10,6 @@ create-missing = false
 
 [output.html]
 site-url = "/bloodybgp/"
+additional-css = ["theme/logo.css"]
 git-repository-url = "https://github.com/VahidTa/bloodybgp"
 edit-url-template = "https://github.com/VahidTa/bloodybgp/edit/main/{path}"
