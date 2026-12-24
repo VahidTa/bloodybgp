@@ -1,0 +1,443 @@
+/// Session handling for the non-unicast families: import, Adj-RIB-Out, Graceful Restart, route
+/// refresh, and flowspec validation. `server.blood` calls in here at its existing event points.
+namespace bloodybgp
+
+const ALL_FAMILIES: u16 = 0xffffu16
+
+/// Unicast table size up to which flowspec rules are validated as soon as something changes.
+/// Larger tables wait for the timer, which merges many changes into one pass.
+const FLOWSPEC_INLINE_LIMIT: u64 = 1024u64
+
+fn DaemonState.family_export_ctx(d: DaemonState, idx: u64) -> FamilyExportCtx {
+    FamilyExportCtx {
+        local_as: d.local.local_as,
+        cluster_id: d.local.router_id,
+        peer_ip: d.peers[idx].config.peer_ip,
+        peer_is_ibgp: d.peers[idx].fsm.is_ibgp(),
+        peer_is_rr_client: d.peers[idx].config.rr_client,
+        opts: d.peers[idx].fsm.encode_opts(),
+        send_prefix_sid: d.peers[idx].fsm.is_ibgp() || d.peers[idx].config.prefix_sid,
+        next_hop: d.peers[idx].config.next_hop,
+        own_address: d.local.router_id,
+    }
+}
+
+/// Bring one route of a peer's Adj-RIB-Out in line with the best path.
+fn DaemonState.sync_family_key_to_peer(
+    mut d: DaemonState,
+    idx: u64,
+    key: Vec<u8>,
+    export_chain: Option<CompiledPolicyChain>,
+    mut out: Vec<BgpMessage>,
+) {
+    let ctx: FamilyExportCtx = d.family_export_ctx(idx)
+    if d.fam_rib.best_by_key(key) is .Some(best) {
+        if build_family_update(ctx, best, export_chain) is .Some(upd) {
+            out.push(.Update(upd))
+            d.peers[idx].adj_rib_out_fam.insert(key.clone(), best.nlri.clone())
+            return
+        }
+    }
+    if d.peers[idx].adj_rib_out_fam.remove(key) is .Some(sent) {
+        out.push(.Update(build_family_withdraw(sent)))
+    }
+}
+
+/// Tell every established peer that negotiated the family about changed routes.
+fn DaemonState.broadcast_family_keys(mut d: DaemonState, keys: Vec<Vec<u8>>) {
+    if keys.is_empty() {
+        return
+    }
+    d.watch.note_best_family(keys)
+    for i in 0u64..d.peers.len() {
+        let mask: u16 = d.peers[i].fsm.neg_families & (ALL_FAMILIES ^ d.gr_deferred)
+        if mask == 0u16 || !(d.peers[i].fsm.state is .Established) {
+            continue
+        }
+        let chain: Option<CompiledPolicyChain> = d.compile_peer_export(i)
+        let out: Vec<BgpMessage> = []
+        for k in keys {
+            if (mask & family_bit(k[0u64])) != 0u16 {
+                d.sync_family_key_to_peer(i, k, chain, mut out)
+            }
+        }
+        for m in move out {
+            d.peers[i].outbox.push(move m)
+        }
+    }
+}
+
+/// Send the whole table of each family in `mask` to a peer, followed by its End-of-RIB marker.
+/// Families the session did not negotiate are skipped.
+fn DaemonState.dump_families_for_peer(mut d: DaemonState, idx: u64, mask: u16, mut out: Vec<BgpMessage>) {
+    let use_mask: u16 = mask & d.peers[idx].fsm.neg_families & (ALL_FAMILIES ^ d.gr_deferred)
+    if use_mask == 0u16 || !(d.peers[idx].fsm.state is .Established) {
+        return
+    }
+    let chain: Option<CompiledPolicyChain> = d.compile_peer_export(idx)
+    for i in 1u64..=FAM_COUNT.to_u64() {
+        let f: u8 = i.to_u8()
+        if (use_mask & family_bit(f)) == 0u16 {
+            continue
+        }
+        let keys: Vec<Vec<u8>> = d.fam_rib.family_keys(f)
+        let gone: Vec<Vec<u8>> = []
+        d.peers[idx].adj_rib_out_fam.for_each { k, _n =>
+            if k[0u64] == f && d.fam_rib.best_by_key(k) is .None {
+                gone.push(k.clone())
+            }
+        }
+        for k in keys {
+            d.sync_family_key_to_peer(idx, k, chain, mut out)
+        }
+        for k in gone {
+            d.sync_family_key_to_peer(idx, k, chain, mut out)
+        }
+        out.push(.Update(UpdateMessage.eor_family(f)))
+    }
+}
+
+/// Import the non-unicast part of an UPDATE from a peer that negotiated at least one such family.
+fn DaemonState.process_family_update(
+    mut d: DaemonState,
+    idx: u64,
+    upd: UpdateMessage,
+    import_policy: Option<CompiledPolicyChain>,
+    now_ms: u64,
+) {
+    let peer_ip: u32 = d.peers[idx].config.peer_ip
+    let eor: u8 = upd.eor_family_of()
+    if eor != FAM_NONE {
+        d.peers[idx].eor_seen = d.peers[idx].eor_seen | family_bit(eor)
+        d.gr_sweep_families(idx, family_bit(eor))
+        return
+    }
+    let ctx: FamilyPeerCtx = FamilyPeerCtx {
+        local_as: d.local.local_as,
+        local_router_id: d.local.router_id,
+        cluster_id: d.local.router_id,
+        peer_ip,
+        peer_bgp_id: d.peers[idx].fsm.remote_bgp_id,
+        is_ibgp: d.peers[idx].fsm.is_ibgp(),
+        from_rr_client: d.peers[idx].config.rr_client,
+        now_ms,
+        validate_flowspec: d.peers[idx].config.flowspec_validate,
+        accept_prefix_sid: d.peers[idx].fsm.is_ibgp() || d.peers[idx].config.prefix_sid,
+    }
+    let changed: Vec<Vec<u8>> = d.fam_rib.apply_update(ctx, upd, import_policy)
+    d.broadcast_family_keys(changed)
+    if d.fam_rib.checked_flowspec > 0u64 {
+        for a in upd.attrs {
+            if a is .MpReachFamily { family, .. } && family_is_flowspec(family) {
+                d.flowspec_dirty = true
+            }
+        }
+        if d.rib.prefix_count() + d.rib.v6_prefix_count() <= FLOWSPEC_INLINE_LIMIT {
+            d.revalidate_flowspec()
+        }
+    }
+}
+
+/// Re-check flowspec rules against unicast routing if either changed since the last run.
+pub fn DaemonState.revalidate_flowspec(mut d: DaemonState) {
+    if !d.flowspec_dirty {
+        return
+    }
+    d.flowspec_dirty = false
+    if d.fam_rib.checked_flowspec == 0u64 {
+        return
+    }
+    let peers: Vec<u32> = []
+    for p in d.peers {
+        if p.config.flowspec_validate {
+            peers.push(p.config.peer_ip)
+        }
+    }
+    d.broadcast_family_keys(d.fam_rib.revalidate_flowspec(d.rib, peers))
+}
+
+/// Timer work: expire Graceful Restart per family and run pending flowspec validation. The pause
+/// between validation runs grows with the unicast table, so they stay a small share of the load.
+fn DaemonState.tick_families(mut d: DaemonState, now_ms: u64) {
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].fam_gr_mask != 0u16 && now_ms >= d.peers[i].fam_gr_deadline_ms {
+            d.gr_sweep_families(i, ALL_FAMILIES)
+        }
+    }
+    if d.flowspec_dirty && now_ms >= d.flowspec_next_ms {
+        d.revalidate_flowspec()
+        d.flowspec_next_ms = now_ms + 200u64 + (d.rib.prefix_count() + d.rib.v6_prefix_count()) / 1000u64
+    }
+}
+
+/// Longest time to wait for End-of-RIB once a restarted peer is back (RFC 4724 §4.2 allows such a
+/// limit). Same value as GoBGP's default deferral time.
+const GR_END_OF_RIB_MS: u64 = 360_000u64
+
+/// Drop the stale unicast routes of a peer in the families of `mask` ([[GR_UNICAST]] bits), and
+/// stop waiting for those families.
+fn DaemonState.gr_sweep_unicast(mut d: DaemonState, idx: u64, mask: u16) {
+    let due: u16 = d.peers[idx].gr_unicast_mask & mask
+    if due == 0u16 {
+        return
+    }
+    let peer_ip: u32 = d.peers[idx].config.peer_ip
+    d.peers[idx].gr_unicast_mask = d.peers[idx].gr_unicast_mask & (ALL_FAMILIES ^ due)
+    if d.peers[idx].gr_unicast_mask == 0u16 {
+        d.peers[idx].gr_active = false
+        d.peers[idx].gr_deadline_ms = 0u64
+    }
+    if (due & GR_V4_UNICAST) != 0u16 {
+        d.broadcast_v4_delta(d.rib.sweep_stale_peer_delta(peer_ip))
+    }
+    if (due & GR_V6_UNICAST) != 0u16 {
+        d.broadcast_v6_delta(d.rib.sweep_v6_stale_peer_delta(peer_ip))
+    }
+    d.unicast_changed()
+}
+
+/// Same for the other families.
+fn DaemonState.gr_sweep_families(mut d: DaemonState, idx: u64, mask: u16) {
+    let due: u16 = d.peers[idx].fam_gr_mask & mask
+    if due != 0u16 {
+        d.peers[idx].fam_gr_mask = d.peers[idx].fam_gr_mask & (ALL_FAMILIES ^ due)
+        d.broadcast_family_keys(d.fam_rib.withdraw_peer(d.peers[idx].config.peer_ip, due, true))
+    }
+}
+
+/// Flowspec validation looks at every unicast route, so a change that leaves the best path alone
+/// matters too.
+fn DaemonState.unicast_changed(mut d: DaemonState) {
+    d.flowspec_dirty = d.flowspec_dirty || d.fam_rib.checked_flowspec > 0u64
+}
+
+/// A session came up. The restart timer has done its job; what the peer did not preserve goes now
+/// (no Graceful Restart capability, family not listed, or Forwarding State bit clear), and the rest
+/// may stay until End-of-RIB (RFC 4724 §4.2).
+fn DaemonState.gr_session_established(mut d: DaemonState, idx: u64, now_ms: u64) {
+    let agreed: u16 = d.peers[idx].fsm.neg_families
+        | GR_V4_UNICAST
+        | (if d.peers[idx].fsm.supports_ipv6 { GR_V6_UNICAST } else { 0u16 })
+    d.peers[idx].gr_forwarding = agreed
+    let kept: u16 = if d.peers[idx].fsm.adv_gr_restart_time is .Some(_) {
+        d.peers[idx].fsm.peer_gr_forwarding & agreed
+    } else {
+        0u16
+    }
+    d.gr_sweep_unicast(idx, ALL_FAMILIES ^ kept)
+    d.gr_sweep_families(idx, ALL_FAMILIES ^ kept)
+    if d.peers[idx].gr_active {
+        d.peers[idx].gr_deadline_ms = now_ms + GR_END_OF_RIB_MS
+    }
+    d.peers[idx].fam_gr_deadline_ms = now_ms + GR_END_OF_RIB_MS
+}
+
+/// A session, or an attempt to set one up, ended. Routes are kept only when an established session
+/// was cut without a NOTIFICATION; sending or receiving one means normal BGP procedures (RFC 4724
+/// §4; the RFC 8538 extension is not negotiated). A failed attempt changes nothing for routes kept
+/// from before, unless the operator or the prefix limit stopped the peer.
+fn DaemonState.gr_session_down(mut d: DaemonState, idx: u64, reason: str, was_up: bool, now_ms: u64) {
+    d.peers[idx].adj_rib_out_fam.clear()
+    let peer_ip: u32 = d.peers[idx].config.peer_ip
+    let stopped: bool = reason == "manual stop" || reason == "admin reset" || reason == "admin shutdown"
+        || reason == "max prefixes exceeded"
+    if !was_up && !stopped {
+        return
+    }
+    let restart_ms: u64 = d.peers[idx].fsm.peer_gr_time.to_u64() * 1_000u64
+    let keep: u16 = if was_up
+        && reason == TCP_FAILED
+        && restart_ms > 0u64
+        && d.peers[idx].config.gr_enabled
+        && !(d.peers[idx].fsm.adv_gr_restart_time is .None)
+    {
+        d.peers[idx].fsm.peer_gr_families
+    } else {
+        0u16
+    }
+    // Routes still stale from an earlier restart were never refreshed (RFC 4724 §4.2).
+    d.gr_sweep_unicast(idx, GR_UNICAST)
+    d.gr_sweep_families(idx, ALL_FAMILIES)
+    if (keep & GR_V4_UNICAST) != 0u16 {
+        let _ = d.rib.mark_peer_stale(peer_ip)
+    } else {
+        d.broadcast_v4_delta(d.rib.withdraw_peer_delta(peer_ip))
+    }
+    if (keep & GR_V6_UNICAST) != 0u16 {
+        let _ = d.rib.mark_v6_peer_stale(peer_ip)
+    } else {
+        d.broadcast_v6_delta(d.rib.withdraw_v6_peer_delta(peer_ip))
+    }
+    d.unicast_changed()
+    d.peers[idx].gr_unicast_mask = keep & GR_UNICAST
+    d.peers[idx].gr_active = d.peers[idx].gr_unicast_mask != 0u16
+    d.peers[idx].gr_deadline_ms = if d.peers[idx].gr_active { now_ms + restart_ms } else { 0u64 }
+
+    let fam_keep: u16 = d.peers[idx].fsm.neg_families & keep
+    d.broadcast_family_keys(d.fam_rib.withdraw_peer(peer_ip, ALL_FAMILIES ^ fam_keep, false))
+    d.fam_rib.mark_peer_stale(peer_ip, fam_keep)
+    d.peers[idx].fam_gr_mask = fam_keep
+    d.peers[idx].fam_gr_deadline_ms = now_ms + restart_ms
+}
+
+/// Change the settings that only affect how non-unicast routes are exchanged. A running session
+/// is updated at once: our routes are sent again, and the peer is asked for its own if needed.
+pub fn DaemonState.set_peer_family_options(mut d: DaemonState, idx: u64, prefix_sid: bool, next_hop: NextHopMode) {
+    let sid_changed: bool = d.peers[idx].config.prefix_sid != prefix_sid
+    if !sid_changed && d.peers[idx].config.next_hop == next_hop {
+        return
+    }
+    d.peers[idx].config.prefix_sid = prefix_sid
+    d.peers[idx].config.next_hop = next_hop
+    let out: Vec<BgpMessage> = []
+    d.dump_families_for_peer(idx, ALL_FAMILIES, mut out)
+    for m in move out {
+        d.peers[idx].outbox.push(move m)
+    }
+    if sid_changed {
+        d.request_family_refresh(d.peers[idx].config.peer_ip)
+    }
+}
+
+/// Forget everything learned from a peer that is being removed or replaced.
+fn DaemonState.drop_family_routes(mut d: DaemonState, peer_ip: u32) {
+    if d.find_peer_index(peer_ip) is .Some(idx) {
+        d.peers[idx].fam_gr_mask = 0u16
+    }
+    d.broadcast_family_keys(d.fam_rib.withdraw_peer(peer_ip, ALL_FAMILIES, false))
+}
+
+/// Ask a peer to resend every negotiated non-unicast family.
+fn DaemonState.request_family_refresh(mut d: DaemonState, peer_ip: u32) {
+    let .Some(idx) = d.find_peer_index(peer_ip) else { return }
+    let mask: u16 = d.peers[idx].fsm.neg_families
+    if !d.peers[idx].fsm.supports_route_refresh {
+        return
+    }
+    for i in 1u64..=FAM_COUNT.to_u64() {
+        let f: u8 = i.to_u8()
+        if (mask & family_bit(f)) != 0u16 {
+            let _ = d.request_route_refresh(peer_ip, family_afi(f), family_safi(f))
+        }
+    }
+}
+
+/// Originate a non-unicast route, replacing any earlier one with the same key. Fails when the
+/// route cannot fit in one UPDATE, or an attribute it carries is malformed or missing.
+pub fn DaemonState.inject_family_route(mut d: DaemonState, move path: FamilyPath) -> Result<bool, str> {
+    path.is_local = true
+    path.is_ibgp = false
+    path.peer_ip = 0u32
+    path.peer_bgp_id = d.local.router_id
+    path.infeasible = false
+    if path.nlri.family == FAM_EVPN && !path.nlri.key.is_empty() && path.nlri.key[0u64] == EVPN_MULTICAST {
+        let tunnel: bool = false
+        for a in path.other_attrs {
+            tunnel = tunnel || (a is .Unknown { code, .. } && code == ATTR_PMSI_TUNNEL)
+        }
+        if !tunnel {
+            return .Err("an EVPN multicast route needs a PMSI tunnel (RFC 7432 section 11.2)")
+        }
+    }
+    for a in path.other_attrs {
+        if a is .Unknown { code, data, .. } {
+            let bad: bool = (code == ATTR_PMSI_TUNNEL && !pmsi_tunnel_ok(data.view_of()))
+                || (code == ATTR_PREFIX_SID && !(check_prefix_sid(data.view_of()) is .Good))
+                || (code == ATTR_IPV6_EXT_COMMUNITIES && (data.is_empty() || data.len() % 20u64 != 0u64))
+            if bad {
+                return .Err("malformed path attribute $code")
+            }
+        }
+    }
+    // Leave room for what export adds: the local AS on eBGP sessions.
+    let probe: FamilyExportCtx = FamilyExportCtx {
+        local_as: d.local.local_as,
+        cluster_id: 0u32,
+        peer_ip: 0u32,
+        peer_is_ibgp: true,
+        peer_is_rr_client: false,
+        opts: WireOpts {},
+    }
+    let bare: FamilyPath = path.clone()
+    bare.communities = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if build_family_update(probe, bare, .None) is .Some(u) {
+        encode_message_with_opts(.Update(u), WireOpts {}, mut buf)
+    }
+    if buf.is_empty() || buf.len() + path.communities.len() * 4u64 + 64u64 > BGP_MAX_MSG_LEN {
+        return .Err("route does not fit in one 4096-byte UPDATE")
+    }
+    let key: Vec<u8> = path.nlri.table_key()
+    if d.fam_rib.insert_path(move path) {
+        d.broadcast_family_keys([key])
+    }
+    .Ok(true)
+}
+
+/// Withdraw a route originated with [[DaemonState.inject_family_route]].
+pub fn DaemonState.withdraw_family_route(mut d: DaemonState, nlri: FamilyNlri) -> bool {
+    let key: Vec<u8> = nlri.table_key()
+    if d.fam_rib.path_of_peer(key, 0u32) is .None {
+        return false
+    }
+    if d.fam_rib.withdraw_key(key, 0u32) {
+        d.broadcast_family_keys([key])
+    }
+    true
+}
+
+/// Best routes of a family.
+pub fn DaemonState.family_routes(d: DaemonState, family: u8) -> Vec<FamilyPath> {
+    d.fam_rib.list_family(family, true)
+}
+
+/// Routes a peer sent in a family, after import policy, including infeasible flowspec rules.
+pub fn DaemonState.family_adj_in(d: DaemonState, peer_ip: u32, family: u8) -> Vec<FamilyPath> {
+    let out: Vec<FamilyPath> = []
+    for p in d.fam_rib.list_family(family, false) {
+        if p.peer_ip == peer_ip && !p.is_local {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Routes currently advertised to a peer in a family, with attributes as sent.
+pub fn DaemonState.family_adj_out(d: DaemonState, peer_ip: u32, family: u8) -> Vec<FamilyPath> {
+    let out: Vec<FamilyPath> = []
+    let .Some(idx) = d.find_peer_index(peer_ip) else { return out }
+    let ctx: FamilyExportCtx = d.family_export_ctx(idx)
+    let chain: Option<CompiledPolicyChain> = d.compile_peer_export(idx)
+    for p in d.fam_rib.list_family(family, true) {
+        if !d.peers[idx].adj_rib_out_fam.contains(p.nlri.table_key()) {
+            continue
+        }
+        let .Some(upd) = build_family_update(ctx, p, chain) else { continue }
+        // Read the attributes back from the UPDATE, so the listing cannot differ from the wire.
+        let v: FamilyPath = p.clone()
+        v.med = .None
+        v.communities = []
+        v.ext_communities = []
+        v.large_communities = []
+        v.originator_id = .None
+        v.cluster_list = []
+        v.other_attrs = []
+        for a in upd.attrs {
+            match a {
+                .MpReachFamily { next_hop, .. } => v.next_hop = next_hop.clone(),
+                .Origin(o) => v.origin = o,
+                .AsPath(segs) => v.as_path = segs.clone(),
+                .Med(m) => v.med = .Some(m),
+                .LocalPref(lp) => v.local_pref = lp,
+                .Communities(cs) => v.communities = cs.clone(),
+                .ExtCommunities(ecs) => v.ext_communities = ecs.clone(),
+                .LargeCommunities(lcs) => v.large_communities = lcs.clone(),
+                .OriginatorId(oid) => v.originator_id = .Some(oid),
+                .ClusterList(cl) => v.cluster_list = cl.clone(),
+                _ => v.other_attrs.push(a.clone()),
+            }
+        }
+        out.push(v)
+    }
+    out
+}

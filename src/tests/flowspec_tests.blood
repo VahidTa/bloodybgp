@@ -1,0 +1,235 @@
+/// Flowspec (SAFI 133) tests: the examples of RFC 8955 and RFC 8956, GoBGP v3.12 frames, rule
+/// ordering and validation against unicast routing.
+namespace bloodybgp
+
+const VEC_FLOW4: str = "ffffffffffffffffffffffffffffffff006d02000000564001010040020602010000fdeac010208006fde9447a000080070000000000028008fde900000032800900000000000a800e2300018500001d01180a0000020814038106050350455a9101bb0981020a9203e80c8002"
+const VEC_FLOW6: str = "ffffffffffffffffffffffffffffffff0045020000002e4001010040020602010000fdeac010088006000000000000800e1300028500000d01200020010db80381110d8164"
+/// GoBGP v3.12 writes rules of 240 octets and more with a zero length and the real length over the
+/// first component, so those four octets are corrected here to the RFC 8955 section 4.1 form.
+const VEC_FLOW4_LONG: str = "ffffffffffffffffffffffffffffffff0143020000012c4001010040020602010000fdea900e011b0001850000f11401180a0000041103e81103e91103ea1103eb1103ec1103ed1103ee1103ef1103f01103f11103f21103f31103f41103f51103f61103f71103f81103f91103fa1103fb1103fc1103fd1103fe1103ff11040011040111040211040311040411040511040611040711040811040911040a11040b11040c11040d11040e11040f11041011041111041211041311041411041511041611041711041811041911041a11041b11041c11041d11041e11041f11042011042111042211042311042411042511042611042711042811042911042a11042b11042c11042d11042e11042f11043011043111043211043311043411043511043611043711043811043911043a11043b11043c11043d11043e11043f110440910441"
+
+fn flow_one(family: u8, hex: str) -> FlowspecNlri fails { std.Malformed, DecodeError } {
+    let raw: Vec<u8> = parse_hex_bytes(hex)?
+    let l: FamilyNlriList = decode_family_nlri(family, raw.view_of(), false, false)?
+    assert l.routes.len() == 1u64
+    FlowspecNlri.from_nlri(l.routes[0u64])?
+}
+
+test "flowspec: RFC 8955 section 4.3 examples" {
+    assert flow_one(FAM_FLOWSPEC4, "0b0118c00002038106048119")?.to_text() == "[destination:192.0.2.0/24][protocol:=6][port:=25]"
+    assert flow_one(FAM_FLOWSPEC4, "120118c000020218cb0071040389458b911f90")?.to_text()
+        == "[destination:192.0.2.0/24][source:203.0.113.0/24][port:>=137&<=139 =8080]"
+    assert flow_one(FAM_FLOWSPEC4, "090120c00002010c8005")?.to_text() == "[destination:192.0.2.1/32][fragment:0x05]"
+}
+
+test "flowspec: RFC 8956 examples, including a prefix offset" {
+    let a: FlowspecNlri = flow_one(FAM_FLOWSPEC6, "1201200020010db8026840123456789a038106")?
+    assert a.to_text() == "[destination:2001:db8::/32][source:::1234:5678:9a00:0/104/64][protocol:=6]"
+    assert FlowspecNlri.from_nlri(a.to_nlri())? == a
+}
+
+test "flowspec: decode GoBGP frames and encode them back" {
+    let u: UpdateMessage = fam_decode(VEC_FLOW4)?
+    let (nh, n): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+    assert nh.is_empty()
+    assert n[0u64].to_text() == "[destination:10.0.0.0/24][source:20.0.0.0/8][protocol:=6][destination-port:>=80&<=90 =443][tcp-flags:=0x02][packet-length:>1000][fragment:0x02]"
+    assert FlowspecNlri.from_nlri(n[0u64])?.to_nlri() == n[0u64]
+    let acts: Vec<str> = []
+    for a in u.attrs {
+        if a is .ExtCommunities(ecs) {
+            for c in ecs {
+                acts.push(format_family_ext_community(c))
+                assert parse_family_ext_community(format_family_ext_community(c))? == c
+            }
+        }
+    }
+    assert acts == ["rate-bytes:65001:1000", "action:sample", "redirect:65001:50", "mark:10"]
+    let (_, n6): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(fam_decode(VEC_FLOW6)?)
+    assert n6[0u64].to_text() == "[destination:2001:db8::/32][protocol:=17][flow-label:=100]"
+}
+
+test "flowspec: NLRI length encoding on both sides of 240 octets" {
+    let (_, n): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(fam_decode(VEC_FLOW4_LONG)?)
+    assert n[0u64].raw[0u64] == 0xf1u8
+    assert FlowspecNlri.from_nlri(n[0u64])?.to_nlri() == n[0u64]
+    // One octet component type, then operator+value pairs of two octets each.
+    for ports in [118u64, 119u64, 120u64, 200u64] {
+        let ops: Vec<FlowOp> = []
+        for i in 0u64..ports {
+            ops.push(FlowOp { op: 1u8, value: i + 1u64, width: 1u8 })
+        }
+        let f: FlowspecNlri = FlowspecNlri { is_v6: false, components: [.OpMatch { ctype: 4u8, ops }] }
+        let w: FamilyNlri = f.to_nlri()
+        let body: u64 = 1u64 + ports * 2u64
+        if body < 240u64 {
+            assert w.raw.len() == body + 1u64
+            assert w.raw[0u64].to_u64() == body
+        } else {
+            assert w.raw.len() == body + 2u64
+            assert w.raw[0u64].to_u64() == 0xf0u64 + body / 256u64
+            assert w.raw[1u64].to_u64() == body % 256u64
+        }
+        let l: FamilyNlriList = decode_family_nlri(FAM_FLOWSPEC4, w.raw.view_of(), false, false)?
+        assert l.routes == [w]
+    }
+}
+
+test "flowspec: malformed rules are dropped, broken lengths are errors" {
+    // Empty rule, components out of order, repeated component, unknown component, no end-of-list,
+    // prefix length 33.
+    for hex in ["00", "0a0481190118c0000203", "06038106038106", "030e8106", "03030106", "070121c000020100"] {
+        let raw: Vec<u8> = parse_hex_bytes(hex)?
+        let res: Option<FamilyNlriList> = try decode_family_nlri(FAM_FLOWSPEC4, raw.view_of(), false, false)
+        assert res is .None || (res is .Some(l) && l.routes.is_empty())
+    }
+    for hex in ["05038106", "f0", "f1ff03"] {
+        let raw: Vec<u8> = parse_hex_bytes(hex)?
+        assert (try decode_family_nlri(FAM_FLOWSPEC4, raw.view_of(), false, false)) is .Err(_)
+    }
+}
+
+test "flowspec: RFC 8955 section 5.1 rule order" {
+    let specific: FlowspecNlri = FlowspecNlri.from_text(false, [("destination", "10.0.0.0/24")])?
+    let general: FlowspecNlri = FlowspecNlri.from_text(false, [("destination", "10.0.0.0/8")])?
+    let lower: FlowspecNlri = FlowspecNlri.from_text(false, [("destination", "9.0.0.0/8")])?
+    let ported: FlowspecNlri = FlowspecNlri.from_text(false, [("destination", "10.0.0.0/8"), ("port", "=80")])?
+    let src: FlowspecNlri = FlowspecNlri.from_text(false, [("source", "10.0.0.0/8")])?
+    // Longer prefix first, then lower address; a rule with more components first; lower type first.
+    assert compare_flowspec(specific, general) is .Less
+    assert compare_flowspec(general, specific) is .Greater
+    assert compare_flowspec(lower, general) is .Less
+    assert compare_flowspec(ported, general) is .Less
+    assert compare_flowspec(general, src) is .Less
+    assert compare_flowspec(general, general) is .Equal
+    // Operator data compares as octets: the lower value first.
+    let p1: FlowspecNlri = FlowspecNlri.from_text(false, [("port", "=80")])?
+    let p2: FlowspecNlri = FlowspecNlri.from_text(false, [("port", "=81")])?
+    assert compare_flowspec(p1, p2) is .Less
+}
+
+test "flowspec: text parsing rejects nonsense" {
+    for (n, v) in [("port", ""), ("port", "80x"), ("port", "=99999999999999999999"), ("destination", "10.0.0.0/33"), ("bogus", "=1"), ("flow-label", "=1")] {
+        assert (try FlowspecNlri.from_text(false, [(n.clone(), v.clone())])) is .Err(_)
+    }
+}
+
+fn flow_rule_update(dest: str, as_path: Vec<u32>) -> UpdateMessage fails { std.Malformed } {
+    let n: FamilyNlri = FlowspecNlri.from_text(false, [("destination", dest.clone()), ("port", "=80")])?.to_nlri()
+    UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .MpReachFamily { family: FAM_FLOWSPEC4, next_hop: [], nlri: [n] },
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: as_path.clone() }]), .ExtCommunities([flow_rate_bytes(0u16, 0.0f32)]),
+    ] }
+}
+
+test "flowspec: validation follows the best unicast route (RFC 8955 section 6)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    assert d.add_peer(fam_peer_cfg(b, 65003u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 5u64)
+    // No unicast route for the destination: stored, not used, not advertised.
+    let _ = d.on_peer_message(a, .Update(flow_rule_update("203.0.113.0/25", [65002u32])?), 10u64)
+    assert d.family_routes(FAM_FLOWSPEC4).is_empty()
+    assert d.family_adj_in(a, FAM_FLOWSPEC4).len() == 1u64
+    let (s0, _): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert s0.is_empty()
+    // The originator now announces the covering prefix.
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 11u64)
+    d.sweep_expired_gr(1_000u64)
+    d.revalidate_flowspec()
+    assert d.family_routes(FAM_FLOWSPEC4).len() == 1u64
+    let (s1, _): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert s1.len() == 1u64
+    // A more specific unicast route from another neighbouring AS makes the rule infeasible.
+    let more: Prefix = parse_prefix("203.0.113.64/26")?
+    let _ = d.on_peer_message(b, regr_upd(more, [65003u32], b), 12u64)
+    d.revalidate_flowspec()
+    assert d.family_routes(FAM_FLOWSPEC4).is_empty()
+    let (_, w): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert w.len() == 1u64
+    // And it recovers when that route goes away.
+    let _ = d.on_peer_message(b, .Update(UpdateMessage { withdrawn: [more], attrs: [], nlri: [] }), 13u64)
+    d.revalidate_flowspec()
+    assert d.family_routes(FAM_FLOWSPEC4).len() == 1u64
+    // Another peer cannot install rules for a destination it does not originate.
+    let _ = d.on_peer_message(b, .Update(flow_rule_update("203.0.113.0/26", [65003u32])?), 14u64)
+    d.revalidate_flowspec()
+    assert d.family_routes(FAM_FLOWSPEC4).len() == 1u64
+}
+
+test "flowspec: validation can be turned off per peer" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let cfg: PeerConfig = fam_peer_cfg(a, 65002u32)
+    cfg.flowspec_validate = false
+    assert d.add_peer(cfg)
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = d.on_peer_message(a, .Update(flow_rule_update("203.0.113.0/25", [65002u32])?), 10u64)
+    assert d.family_routes(FAM_FLOWSPEC4).len() == 1u64
+}
+
+test "flowspec: truncated and corrupted updates never trap" {
+    fam_abuse(VEC_FLOW4)?
+    fam_abuse(VEC_FLOW6)?
+    fam_abuse(VEC_FLOW4_LONG)?
+}
+
+fn flow_two_peers(asn_a: u32) -> (DaemonState, u32, u32) fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    assert d.add_peer(fam_peer_cfg(a, asn_a))
+    assert d.add_peer(fam_peer_cfg(b, 65003u32))
+    let _ = fam_up(mut d, a, asn_a, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 5u64)
+    (d, a, b)
+}
+
+test "flowspec: the left-most AS must match the best unicast route (RFC 9117 section 4.2)" {
+    // Route server AS 65010: the prefix belongs to AS 64500, the first rule comes from AS 64666.
+    let (d, a, b): (DaemonState, u32, u32) = flow_two_peers(65010u32)?
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [64500u32], a), 11u64)
+    let _ = d.on_peer_message(a, .Update(flow_rule_update("203.0.113.0/24", [64666u32])?), 12u64)
+    d.revalidate_flowspec()
+    let (s, _): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert d.family_routes(FAM_FLOWSPEC4).is_empty()
+    assert s.is_empty()
+    // The owner of the prefix may install the rule.
+    let _ = d.on_peer_message(a, .Update(flow_rule_update("203.0.113.0/24", [64500u32, 64501u32])?), 13u64)
+    d.revalidate_flowspec()
+    assert d.family_routes(FAM_FLOWSPEC4).len() == 1u64
+    // An empty AS_PATH or a leading AS_SET names no left-most AS, so nothing can match.
+    let odd: UpdateMessage = flow_rule_update("203.0.113.0/24", [64500u32])?
+    let paths: Vec<Vec<AsPathSegment>> = [[], [AsPathSegment { is_set: true, asns: [64500u32] }]]
+    for path in paths {
+        odd.attrs[2u64] = .AsPath(path.clone())
+        let _ = d.on_peer_message(a, .Update(odd.clone()), 14u64)
+        d.revalidate_flowspec()
+        assert d.family_routes(FAM_FLOWSPEC4).is_empty()
+    }
+    let set_route: UpdateMessage = UpdateMessage { withdrawn: [], nlri: [parse_prefix("203.0.113.0/24")?], attrs: [
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: true, asns: [64500u32] }]), .NextHop(a),
+    ] }
+    let _ = d.on_peer_message(a, .Update(set_route), 15u64)
+    d.revalidate_flowspec()
+    assert d.family_routes(FAM_FLOWSPEC4).is_empty()
+}
+
+test "flowspec: every more-specific unicast route counts, not only best ones (RFC 8955 section 6)" {
+    let (d, a, b): (DaemonState, u32, u32) = flow_two_peers(65002u32)?
+    let more: Prefix = parse_prefix("203.0.113.0/25")?
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 11u64)
+    let _ = d.on_peer_message(a, regr_upd(more, [65002u32], a), 12u64)
+    let _ = d.on_peer_message(a, .Update(flow_rule_update("203.0.113.0/24", [65002u32])?), 13u64)
+    d.revalidate_flowspec()
+    assert d.family_routes(FAM_FLOWSPEC4).len() == 1u64
+    // Longer AS_PATH, so this one never becomes the best path. It must still trigger a new check.
+    let _ = d.on_peer_message(b, regr_upd(more, [65003u32, 65009u32], b), 14u64)
+    d.sweep_expired_gr(100_000u64)
+    assert d.family_routes(FAM_FLOWSPEC4).is_empty()
+    let _ = d.on_peer_message(b, .Update(UpdateMessage { withdrawn: [more], attrs: [], nlri: [] }), 100_010u64)
+    d.sweep_expired_gr(200_000u64)
+    assert d.family_routes(FAM_FLOWSPEC4).len() == 1u64
+}

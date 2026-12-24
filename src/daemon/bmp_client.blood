@@ -1,0 +1,223 @@
+/// Connections to the configured BMP stations (RFC 7854). One task serves all of them with
+/// non-blocking sockets, so a slow or unreachable station does not hold up the others.
+namespace bloodybgp
+
+/// Longest wait for a TCP connection. Attempts are made one at a time.
+const BMP_CONNECT_TIMEOUT_S: i64 = 2i64
+/// Wait after a failed attempt: 1 s, doubled up to this, as in GoBGP.
+const BMP_RETRY_MAX_MS: u64 = 32_000u64
+/// Frames are taken from the tables and the outbox while less than this is waiting to be sent.
+const BMP_TX_TARGET: u64 = 262_144u64
+
+linear struct BmpLink {
+    fd: std.os.Fd,
+    ip: u32,
+    port: u16,
+    policy: str,
+    tx: std.bytes.Bytes,
+    tx_off: u64 = 0u64,
+    /// Frames in `tx`, counted as sent once it is empty.
+    tx_frames: u64 = 0u64,
+    /// Sessions whose tables are still to be sent, and the one in progress.
+    pending: Vec<u64>,
+    snapshot: Option<BmpPeerSnapshot> = .None,
+    snapshot_at: u64 = 0u64,
+    started_ms: u64,
+}
+
+fn DaemonState.find_bmp(d: DaemonState, ip: u32, port: u16) -> Option<u64> {
+    for i in 0u64..d.bmp_collectors.len() {
+        if d.bmp_collectors[i].ip == ip && d.bmp_collectors[i].port == port { return .Some(i) }
+    }
+    .None
+}
+
+fn DaemonState.bmp_lost(mut d: DaemonState, ip: u32, port: u16, why: str, now_ms: u64) {
+    if d.find_bmp(ip, port) is .Some(i) {
+        let wait: u64 = std.num.max(d.bmp_collectors[i].retry_ms, 1_000u64)
+        d.bmp_collectors[i].connected = false
+        d.bmp_collectors[i].last_error = why.clone()
+        d.bmp_collectors[i].next_connect_ms = now_ms + wait
+        d.bmp_collectors[i].retry_ms = std.num.min(wait * 2u64, BMP_RETRY_MAX_MS)
+    }
+}
+
+/// First station that is due for a connection attempt.
+fn DaemonState.bmp_due(d: DaemonState, now_ms: u64) -> Option<(u32, u16)> {
+    for e in d.bmp_collectors {
+        if !e.connected && now_ms >= e.next_connect_ms { return .Some((e.ip, e.port)) }
+    }
+    .None
+}
+
+/// Connect and queue Initiation and Peer Up for every session.
+fn open_bmp_link(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, ip: u32, port: u16, mut links: Vec<BmpLink>) needs { std.sys.Net, std.sys.Clock } {
+    let timeout: std.os.Timespec = std.os.Timespec { sec: BMP_CONNECT_TIMEOUT_S, nsec: 0i64 }
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port), .Some(timeout))?
+    }
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    match move res {
+        .Err(err) => std.sync.Shared.with_mutex(store, { mut d =>
+            d.bmp_lost(ip, port, "connect failed: ${std.text.show(err)}", now_ms)
+        }),
+        .Ok(fd) => {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+            encode_bmp_initiation("bloodybgp", "BloodyBGP 0.1.0", mut tx)
+            let frames: u64 = 1u64
+            let pending: Vec<u64> = []
+            let policy: str = "both"
+            std.sync.Shared.with_mutex(store, { mut d =>
+                if d.find_bmp(ip, port) is .Some(i) {
+                    d.bmp_collectors[i].connected = true
+                    policy = d.bmp_collectors[i].policy.clone()
+                    d.bmp_collectors[i].last_error = ""
+                    // The snapshot covers everything queued while the station was away.
+                    d.bmp_collectors[i].outbox.clear()
+                    d.bmp_collectors[i].overflowed = false
+                }
+                for pi in 0u64..d.peers.len() {
+                    if d.peers[pi].fsm.state is .Established {
+                        tx.push_bytes(build_peer_up_frame(d, pi, now_ms))
+                        frames += 1u64
+                        pending.push(d.peers[pi].session_id)
+                    }
+                }
+            })
+            std.Vec.push_linear<BmpLink>(mut links, BmpLink { fd: move fd, ip, port, policy, tx, tx_frames: frames, pending, started_ms: now_ms })
+        },
+    }
+}
+
+/// Move frames into the send buffer: first the tables of the sessions announced by Peer Up, one
+/// session at a time, then the changes made since. Returns why the link must end, if it must.
+fn fill_bmp_link(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut l: BmpLink) -> Option<str> {
+    while l.tx.len() - l.tx_off < BMP_TX_TARGET {
+        if l.snapshot is .Some(tables) {
+            if tables.frame(l.snapshot_at) is .Some(f) {
+                l.tx.push_bytes(f)
+                l.tx_frames += 1u64
+                l.snapshot_at += 1u64
+                continue
+            }
+            l.snapshot = .None
+        }
+        if l.pending.is_empty() { break }
+        let sid: u64 = l.pending.remove(0u64) ?? 0u64
+        let (started, policy): (u64, str) = (l.started_ms, l.policy.clone())
+        l.snapshot_at = 0u64
+        l.snapshot = std.sync.Shared.with_mutex(store, { d =>
+            for pi in 0u64..d.peers.len() {
+                if d.peers[pi].session_id == sid && d.peers[pi].fsm.state is .Established {
+                    return .Some(d.bmp_snapshot(pi, started, policy))
+                }
+            }
+            .None
+        })
+    }
+    let (ip, port): (u32, u16) = (l.ip, l.port)
+    let room: bool = l.snapshot is .None && l.pending.is_empty() && l.tx.len() - l.tx_off < BMP_TX_TARGET
+    let (why, batch): (Option<str>, Vec<Vec<u8>>) = std.sync.Shared.with_mutex(store, { mut d =>
+        let .Some(i) = d.find_bmp(ip, port) else { return (.Some("removed"), []) }
+        // Removed and added again since the connection was made.
+        if !d.bmp_collectors[i].connected { return (.Some("added again"), []) }
+        if d.bmp_collectors[i].overflowed {
+            return (.Some("a new snapshot is needed: the station is too slow, or its policy changed"), [])
+        }
+        (.None, if room { std.mem.take(mut d.bmp_collectors[i].outbox) } else { [] })
+    })
+    for f in batch {
+        l.tx.push_bytes(f)
+        l.tx_frames += 1u64
+    }
+    why
+}
+
+/// Send what the socket takes. Returns why the link must end, if it must.
+fn flush_bmp_link(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut l: BmpLink) -> Option<str> needs { std.sys.Net } {
+    while l.tx_off < l.tx.len() {
+        let step: Result<u64, std.sys.IoError> = try { std.sys.Net.send_from(l.fd, l.tx, l.tx_off)? }
+        match step {
+            .Ok(0u64) => return .None,
+            .Ok(n) => l.tx_off += n,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return .None,
+            .Err(e) => return .Some("send failed: ${std.text.show(e)}"),
+        }
+    }
+    if l.tx_frames > 0u64 {
+        let (ip, port, n): (u32, u16, u64) = (l.ip, l.port, l.tx_frames)
+        std.sync.Shared.with_mutex(store, { mut d =>
+            if d.find_bmp(ip, port) is .Some(i) {
+                d.bmp_collectors[i].messages_sent += n
+                // The station works, so the next failure starts with a short wait again.
+                d.bmp_collectors[i].retry_ms = 0u64
+            }
+        })
+        l.tx.clear()
+        l.tx_off = 0u64
+        l.tx_frames = 0u64
+    }
+    .None
+}
+
+/// A station never sends anything, so readable means closed.
+fn bmp_link_closed(l: BmpLink) -> bool needs { std.sys.Net } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(l.fd, mut rx, 256u64)? }
+    match got {
+        .Ok(n) => n == 0u64,
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => false,
+        .Err(_) => true,
+    }
+}
+
+fn close_bmp_link(move l: BmpLink) needs { std.sys.Net } {
+    let BmpLink { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Background task that keeps every configured BMP station connected and up to date.
+pub fn run_bmp_worker(
+    move store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move cancel_src: std.tasks.CancelSource,
+    poll_ms: i64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer release_daemon_store(move store)
+    defer std.tasks.CancelSource.close(move cancel_src)
+    let links: Vec<BmpLink> = std.Vec.new_linear<BmpLink>()
+    while !cancel_src.token().is_cancelled() {
+        let next: Vec<BmpLink> = std.Vec.new_linear<BmpLink>()
+        while !std.Vec.is_empty_linear<BmpLink>(links) {
+            let l: BmpLink = std.Vec.pop_linear<BmpLink>(mut links) catch {
+                std.NotFound => break,
+            }
+            let why: Option<str> = if bmp_link_closed(l) { .Some("the station closed the connection") } else { fill_bmp_link(store, mut l) }
+            if why is .None { why = flush_bmp_link(store, mut l) }
+            if why is .Some(reason) {
+                let (ip, port): (u32, u16) = (l.ip, l.port)
+                close_bmp_link(move l)
+                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                std.sync.Shared.with_mutex(store, { mut d => d.bmp_lost(ip, port, reason, now_ms) })
+            } else {
+                std.Vec.push_linear<BmpLink>(mut next, move l)
+            }
+        }
+        std.Vec.drain_with<BmpLink>(move links) { move l => close_bmp_link(move l) }
+        links = move next
+
+        // One attempt per round, so that a dead station delays the others by one timeout at most.
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        if std.sync.Shared.with_mutex(store, { d => d.bmp_due(now_ms) }) is .Some((ip, port)) {
+            open_bmp_link(store, ip, port, mut links)
+        } else if (try std.tasks.sleep(std.time.millis(poll_ms))) is .Err(_) {
+            break
+        }
+    }
+    // Last words, such as Termination, that are already queued.
+    std.Vec.drain_with<BmpLink>(move links) { move l =>
+        let _ = fill_bmp_link(store, mut l)
+        let _ = flush_bmp_link(store, mut l)
+        close_bmp_link(move l)
+    }
+}

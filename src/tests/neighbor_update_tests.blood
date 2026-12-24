@@ -1,0 +1,148 @@
+/// `PATCH /peers/{ip}` and `bldctl neighbor update`.
+namespace bloodybgp
+
+/// A daemon with neighbor 10.0.0.2 (AS 65002) Established. `refresh`: it can resend its routes.
+fn upd_daemon(refresh: bool) -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let ip: u32 = parse_ipv4("10.0.0.2")?
+    let _ = d.add_peer(PeerConfig {
+        peer_ip: ip, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "old",
+        auth: PeerSecret.new("secret"), families: parse_families(["l2vpn-evpn"]) ?? 0u16,
+    })
+    let _ = d.on_peer_connected(ip, 10u64)
+    let open: OpenMessage = OpenMessage.new(65002u32, 90u16, ip)
+    if !refresh { open.capabilities = [] }
+    let _ = d.on_peer_message(ip, .Open(open), 20u64)
+    let _ = d.on_peer_message(ip, .Keepalive, 30u64)
+    d
+}
+
+/// Apply `r` to the neighbor and return (reset, needs a soft reset), or the error code.
+fn upd_apply(mut d: DaemonState, r: UpdatePeerRequest) -> Result<(bool, bool), str> {
+    match d.merge_peer_update(d.peers[0u64].config, r) {
+        .Ok(cfg) => .Ok(d.update_peer(0u64, cfg, false, 100u64)),
+        .Err((code, _)) => .Err(code.clone()),
+    }
+}
+
+test "neighbor update: only the given fields change, and the session stays when it can" {
+    let d: DaemonState = upd_daemon(true)?
+    assert d.peers[0u64].fsm.state is .Established
+    let before: PeerConfig = d.peers[0u64].config.clone()
+    assert upd_apply(mut d, UpdatePeerRequest { description: .Some("new"), max_prefixes: .Some(5u64), passive: .Some(false) }) == .Ok((false, false))
+    assert d.peers[0u64].fsm.state is .Established
+    let want: PeerConfig = before.clone()
+    want.description = "new"
+    want.max_prefixes = 5u64
+    want.passive = false
+    // Password and families included.
+    assert d.peers[0u64].config == want
+    // A value that is already set is no reason for a reset.
+    assert upd_apply(mut d, UpdatePeerRequest { hold_time: .Some(90u16), remote_as: .Some(65002u32) }) == .Ok((false, false))
+    assert d.peers[0u64].fsm.state is .Established
+}
+
+test "neighbor update: settings of the OPEN message or the socket reset the session" {
+    for r in [
+        UpdatePeerRequest { hold_time: .Some(30u16) },
+        UpdatePeerRequest { remote_as: .Some(65003u32) },
+        UpdatePeerRequest { gr_enabled: .Some(true) },
+        UpdatePeerRequest { add_path_send: .Some(true) },
+        UpdatePeerRequest { families: .Some([]) },
+        UpdatePeerRequest { auth_password: .Some("") },
+        UpdatePeerRequest { multihop_ttl: .Some(3u8) },
+    ] {
+        let d: DaemonState = upd_daemon(true)?
+        assert upd_apply(mut d, r) == .Ok((true, false))
+        assert !(d.peers[0u64].fsm.state is .Established)
+        // Nothing is running any more, so there is nothing to reset.
+        assert upd_apply(mut d, UpdatePeerRequest { hold_time: .Some(60u16) }) == .Ok((false, false))
+    }
+    let d: DaemonState = upd_daemon(true)?
+    let _ = upd_apply(mut d, UpdatePeerRequest { auth_password: .Some("") })
+    assert d.peers[0u64].config.auth == PeerSecret.new("")
+}
+
+test "neighbor update: a new import policy asks for the routes again, or tells that it cannot" {
+    let d: DaemonState = upd_daemon(true)?
+    d.peers[0u64].outbox.clear()
+    assert upd_apply(mut d, UpdatePeerRequest { default_import_accept: .Some(false) }) == .Ok((false, false))
+    assert d.peers[0u64].fsm.state is .Established
+    let refreshes: u64 = 0u64
+    for m in d.peers[0u64].outbox {
+        if m is .RouteRefresh(_) { refreshes += 1u64 }
+    }
+    assert refreshes >= 1u64
+    let old: DaemonState = upd_daemon(false)?
+    assert upd_apply(mut old, UpdatePeerRequest { default_import_accept: .Some(false) }) == .Ok((false, true))
+}
+
+test "neighbor update: refused requests change nothing" {
+    let d: DaemonState = upd_daemon(true)?
+    let before: PeerConfig = d.peers[0u64].config.clone()
+    for (r, code) in [
+        (UpdatePeerRequest {}, "nothing_to_change"),
+        (UpdatePeerRequest { description: .Some("x"), hold_time: .Some(2u16) }, "invalid_hold_time"),
+        (UpdatePeerRequest { remote_as: .Some(0u32) }, "invalid_as"),
+        (UpdatePeerRequest { peer_port: .Some(0u16) }, "invalid_port"),
+        (UpdatePeerRequest { gr_restart_time: .Some(4096u16) }, "invalid_restart_time"),
+        (UpdatePeerRequest { families: .Some(["bogus"]) }, "invalid_family"),
+        (UpdatePeerRequest { next_hop: .Some("bogus") }, "invalid_next_hop"),
+        (UpdatePeerRequest { import_policies: .Some(["nope"]) }, "unknown_policy"),
+        (UpdatePeerRequest { multihop_ttl: .Some(2u8), ttl_security: .Some(254u8) }, "invalid_ttl"),
+    ] {
+        assert upd_apply(mut d, r) == .Err(code.clone())
+        assert d.peers[0u64].config == before
+        assert d.peers[0u64].fsm.state is .Established
+    }
+}
+
+test "PATCH /peers/{ip}: answers and errors" {
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(upd_daemon(true)?)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
+        let json: str = "Content-Type: application/json\r\n"
+        let ok: http.Response = http.call(http.Method.Patch, "/peers/10.0.0.2", json, r#"{"description":"edge","hold_time":30}"#)
+        assert ok.status == 200u16
+        let text: str = std.bytes.to_str(ok.body.as_bytes())?.clone()
+        assert !text.contains("secret")
+        let got: UpdatePeerResponse = std.json.decode<UpdatePeerResponse>(text)?
+        assert got.session_reset
+        assert got.peer.description == "edge" && got.peer.hold_time == 30u16 && got.peer.remote_as == 65002u32
+        assert got.peer.auth_password_set
+        assert got.peer.families == ["l2vpn-evpn"]
+        assert http.call(http.Method.Patch, "/peers/10.0.0.9", json, r#"{"description":"x"}"#).status == 404u16
+        assert http.call(http.Method.Patch, "/peers/10.0.0.2", json, "{}").status == 400u16
+        assert http.call(http.Method.Patch, "/peers/10.0.0.2", json, r#"{"hold_time":1}"#).status == 400u16
+        assert http.call(http.Method.Patch, "/peers/10.0.0.2").status == 400u16
+        assert http.call(http.Method.Post, "/peers", json, r#"{"peer_ip":"10.0.0.7","remote_as":65007,"gr_restart_time":5000}"#).status == 400u16
+    }
+}
+
+test "bldctl neighbor update sends only the given settings" {
+    let r: UpdatePeerRequest = UpdatePeerRequest {}
+    assert neighbor_update_flag("--no-password", mut r)
+    assert neighbor_update_flag("--no-gr", mut r)
+    assert !neighbor_update_flag("--hold", mut r)
+    assert neighbor_update_value("--hold", "30", mut r) is .None
+    assert neighbor_update_value("as", "65010", mut r) is .None
+    assert neighbor_update_value("--import", "a,b", mut r) is .None
+    assert r == (UpdatePeerRequest {
+        auth_password: .Some(""), gr_enabled: .Some(false), hold_time: .Some(30u16), remote_as: .Some(65010u32), import_policies: .Some(["a", "b"]),
+    })
+    for (a, v) in [("--hold", "70000"), ("--gr-time", "4096"), ("--multihop", "0"), ("--default-import", "maybe"), ("--bogus", "1")] {
+        assert neighbor_update_value(a, v, mut r) is .Some(_)
+    }
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.with_route(
+        http.ClientStubConfig.empty(),
+        http.StubRoute.text(http.Method.Patch, http.StubMatch.Exact { path: "/peers/10.0.0.2" }, 200u16, "{}"),
+    )
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let base: str = "http://127.0.0.1:8080"
+        assert run_bldctl(["neighbor", "update", "10.0.0.2", "--hold", "30"], base) == 0u8
+        assert run_bldctl(["neighbor", "update"], base) == 2u8
+        assert run_bldctl(["neighbor", "update", "10.0.0.2", "--hold"], base) == 2u8
+        assert run_bldctl(["neighbor", "update", "10.0.0.2", "--password-file", "/missing"], base) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("updated neighbor 10.0.0.2")
+    }
+}

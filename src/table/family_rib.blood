@@ -1,0 +1,1064 @@
+/// Generic path table for the non-unicast families: Adj-RIB-In, best path, import and export.
+/// One table holds every family, keyed by family octet plus canonical route key, so nothing here
+/// knows a wire format beyond a few attribute rules.
+namespace bloodybgp
+
+/// One received or locally originated route of a non-unicast family.
+@derive(Eq, Show)
+pub struct FamilyPath {
+    pub nlri: FamilyNlri,
+    /// Peer key, or 0 for a route this speaker originated.
+    pub peer_ip: u32,
+    pub peer_bgp_id: u32,
+    pub is_ibgp: bool,
+    pub origin: Origin,
+    pub as_path: Vec<AsPathSegment>,
+    /// 4, 16, or 32 octets without route distinguishers; empty for flowspec.
+    pub next_hop: Vec<u8>,
+    pub med: Option<u32> = .None,
+    pub local_pref: u32 = DEFAULT_LOCAL_PREF,
+    pub communities: Vec<u32> = [],
+    pub ext_communities: Vec<ExtCommunity> = [],
+    pub large_communities: Vec<LargeCommunity> = [],
+    pub originator_id: Option<u32> = .None,
+    pub cluster_list: Vec<u32> = [],
+    /// Attributes relayed without interpretation (`AtomicAggregate` and `Unknown` only).
+    pub other_attrs: Vec<PathAttr> = [],
+    pub received_at_ms: u64 = 0u64,
+    pub from_rr_client: bool = false,
+    pub stale: bool = false,
+    pub is_local: bool = false,
+    /// Flowspec only: not (yet) feasible under RFC 8955 §6, so never selected or advertised.
+    pub infeasible: bool = false,
+}
+
+/// Who sent an UPDATE, and the local identity it is checked against.
+@derive(Copy, Eq, Show)
+pub struct FamilyPeerCtx {
+    pub local_as: u32,
+    pub local_router_id: u32,
+    pub cluster_id: u32,
+    pub peer_ip: u32,
+    pub peer_bgp_id: u32,
+    pub is_ibgp: bool,
+    pub from_rr_client: bool,
+    pub now_ms: u64,
+    /// Whether flowspec from this peer must pass RFC 8955 §6 before use.
+    pub validate_flowspec: bool = true,
+    /// Whether PREFIX_SID is used, as it is from iBGP peers, or ignored (RFC 8669 §4).
+    pub accept_prefix_sid: bool = true,
+}
+
+pub struct FamilyRib {
+    entries: Map<Vec<u8>, Vec<FamilyPath>>,
+    peer_counts: Map<u32, u64>,
+    /// Number of stored flowspec paths that are subject to feasibility validation.
+    checked_flowspec: u64,
+}
+
+pub fn FamilyRib.new() -> FamilyRib {
+    FamilyRib { entries: Map.new(), peer_counts: Map.new(), checked_flowspec: 0u64 }
+}
+
+/// MAC Mobility of an EVPN type 2 route: static flag and sequence number. A route without the
+/// community counts as sequence 0 (RFC 7432 §15).
+fn mac_mobility(p: FamilyPath) -> (bool, u32) {
+    for c in p.ext_communities {
+        if (c.raw >> 48u64) == 0x0600u64 {
+            return (((c.raw >> 40u64) & 1u64) == 1u64, (c.raw & 0xffffffffu64).to_u32())
+        }
+    }
+    (false, 0u32)
+}
+
+fn is_mac_route(n: FamilyNlri) -> bool {
+    n.family == FAM_EVPN && !n.key.is_empty() && n.key[0u64] == EVPN_MAC_IP
+}
+
+/// Static addresses do not move, so they come first; then the highest sequence number, compared
+/// so that wraparound keeps the order (RFC 7432 §15, §15.2).
+fn compare_mac_mobility(a: (bool, u32), b: (bool, u32)) -> Ordering {
+    if a.0 != b.0 {
+        return if a.0 { .Less } else { .Greater }
+    }
+    if a.1 == b.1 {
+        return .Equal
+    }
+    let ahead: u64 = (a.1.to_u64() + 0x1_0000_0000u64 - b.1.to_u64()) & 0xffff_ffffu64
+    if ahead < 0x8000_0000u64 { .Less } else { .Greater }
+}
+
+/// Same steps as [[compare_paths]]; infeasible routes sort last, and MAC mobility goes before
+/// LOCAL_PREF.
+pub fn compare_family_paths(a: FamilyPath, b: FamilyPath) -> Ordering {
+    if a.infeasible != b.infeasible {
+        return if b.infeasible { .Less } else { .Greater }
+    }
+    if is_mac_route(a.nlri) {
+        let moved: Ordering = compare_mac_mobility(mac_mobility(a), mac_mobility(b))
+        if !(moved is .Equal) {
+            return moved
+        }
+    }
+    if a.local_pref != b.local_pref {
+        return cmp_u64(b.local_pref.to_u64(), a.local_pref.to_u64())
+    }
+    let len_a: u64 = as_path_len(a.as_path)
+    let len_b: u64 = as_path_len(b.as_path)
+    if len_a != len_b {
+        return cmp_u64(len_a, len_b)
+    }
+    if a.origin.rank() != b.origin.rank() {
+        return cmp_u64(a.origin.rank().to_u64(), b.origin.rank().to_u64())
+    }
+    if first_as(a.as_path) == first_as(b.as_path) {
+        let med_a: u32 = a.med ?? 0u32
+        let med_b: u32 = b.med ?? 0u32
+        if med_a != med_b {
+            return cmp_u64(med_a.to_u64(), med_b.to_u64())
+        }
+    }
+    if a.is_ibgp != b.is_ibgp {
+        return if b.is_ibgp { .Less } else { .Greater }
+    }
+    let id_a: u32 = a.originator_id ?? a.peer_bgp_id
+    let id_b: u32 = b.originator_id ?? b.peer_bgp_id
+    if id_a != id_b {
+        return cmp_u64(id_a.to_u64(), id_b.to_u64())
+    }
+    if a.cluster_list.len() != b.cluster_list.len() {
+        return cmp_u64(a.cluster_list.len(), b.cluster_list.len())
+    }
+    cmp_u64(a.peer_ip.to_u64(), b.peer_ip.to_u64())
+}
+
+fn sort_family_paths(mut ps: Vec<FamilyPath>) {
+    for i in 1u64..ps.len() {
+        let j: u64 = i
+        while j > 0u64 && compare_family_paths(ps[j], ps[j - 1u64]) is .Less {
+            std.Vec.swap(mut ps, j, j - 1u64)
+            j -= 1u64
+        }
+    }
+    if ps.len() > 1u64 && is_mac_route(ps[0u64].nlri) {
+        settle_mac_tie(mut ps)
+    }
+}
+
+/// RFC 7432 §15: when a MAC address is announced for different Ethernet segments with the same
+/// sequence number, the PE with the lowest address wins. Within one segment the usual steps decide.
+/// Kept out of the comparison itself, where it would make the order of three routes ambiguous.
+fn settle_mac_tie(mut ps: Vec<FamilyPath>) {
+    let top: (bool, u32) = mac_mobility(ps[0u64])
+    let win: u64 = 0u64
+    let seen: Vec<Vec<u8>> = []
+    for i in 0u64..ps.len() {
+        if ps[i].infeasible || mac_mobility(ps[i]) != top {
+            break
+        }
+        // Raw NLRI: type, length, RD, then the ESI.
+        let esi: Vec<u8> = ps[i].nlri.raw.view_of()[10u64..20u64].to_vec()
+        if seen.contains(esi) {
+            continue
+        }
+        seen.push(esi)
+        if compare_pe_address(ps[i].next_hop, ps[win].next_hop) is .Less {
+            win = i
+        }
+    }
+    while win > 0u64 {
+        std.Vec.swap(mut ps, win, win - 1u64)
+        win -= 1u64
+    }
+}
+
+fn compare_pe_address(a: Vec<u8>, b: Vec<u8>) -> Ordering {
+    if a.len() != b.len() { cmp_u64(a.len(), b.len()) } else { std.bytes.cmp(a.view_of(), b.view_of()) }
+}
+
+fn usable_best(ps: Vec<FamilyPath>) -> Option<FamilyPath> {
+    if ps.is_empty() || ps[0u64].infeasible { .None } else { .Some(ps[0u64].clone()) }
+}
+
+/// Whether two best paths would be advertised identically. Arrival time and Graceful Restart
+/// staleness are local bookkeeping and do not count.
+fn same_family_route(a: Option<FamilyPath>, b: Option<FamilyPath>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => {
+                let z: FamilyPath = y.clone()
+                z.received_at_ms = x.received_at_ms
+                z.stale = x.stale
+                x == z
+            },
+        },
+    }
+}
+
+fn FamilyRib.count_add(mut t: FamilyRib, peer_ip: u32, checked: bool) {
+    let n: u64 = t.peer_counts.lookup(peer_ip) ?? 0u64
+    t.peer_counts.insert(peer_ip, n + 1u64)
+    if checked {
+        t.checked_flowspec += 1u64
+    }
+}
+
+fn FamilyRib.count_sub(mut t: FamilyRib, peer_ip: u32, checked: bool) {
+    let n: u64 = t.peer_counts.lookup(peer_ip) ?? 0u64
+    if n <= 1u64 {
+        let _ = t.peer_counts.remove(peer_ip)
+    } else {
+        t.peer_counts.insert(peer_ip, n - 1u64)
+    }
+    if checked && t.checked_flowspec > 0u64 {
+        t.checked_flowspec -= 1u64
+    }
+}
+
+fn family_path_checked(p: FamilyPath) -> bool {
+    family_is_flowspec(p.nlri.family) && !p.is_local
+}
+
+/// Insert or replace the route of `path.peer_ip` for `path.nlri`. Returns whether the best
+/// usable route changed.
+pub fn FamilyRib.insert_path(mut t: FamilyRib, move path: FamilyPath) -> bool {
+    let key: Vec<u8> = path.nlri.table_key()
+    let peer_ip: u32 = path.peer_ip
+    let checked: bool = family_path_checked(path)
+    let idx: u64 = t.entries.ensure(key, [])
+    let before: Option<FamilyPath> = .None
+    let after: Option<FamilyPath> = .None
+    let replaced: bool = false
+    t.entries.with_value_mut(idx) { mut ps =>
+        before = usable_best(ps)
+        for i in 0u64..ps.len() {
+            if ps[i].peer_ip == peer_ip {
+                ps[i] = path.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            ps.push(path.clone())
+        }
+        sort_family_paths(mut ps)
+        after = usable_best(ps)
+    }
+    if !replaced {
+        t.count_add(peer_ip, checked)
+    }
+    !same_family_route(before, after)
+}
+
+/// Remove the route of `peer_ip` under a table key. Returns whether the best usable route changed.
+pub fn FamilyRib.withdraw_key(mut t: FamilyRib, key: Vec<u8>, peer_ip: u32) -> bool {
+    let .Some(idx) = t.entries.index_of_opt(key) else { return false }
+    let before: Option<FamilyPath> = .None
+    let after: Option<FamilyPath> = .None
+    let removed: bool = false
+    let checked: bool = false
+    let empty: bool = false
+    t.entries.with_value_mut(idx) { mut ps =>
+        before = usable_best(ps)
+        let kept: Vec<FamilyPath> = []
+        for p in ps {
+            if p.peer_ip == peer_ip {
+                removed = true
+                checked = family_path_checked(p)
+            } else {
+                kept.push(p.clone())
+            }
+        }
+        if removed {
+            ps = kept
+        }
+        after = usable_best(ps)
+        empty = ps.is_empty()
+    }
+    if empty {
+        let _ = t.entries.remove(key)
+    }
+    if removed {
+        t.count_sub(peer_ip, checked)
+    }
+    !same_family_route(before, after)
+}
+
+pub fn FamilyRib.best_by_key(t: FamilyRib, key: Vec<u8>) -> Option<FamilyPath> {
+    match t.entries.get_view(key) {
+        .Some(ps) => usable_best(ps),
+        .None => .None,
+    }
+}
+
+pub fn FamilyRib.path_of_peer(t: FamilyRib, key: Vec<u8>, peer_ip: u32) -> Option<FamilyPath> {
+    if t.entries.get_view(key) is .Some(ps) {
+        for i in 0u64..ps.len() {
+            if ps[i].peer_ip == peer_ip {
+                return .Some(ps[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn FamilyRib.is_empty(t: FamilyRib) -> bool {
+    t.entries.is_empty()
+}
+
+/// Routes currently held from a peer, over all non-unicast families.
+pub fn FamilyRib.peer_path_count(t: FamilyRib, peer_ip: u32) -> u64 {
+    t.peer_counts.lookup(peer_ip) ?? 0u64
+}
+
+/// `(routes, paths)` stored for one family.
+pub fn FamilyRib.family_counts(t: FamilyRib, family: u8) -> (u64, u64) {
+    let routes: u64 = 0u64
+    let paths: u64 = 0u64
+    t.entries.for_each { k, ps =>
+        if k[0u64] == family {
+            routes += 1u64
+            paths += ps.len()
+        }
+    }
+    (routes, paths)
+}
+
+/// Every path of a family; with `best_only`, just the usable best of each route. Flowspec comes
+/// back in the order the rules apply (RFC 8955 §5.1), other families in key order.
+pub fn FamilyRib.list_family(t: FamilyRib, family: u8, best_only: bool) -> Vec<FamilyPath> {
+    let out: Vec<FamilyPath> = []
+    t.entries.for_each { k, ps =>
+        if k[0u64] == family {
+            if best_only {
+                if usable_best(ps) is .Some(b) {
+                    out.push(b)
+                }
+            } else {
+                for p in ps {
+                    out.push(p.clone())
+                }
+            }
+        }
+    }
+    if family_is_flowspec(family) {
+        out.sort_by { a, b => compare_flowspec_nlri(a.nlri, b.nlri) }
+    } else {
+        out.sort_by { a, b => std.bytes.cmp(a.nlri.key.view_of(), b.nlri.key.view_of()) }
+    }
+    out
+}
+
+/// Table keys holding a route from `peer_ip` in one of the families of `mask`.
+fn FamilyRib.peer_keys(t: FamilyRib, peer_ip: u32, mask: u16, stale_only: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if t.peer_path_count(peer_ip) == 0u64 {
+        return out
+    }
+    t.entries.for_each { k, ps =>
+        if (mask & family_bit(k[0u64])) != 0u16 {
+            for p in ps {
+                if p.peer_ip == peer_ip && (p.stale || !stale_only) {
+                    out.push(k.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// All table keys of one family.
+pub fn FamilyRib.family_keys(t: FamilyRib, family: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    t.entries.for_each { k, _ps =>
+        if k[0u64] == family {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+/// Drop a peer's routes in the families of `mask` (only stale ones if asked). Returns the table
+/// keys whose best route changed.
+pub fn FamilyRib.withdraw_peer(mut t: FamilyRib, peer_ip: u32, mask: u16, stale_only: bool) -> Vec<Vec<u8>> {
+    let changed: Vec<Vec<u8>> = []
+    for k in t.peer_keys(peer_ip, mask, stale_only) {
+        if t.withdraw_key(k, peer_ip) {
+            changed.push(k.clone())
+        }
+    }
+    changed
+}
+
+/// Mark a peer's routes in the families of `mask` as stale (RFC 4724 §4.2).
+pub fn FamilyRib.mark_peer_stale(mut t: FamilyRib, peer_ip: u32, mask: u16) {
+    for k in t.peer_keys(peer_ip, mask, false) {
+        if t.entries.index_of_opt(k) is .Some(idx) {
+            t.entries.with_value_mut(idx) { mut ps =>
+                for i in 0u64..ps.len() {
+                    if ps[i].peer_ip == peer_ip {
+                        ps[i].stale = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------------------------
+
+/// Attributes to keep for relaying. Returns `None` when one is malformed in a way that is answered
+/// with treat-as-withdraw. The decoder has already checked flags and generic lengths.
+fn relay_attrs(family: u8, attrs: Vec<PathAttr>, accept_prefix_sid: bool) -> Option<Vec<PathAttr>> {
+    let out: Vec<PathAttr> = []
+    for a in attrs {
+        if a is .AtomicAggregate {
+            out.push(.AtomicAggregate)
+        } else if a is .Unknown { flags, code, data } {
+            let optional: bool = (flags & ATTR_FLAG_OPTIONAL) != 0u8
+            let transitive: bool = (flags & ATTR_FLAG_TRANSITIVE) != 0u8
+            let base: u8 = flags & (ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE | ATTR_FLAG_PARTIAL)
+            if code == ATTR_BGP_LS {
+                // Malformed or misplaced: "Attribute Discard" (RFC 9552 §8.2.2).
+                if family == FAM_BGPLS && optional && !transitive && ls_attribute_ok(data.view_of()) {
+                    out.push(.Unknown { flags: ATTR_FLAG_OPTIONAL, code, data: data.clone() })
+                }
+            } else if !optional || !transitive || code == ATTR_AS4_PATH || code == ATTR_AS4_AGGREGATOR {
+                continue
+            } else if code == ATTR_AGGREGATOR {
+                // Only the 4-byte AS form can be passed on; a malformed one is discarded (RFC 7606 §7.7).
+                if data.len() == 8u64 {
+                    out.push(.Unknown { flags: base, code, data: data.clone() })
+                }
+            } else if code == ATTR_PMSI_TUNNEL {
+                if !pmsi_tunnel_ok(data.view_of()) {
+                    return .None
+                }
+                out.push(.Unknown { flags: base, code, data: data.clone() })
+            } else if code == ATTR_PREFIX_SID {
+                if accept_prefix_sid {
+                    match check_prefix_sid(data.view_of()) {
+                        .Good => out.push(.Unknown { flags: base, code, data: data.clone() }),
+                        .Ignore => (),
+                        .Withdraw => return .None,
+                    }
+                }
+            } else if code == ATTR_IPV6_EXT_COMMUNITIES {
+                out.push(.Unknown { flags: base, code, data: data.clone() })
+            } else {
+                // Unrecognised optional transitive attribute (RFC 4271 §5).
+                out.push(.Unknown { flags: base | ATTR_FLAG_PARTIAL, code, data: data.clone() })
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Type 5 routes RFC 9136 §3.2 tells us to treat as withdrawn: nothing to forward to, or a
+/// Router's MAC that is a group address.
+fn evpn_route_unusable(n: FamilyNlri, ecs: Vec<ExtCommunity>) -> bool {
+    if n.family != FAM_EVPN || n.key[0u64] != EVPN_IP_PREFIX {
+        return false
+    }
+    let has_mac: bool = false
+    for c in ecs {
+        if is_router_mac(c) {
+            let mac: u64 = c.raw & 0xffffffffffffu64
+            if (mac >> 40u64) & 1u64 == 1u64 {
+                return true
+            }
+            has_mac = has_mac || mac != 0u64
+        }
+    }
+    evpn_prefix_route_unusable(n, has_mac)
+}
+
+/// Apply the non-unicast part of an UPDATE. Returns the table keys whose best route changed.
+/// A route that fails a loop check, a validity rule, or import policy still replaces what the peer
+/// sent before, so the older route is withdrawn (RFC 4271 §3.1).
+pub fn FamilyRib.apply_update(
+    mut t: FamilyRib,
+    ctx: FamilyPeerCtx,
+    upd: UpdateMessage,
+    import_policy: Option<CompiledPolicyChain>,
+) -> Vec<Vec<u8>> {
+    let changed: Vec<Vec<u8>> = []
+    let reach_family: u8 = FAM_NONE
+    for a in upd.attrs {
+        if a is .MpUnreachFamily { withdrawn, .. } {
+            for n in withdrawn {
+                let k: Vec<u8> = n.table_key()
+                if t.withdraw_key(k, ctx.peer_ip) {
+                    changed.push(k)
+                }
+            }
+        } else if a is .MpReachFamily { family, nlri, .. } && !nlri.is_empty() {
+            reach_family = family
+        }
+    }
+    if reach_family == FAM_NONE {
+        return changed
+    }
+
+    let base: FamilyPath = FamilyPath {
+        nlri: FamilyNlri { family: reach_family, key: [], raw: [] },
+        peer_ip: ctx.peer_ip,
+        peer_bgp_id: ctx.peer_bgp_id,
+        is_ibgp: ctx.is_ibgp,
+        origin: .Incomplete,
+        as_path: [],
+        next_hop: [],
+        received_at_ms: ctx.now_ms,
+        from_rr_client: ctx.from_rr_client,
+    }
+    for a in upd.attrs {
+        match a {
+            .Origin(o) => base.origin = o,
+            .AsPath(segs) => base.as_path = segs.clone(),
+            .Med(m) => base.med = .Some(m),
+            .LocalPref(lp) => {
+                if ctx.is_ibgp {
+                    base.local_pref = lp
+                }
+            },
+            .Communities(cs) => base.communities = cs.clone(),
+            .ExtCommunities(ecs) => base.ext_communities = ecs.clone(),
+            .LargeCommunities(lcs) => base.large_communities = lcs.clone(),
+            .OriginatorId(oid) => {
+                if ctx.is_ibgp {
+                    base.originator_id = .Some(oid)
+                }
+            },
+            .ClusterList(cl) => {
+                if ctx.is_ibgp {
+                    base.cluster_list = cl.clone()
+                }
+            },
+            .MpReachFamily { next_hop, nlri, .. } => {
+                if !nlri.is_empty() {
+                    base.next_hop = next_hop.clone()
+                }
+            },
+            .NextHop(_) | .AtomicAggregate | .MpReachNlri { .. } | .MpUnreachNlri { .. } => (),
+            .Unknown { .. } | .MpUnreachFamily { .. } => (),
+        }
+    }
+    let relay: Option<Vec<PathAttr>> = relay_attrs(reach_family, upd.attrs, ctx.accept_prefix_sid)
+    let refuse_all: bool = relay is .None
+        || has_as_loop(base.as_path, ctx.local_as)
+        || (ctx.is_ibgp && has_rr_loop(base.originator_id, base.cluster_list, ctx.local_router_id, ctx.cluster_id))
+    base.other_attrs = relay ?? []
+
+    for a in upd.attrs {
+        let .MpReachFamily { nlri, .. } = a else { continue }
+        for n in nlri {
+            let k: Vec<u8> = n.table_key()
+            let p: FamilyPath = base.clone()
+            p.nlri = n.clone()
+            let refused: bool = refuse_all || evpn_route_unusable(n, base.ext_communities)
+            if !refused && import_policy is .Some(chain) {
+                refused = chain.eval_family(mut p, ctx.peer_ip) is .Reject
+            }
+            if refused {
+                if t.withdraw_key(k, ctx.peer_ip) {
+                    changed.push(k)
+                }
+                continue
+            }
+            if ctx.validate_flowspec && family_is_flowspec(reach_family) {
+                // Feasibility is settled by `revalidate_flowspec`. Until then keep the verdict on
+                // the route being replaced if everything it was based on is unchanged.
+                p.infeasible = match t.path_of_peer(k, ctx.peer_ip) {
+                    .Some(old) => old.infeasible || old.as_path != p.as_path || old.originator_id != p.originator_id,
+                    .None => true,
+                }
+            }
+            if t.insert_path(p) {
+                changed.push(k)
+            }
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------------------------
+// Policy
+// ---------------------------------------------------------------------------------------------
+
+/// Value of a policy `family` condition for a non-unicast family; AFI 1 and 2 stand for unicast.
+pub fn family_policy_code(family: u8) -> u16 {
+    0x100u16 + family.to_u16()
+}
+
+/// Name of a policy `family` condition value.
+pub fn policy_family_name(code: u16) -> str {
+    if code == AFI_IPV6 {
+        "ipv6"
+    } else if code == AFI_IPV4 {
+        "ipv4"
+    } else {
+        family_name((code & 0xffu16).to_u8())
+    }
+}
+
+/// Inverse of [[policy_family_name]], accepting the family aliases.
+pub fn parse_policy_family(s: str) -> u16 fails { std.Malformed } {
+    if s == "ipv4" {
+        return AFI_IPV4
+    }
+    if s == "ipv6" {
+        return AFI_IPV6
+    }
+    let f: u8 = family_from_name(s)
+    if f == FAM_NONE {
+        fail std.Malformed { at: 0u64 }
+    }
+    family_policy_code(f)
+}
+
+/// Customer prefix of a VPN route against the prefix rules of its address family. Other NLRI hold
+/// no single IP prefix, so a prefix condition never matches them, inverted or not.
+fn family_prefix_matches(n: FamilyNlri, v4: Vec<PrefixRule>, v6: Vec<Ipv6PrefixRule>, option: MatchOption) -> bool {
+    if n.family == FAM_VPNV4 && !v4.is_empty() {
+        match_prefix_v4_rules(v4, octets_to_v4_prefix(n.key.view_of()[9u64..n.key.len()], n.key[8u64]), option)
+    } else if n.family == FAM_VPNV6 && !v6.is_empty() {
+        match_prefix_v6_rules(v6, octets_to_v6_prefix(n.key.view_of()[9u64..n.key.len()], n.key[8u64]), option)
+    } else {
+        false
+    }
+}
+
+fn statement_matches_family(stmt: CompiledStatement, p: FamilyPath, match_peer_ip: u32) -> bool {
+    for cond in stmt.conditions {
+        let ok: bool = match cond {
+            .PrefixSet { v4, v6, option } => family_prefix_matches(p.nlri, v4, v6, option),
+            .Neighbor(ip) => match_peer_ip == ip,
+            .AsPath(m) => matches_as_path(m, p.as_path),
+            .Community { values, option } => match_communities(p.communities, values, option),
+            .ExtCommunity { values, option } => match_ext_communities(p.ext_communities, values, option),
+            .LargeCommunity { values, option } => match_large_communities(p.large_communities, values, option),
+            .LocalPrefEq(lp) => p.local_pref == lp,
+            .MedEq(m) => p.med == .Some(m),
+            .Origin(o) => p.origin == o,
+            .Family(code) => code == family_policy_code(p.nlri.family),
+            // Origin validation covers unicast only, so the state is always "not found".
+            .Rpki(state) => state is .NotFound,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluate a policy chain for a non-unicast route, applying its actions.
+pub fn CompiledPolicyChain.eval_family(
+    chain: CompiledPolicyChain,
+    mut path: FamilyPath,
+    match_peer_ip: u32,
+) -> PolicyDisposition {
+    for i in 0u64..chain.statements.len() {
+        let stmt = chain.statements[i]
+        if !statement_matches_family(stmt, path, match_peer_ip) {
+            continue
+        }
+        if stmt.actions.local_pref is .Some(lp) {
+            path.local_pref = lp
+        }
+        if stmt.actions.med is .Some(ma) {
+            path.med = apply_med_action(path.med, ma)
+        }
+        if stmt.actions.origin is .Some(o) {
+            path.origin = o
+        }
+        if stmt.actions.as_prepend_asn is .Some(asn) {
+            for _ in 0u8..stmt.actions.as_prepend_count {
+                path.as_path = prepend_as_path(path.as_path, asn)
+            }
+        }
+        apply_community_actions(mut path.communities, stmt.actions.community_actions)
+        apply_ext_community_actions(mut path.ext_communities, stmt.actions.ext_community_actions)
+        apply_large_community_actions(mut path.large_communities, stmt.actions.large_community_actions)
+        if !family_is_flowspec(path.nlri.family) {
+            if stmt.actions.next_hop_v4 is .Some(nh) {
+                let b: Vec<u8> = []
+                push_u64_bytes(nh.to_u64(), 4u64, mut b)
+                path.next_hop = family_next_hop_octets(path.nlri.family, b)
+            } else if stmt.actions.next_hop_v6 is .Some(nh6) {
+                path.next_hop = nh6.to_bytes()
+            }
+        }
+        if !(stmt.disposition is .Pass) {
+            return stmt.disposition
+        }
+    }
+    chain.default_action
+}
+
+/// Next-hop octets for a family. VPNv6 carries an IPv4 next hop as an IPv4-mapped IPv6 address
+/// (RFC 4659 §3.2.1.2).
+pub fn family_next_hop_octets(family: u8, ip: Vec<u8>) -> Vec<u8> {
+    if family != FAM_VPNV6 || ip.len() != 4u64 {
+        return ip.clone()
+    }
+    let out: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8]
+    push_all(ip.view_of(), mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------------------------
+
+/// The receiving side of an advertisement.
+@derive(Copy, Eq, Show)
+pub struct FamilyExportCtx {
+    pub local_as: u32,
+    pub cluster_id: u32,
+    pub peer_ip: u32,
+    pub peer_is_ibgp: bool,
+    pub peer_is_rr_client: bool,
+    pub opts: WireOpts,
+    /// Whether PREFIX_SID may be sent (RFC 8669 §8: to other ASes only when configured).
+    pub send_prefix_sid: bool = true,
+    /// Next hop of routes that others originated, towards an external peer, and the address that
+    /// stands for "self" (the router ID, as for IPv4 unicast).
+    pub next_hop: NextHopMode = .Default,
+    pub own_address: u32 = 0u32,
+}
+
+fn FamilyExportCtx.next_hop_self(ctx: FamilyExportCtx, family: u8) -> bool {
+    !ctx.peer_is_ibgp && match ctx.next_hop {
+        .SelfAddress => true,
+        .Unchanged => false,
+        // A label or VNI is only valid at the router that assigned it, and this speaker does not
+        // forward, so "self" would blackhole VPN and EVPN traffic. BGP-LS has no such tie.
+        .Default => family == FAM_BGPLS,
+    }
+}
+
+/// IPv6 extended communities that may cross an AS border: type octet without bit 0x40 (RFC 5701 §2).
+fn transitive_ipv6_ext_communities(data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0u64
+    while at + 20u64 <= data.len() {
+        if (data[at] & 0x40u8) == 0u8 {
+            push_all(data.view_of()[at..at + 20u64], mut out)
+        }
+        at += 20u64
+    }
+    out
+}
+
+fn update_fits(u: UpdateMessage, opts: WireOpts) -> bool {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    encode_message_with_opts(.Update(u.clone()), opts, mut buf)
+    buf.len() <= BGP_MAX_MSG_LEN
+}
+
+/// UPDATE advertising `path` to a peer, or `None` when split horizon, reflection rules, a
+/// well-known community, export policy, or the message size forbids it. The next hop changes only
+/// if `next_hop_self` says so; a route originated here keeps the one it was given, and a next hop
+/// set by export policy wins.
+pub fn build_family_update(
+    ctx: FamilyExportCtx,
+    path: FamilyPath,
+    export_policy: Option<CompiledPolicyChain>,
+) -> Option<UpdateMessage> {
+    if (path.peer_ip == ctx.peer_ip && !path.is_local) || blocks_advertisement(path.communities, ctx.peer_is_ibgp) {
+        return .None
+    }
+    let reflecting: bool = path.is_ibgp && !path.is_local && ctx.peer_is_ibgp
+    if reflecting && !path.from_rr_client && !ctx.peer_is_rr_client {
+        return .None
+    }
+    let w: FamilyPath = path.clone()
+    if export_policy is .Some(chain) {
+        if chain.eval_family(mut w, ctx.peer_ip) is .Reject {
+            return .None
+        }
+    }
+    if ctx.next_hop_self(w.nlri.family) && !path.is_local && !w.next_hop.is_empty() && w.next_hop == path.next_hop {
+        let ip: Vec<u8> = []
+        push_u64_bytes(ctx.own_address.to_u64(), 4u64, mut ip)
+        w.next_hop = family_next_hop_octets(w.nlri.family, ip)
+    }
+    let attrs: Vec<PathAttr> = [
+        .MpReachFamily { family: w.nlri.family, next_hop: w.next_hop.clone(), nlri: [w.nlri.clone()] },
+        .Origin(w.origin),
+        .AsPath(if ctx.peer_is_ibgp { w.as_path.clone() } else { prepend_as_path(w.as_path, ctx.local_as) }),
+    ]
+    if w.med is .Some(m) {
+        // A MED from one neighbouring AS stays out of others (RFC 4271 §5.1.4).
+        if ctx.peer_is_ibgp || w.is_local || w.med != path.med {
+            attrs.push(.Med(m))
+        }
+    }
+    if ctx.peer_is_ibgp {
+        attrs.push(.LocalPref(w.local_pref))
+    }
+    if !w.communities.is_empty() {
+        attrs.push(.Communities(w.communities.clone()))
+    }
+    let ecs: Vec<ExtCommunity> = []
+    for c in w.ext_communities {
+        // Bit 0x40 of the type marks a community that must not cross AS borders (RFC 4360 §2).
+        if ctx.peer_is_ibgp || ((c.raw >> 62u64) & 1u64) == 0u64 {
+            ecs.push(c)
+        }
+    }
+    if !ecs.is_empty() {
+        attrs.push(.ExtCommunities(ecs))
+    }
+    if !w.large_communities.is_empty() {
+        attrs.push(.LargeCommunities(w.large_communities.clone()))
+    }
+    if reflecting {
+        attrs.push(.OriginatorId(w.originator_id ?? w.peer_bgp_id))
+        attrs.push(.ClusterList(prepend_cluster_id(w.cluster_list, ctx.cluster_id)))
+    }
+    for a in w.other_attrs {
+        if a is .Unknown { flags, code, data } {
+            if (code == ATTR_AGGREGATOR && !ctx.opts.four_byte_as) || (code == ATTR_PREFIX_SID && !ctx.send_prefix_sid) {
+                continue
+            }
+            if code == ATTR_IPV6_EXT_COMMUNITIES && !ctx.peer_is_ibgp {
+                let kept: Vec<u8> = transitive_ipv6_ext_communities(data)
+                if !kept.is_empty() {
+                    attrs.push(.Unknown { flags, code, data: kept })
+                }
+                continue
+            }
+        }
+        attrs.push(a.clone())
+    }
+    let upd: UpdateMessage = UpdateMessage { withdrawn: [], attrs, nlri: [] }
+    if update_fits(upd, ctx.opts) {
+        return .Some(upd)
+    }
+    if w.nlri.family == FAM_BGPLS {
+        // The NLRI alone still tells consumers the object exists (RFC 9552 §5.3).
+        let slim: Vec<PathAttr> = []
+        for a in upd.attrs {
+            if !(a is .Unknown { code, .. } && code == ATTR_BGP_LS) {
+                slim.push(a.clone())
+            }
+        }
+        let small: UpdateMessage = UpdateMessage { withdrawn: [], attrs: slim, nlri: [] }
+        if update_fits(small, ctx.opts) {
+            return .Some(small)
+        }
+    }
+    .None
+}
+
+pub fn build_family_withdraw(nlri: FamilyNlri) -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: [],
+        attrs: [.MpUnreachFamily { family: nlri.family, withdrawn: [nlri.for_withdraw()] }],
+        nlri: [],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flowspec feasibility (RFC 8955 §6 as revised by RFC 9117)
+// ---------------------------------------------------------------------------------------------
+
+/// What rule (b) and (c) need to know about the best-match unicast route.
+@derive(Copy, Eq, Show)
+struct UnicastMatch {
+    originator: u32,
+    neighbor_as: Option<u32>,
+}
+
+struct FlowCheck {
+    key: Vec<u8>,
+    peer_ip: u32,
+    is_v6: bool,
+    dest4: Prefix,
+    dest6: Ipv6Prefix,
+    ok: bool,
+    best: Option<UnicastMatch>,
+    was_infeasible: bool,
+}
+
+fn best_unicast_v4(rib: RibTable, dest: Prefix) -> Option<UnicastMatch> {
+    let len: u8 = dest.len
+    loop {
+        if rib.best_path(Prefix { addr: mask_ipv4(dest.addr, len), len }) is .Some(p) {
+            return .Some(UnicastMatch { originator: p.originator_id ?? p.peer_ip, neighbor_as: first_as(p.as_path) })
+        }
+        if len == 0u8 {
+            return .None
+        }
+        len -= 1u8
+    }
+}
+
+fn best_unicast_v6(rib: RibTable, dest: Ipv6Prefix) -> Option<UnicastMatch> {
+    let len: u8 = dest.len
+    loop {
+        if rib.best_v6_path(Ipv6Prefix { addr: mask_ipv6(dest.addr, len), len }) is .Some(p) {
+            return .Some(UnicastMatch { originator: p.originator_id ?? p.peer_ip, neighbor_as: first_as(p.as_path) })
+        }
+        if len == 0u8 {
+            return .None
+        }
+        len -= 1u8
+    }
+}
+
+/// Rules (a) and (b): a destination prefix is present, and either the rule shares its originator
+/// with the best-match unicast route or was originated inside the local AS (empty AS_PATH). A rule
+/// from an eBGP peer must also have the same left-most AS as that route (RFC 9117 §4.2): a route
+/// server is the originator of everything it passes on. A path that does not start with an
+/// AS_SEQUENCE has no left-most AS and never qualifies.
+fn first_flow_check(rib: RibTable, key: Vec<u8>, p: FamilyPath) -> FlowCheck {
+    let c: FlowCheck = FlowCheck {
+        key: key.clone(),
+        peer_ip: p.peer_ip,
+        is_v6: p.nlri.family == FAM_FLOWSPEC6,
+        dest4: Prefix { addr: 0u32, len: 0u8 },
+        dest6: Ipv6Prefix { addr: Ipv6Addr { hi: 0u64, lo: 0u64 }, len: 0u8 },
+        ok: false,
+        best: .None,
+        was_infeasible: p.infeasible,
+    }
+    let .Ok(rule) = (try FlowspecNlri.from_nlri(p.nlri)) else { return c }
+    let .Some(dest) = rule.destination() else { return c }
+    if c.is_v6 {
+        c.dest6 = octets_to_v6_prefix(dest.0.view_of(), dest.1)
+        c.best = best_unicast_v6(rib, c.dest6)
+    } else {
+        c.dest4 = octets_to_v4_prefix(dest.0.view_of(), dest.1)
+        c.best = best_unicast_v4(rib, c.dest4)
+    }
+    let same_originator: bool = match c.best {
+        .Some(b) => b.originator == (p.originator_id ?? p.peer_ip),
+        .None => false,
+    }
+    c.ok = if p.is_ibgp {
+        same_originator || p.as_path.is_empty()
+    } else {
+        let left: Option<u32> = first_as(p.as_path)
+        same_originator && !(left is .None) && c.best is .Some(b) && b.neighbor_as == left
+    }
+    c
+}
+
+fn push_unique_u8(v: u8, mut list: Vec<u8>) {
+    for x in list {
+        if x == v {
+            return
+        }
+    }
+    list.push(v)
+}
+
+/// Rule (c): no more-specific unicast route comes from a neighbouring AS other than the best
+/// match's. Every received route counts, not only best ones. One pass over the unicast table
+/// serves every rule.
+fn more_specific_flow_check(rib: RibTable, mut checks: Vec<FlowCheck>) {
+    let by4: Map<u64, Vec<u64>> = Map.new()
+    let by6: Map<Ipv6Prefix, Vec<u64>> = Map.new()
+    let lens4: Vec<u8> = []
+    let lens6: Vec<u8> = []
+    for i in 0u64..checks.len() {
+        if !checks[i].ok || checks[i].best is .None {
+            continue
+        }
+        if checks[i].is_v6 {
+            by6.push_entry(checks[i].dest6, i)
+            push_unique_u8(checks[i].dest6.len, mut lens6)
+        } else {
+            by4.push_entry(checks[i].dest4.to_key(), i)
+            push_unique_u8(checks[i].dest4.len, mut lens4)
+        }
+    }
+    let conflicts: Set<u64> = Set.new<u64>()
+    if !by4.is_empty() {
+        rib.entries.for_each { _k, ps =>
+            if !ps.is_empty() {
+                let u: Prefix = ps[0u64].prefix
+                for l in lens4 {
+                    if l < u.len {
+                        if by4.get_view(Prefix { addr: mask_ipv4(u.addr, l), len: l }.to_key()) is .Some(ids) {
+                            for x in 0u64..ps.len() {
+                                let nbr: Option<u32> = first_as(ps[x].as_path)
+                                for j in 0u64..ids.len() {
+                                    if checks[ids[j]].best is .Some(b) && b.neighbor_as != nbr {
+                                        let _ = conflicts.insert(ids[j])
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !by6.is_empty() {
+        rib.v6_entries.for_each { _k, ps =>
+            if !ps.is_empty() {
+                let u: Ipv6Prefix = ps[0u64].prefix
+                for l in lens6 {
+                    if l < u.len {
+                        if by6.get_view(Ipv6Prefix { addr: mask_ipv6(u.addr, l), len: l }) is .Some(ids) {
+                            for x in 0u64..ps.len() {
+                                let nbr: Option<u32> = first_as(ps[x].as_path)
+                                for j in 0u64..ids.len() {
+                                    if checks[ids[j]].best is .Some(b) && b.neighbor_as != nbr {
+                                        let _ = conflicts.insert(ids[j])
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..checks.len() {
+        if conflicts.contains(i) {
+            checks[i].ok = false
+        }
+    }
+}
+
+/// Recompute the feasibility of every flowspec route learned from a peer in `peers` (those that
+/// want validation); routes of other peers become feasible. Returns the changed table keys.
+pub fn FamilyRib.revalidate_flowspec(mut t: FamilyRib, rib: RibTable, peers: Vec<u32>) -> Vec<Vec<u8>> {
+    let checks: Vec<FlowCheck> = []
+    t.entries.for_each { k, ps =>
+        if family_is_flowspec(k[0u64]) {
+            for p in ps {
+                if !p.is_local {
+                    let c: FlowCheck = first_flow_check(rib, k, p)
+                    if !contains_u32(peers, p.peer_ip) {
+                        c.ok = true
+                        c.best = .None
+                    }
+                    checks.push(c)
+                }
+            }
+        }
+    }
+    more_specific_flow_check(rib, mut checks)
+    let changed: Vec<Vec<u8>> = []
+    for c in checks {
+        if c.was_infeasible == !c.ok {
+            continue
+        }
+        if t.path_of_peer(c.key, c.peer_ip) is .Some(p) {
+            p.infeasible = !c.ok
+            if t.insert_path(p) {
+                changed.push(c.key.clone())
+            }
+        }
+    }
+    changed
+}

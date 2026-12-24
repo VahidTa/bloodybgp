@@ -1,0 +1,278 @@
+/// Per-neighbor socket protection: TCP MD5 signatures (RFC 2385, Linux's `TCP_MD5SIG`), and TTL
+/// limits including TTL security (RFC 5082).
+///
+/// A peer with a password never falls back to an unsigned connection: on systems without the option,
+/// or when the kernel refuses the key, its connections fail instead.
+namespace bloodybgp
+
+/// Longest key Linux accepts (`TCP_MD5SIG_MAXKEYLEN`).
+pub const TCP_MD5_MAX_KEY: u64 = 80u64
+
+/// `TCP_MD5SIG` in `<linux/tcp.h>`.
+const TCP_MD5SIG: i32 = 14
+/// `sizeof(struct tcp_md5sig)`: address storage (128), flags, prefix length, key length, ifindex, key (80).
+const TCP_MD5SIG_LEN: u64 = 216u64
+
+/// `setsockopt` with a byte buffer; the `std` binding only carries a 4-byte integer.
+pub shareable extern service SockOptBytes {
+    fn set(fd: i32, level: i32, name: i32, value: [u8]) -> i32 fails { std.os.Errno } = "setsockopt";
+}
+
+fn show_secret(value: str, mut s: str) {
+    s.push(if value.is_empty() { "<none>" } else { "<redacted>" })
+}
+
+/// A peer's TCP MD5 password. Its text form is redacted, so it cannot reach logs or API output by accident.
+@derive(Eq, Show)
+pub struct PeerSecret {
+    @std.Show(show: show_secret)
+    priv value: str = "",
+}
+
+pub fn PeerSecret.new(value: str) -> PeerSecret {
+    PeerSecret { value: value.clone() }
+}
+
+pub fn PeerSecret.is_set(s: PeerSecret) -> bool {
+    !s.value.is_empty()
+}
+
+/// A key the kernel should hold on the listening socket for one neighbor.
+@derive(Eq)
+pub struct Md5Key {
+    pub addr: std.sys.SocketAddr,
+    pub secret: PeerSecret,
+}
+
+pub fn tcp_md5_supported() -> bool {
+    std.os.target() is .Linux
+}
+
+/// Explain why `password` cannot be used on this system, or `None` if it can.
+pub fn tcp_md5_password_error(password: str) -> Option<str> {
+    if password.is_empty() {
+        .None
+    } else if password.len() > TCP_MD5_MAX_KEY {
+        .Some("auth_password must be at most $TCP_MD5_MAX_KEY bytes")
+    } else if !tcp_md5_supported() {
+        .Some("auth_password needs TCP MD5 support, which this operating system does not provide (Linux only)")
+    } else {
+        .None
+    }
+}
+
+/// Encode `struct tcp_md5sig` for `addr`. An empty secret asks the kernel to delete the key.
+/// `v6_socket` is set for an IPv6 socket, where IPv4 neighbors use their IPv4-mapped address.
+pub fn encode_tcp_md5sig(addr: std.sys.SocketAddr, secret: PeerSecret, v6_socket: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(TCP_MD5SIG_LEN)
+    let ip: Vec<u8> = []
+    match addr {
+        .V4 { ip: v4, .. } => {
+            let bits: u32 = v4.bits()
+            if v6_socket {
+                for _ in 0u64..10u64 { ip.push(0u8) }
+                ip.push(0xFFu8)
+                ip.push(0xFFu8)
+            }
+            for shift in [24u32, 16u32, 8u32, 0u32] {
+                ip.push(((bits >> shift) & 0xFFu32).to_u8())
+            }
+        },
+        .V6 { ip: v6, .. } => {
+            for b in v6.octets() { ip.push(b) }
+        },
+    }
+    let v6_form: bool = ip.len() == 16u64
+    // sa_family (host order; every supported Linux target is little-endian), then port 0.
+    out.push(if v6_form { 10u8 } else { 2u8 })
+    for _ in 0u64..3u64 { out.push(0u8) }
+    if v6_form {
+        for _ in 0u64..4u64 { out.push(0u8) }
+    }
+    for b in ip { out.push(b) }
+    while out.len() < 130u64 { out.push(0u8) }
+    let key: [u8] = secret.value
+    out.push(key.len().to_u8())
+    while out.len() < 136u64 { out.push(0u8) }
+    for i in 0u64..key.len() { out.push(key[i]) }
+    while out.len() < TCP_MD5SIG_LEN { out.push(0u8) }
+    out
+}
+
+fn is_v6_socket(raw: i32) -> bool needs { std.os.Libc } {
+    let sin: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
+    let slen: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    if (try std.os.Libc.getsockname(raw, mut sin, mut slen)) is .Err(_) {
+        return false
+    }
+    (try std.os.sockaddr_decode(sin, slen.len)) is .Ok(.V6 { .. })
+}
+
+/// Install, replace, or (with an empty secret) delete the key for `addr` on a socket.
+pub fn set_tcp_md5(fd: std.os.Fd, addr: std.sys.SocketAddr, secret: PeerSecret) needs { std.os.Libc, SockOptBytes } fails { std.os.Errno } {
+    if !tcp_md5_supported() {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let raw: i32 = fd.borrow().raw_fd()
+    let opt: Vec<u8> = encode_tcp_md5sig(addr, secret, is_v6_socket(raw))
+    let _ = SockOptBytes.set(raw, std.os.IPPROTO_TCP, TCP_MD5SIG, opt.view_of())?
+}
+
+/// Socket settings that depend on the neighbor.
+@derive(Eq, Show)
+pub struct PeerSocketPolicy {
+    pub secret: PeerSecret = PeerSecret {},
+    /// TTL of sent packets, 0 for the system default.
+    pub ttl: u8 = 0u8,
+    /// Lowest TTL accepted from the neighbor (RFC 5082), 0 for no check.
+    pub min_ttl: u8 = 0u8,
+}
+
+/// Socket settings for a neighbor: 255 with TTL security, the multihop TTL or 1 for other external
+/// peers, and the system default for internal peers, which may be several hops away.
+pub fn PeerConfig.socket_policy(c: PeerConfig, local_as: u32) -> PeerSocketPolicy {
+    let ttl: u8 = if c.ttl_security > 0u8 {
+        255u8
+    } else if c.remote_as == local_as {
+        0u8
+    } else if c.multihop_ttl > 0u8 {
+        c.multihop_ttl
+    } else {
+        1u8
+    }
+    PeerSocketPolicy { secret: c.auth.clone(), ttl, min_ttl: c.ttl_security }
+}
+
+/// Explain why these TTL settings cannot be used, or `None` if they can.
+pub fn ttl_settings_error(multihop_ttl: u8, ttl_security: u8) -> Option<str> {
+    if multihop_ttl > 0u8 && ttl_security > 0u8 {
+        .Some("multihop_ttl and ttl_security cannot be used together")
+    } else if ttl_security > 0u8 && !(std.os.target() is .Linux) {
+        .Some("ttl_security is not supported on this operating system (Linux only)")
+    } else {
+        .None
+    }
+}
+
+const IPPROTO_IP: i32 = 0
+const IPPROTO_IPV6: i32 = 41
+
+fn set_int_opt(fd: std.os.Fd, level: i32, name: i32, value: u8) needs { SockOptBytes } fails { std.os.Errno } {
+    let raw: [u8; 4] = [value, 0u8, 0u8, 0u8]
+    let _ = SockOptBytes.set(fd.borrow().raw_fd(), level, name, raw)?
+}
+
+/// Set the TTL (IPv4) or hop limit (IPv6) of sent packets.
+fn set_send_ttl(fd: std.os.Fd, v6: bool, ttl: u8) needs { SockOptBytes } fails { std.os.Errno } {
+    let linux: bool = std.os.target() is .Linux
+    if v6 {
+        // IPV6_UNICAST_HOPS
+        set_int_opt(fd, IPPROTO_IPV6, if linux { 16 } else { 4 }, ttl)?
+    } else {
+        // IP_TTL
+        set_int_opt(fd, IPPROTO_IP, if linux { 2 } else { 4 }, ttl)?
+    }
+}
+
+/// Apply a neighbor's settings to a socket. Fails if the password or the TTL check cannot be
+/// enforced; the caller must then close the socket.
+fn apply_socket_policy(fd: std.os.Fd, addr: std.sys.SocketAddr, pol: PeerSocketPolicy) needs { std.os.Libc, SockOptBytes } fails { std.os.Errno } {
+    if pol.secret.is_set() {
+        set_tcp_md5(fd, addr, pol.secret)?
+    }
+    let v6: bool = addr is .V6 { .. }
+    if pol.ttl > 0u8 {
+        let sent: Result<(), std.os.Errno> = try set_send_ttl(fd, v6, pol.ttl)
+        if sent is .Err(e) && pol.min_ttl > 0u8 {
+            fail e
+        }
+    }
+    if pol.min_ttl > 0u8 {
+        if !(std.os.target() is .Linux) {
+            fail std.os.Errno { code: std.os.ENOSYS }
+        }
+        if v6 {
+            // IPV6_MINHOPCOUNT
+            set_int_opt(fd, IPPROTO_IPV6, 73, pol.min_ttl)?
+        } else {
+            // IP_MINTTL
+            set_int_opt(fd, IPPROTO_IP, 21, pol.min_ttl)?
+        }
+    }
+}
+
+/// Send handshake replies with TTL 255 while a neighbor uses TTL security, which may check them too
+/// (RFC 5082 §3), and with the usual default of 64 otherwise.
+fn set_listener_ttl(listener: std.os.Fd, ttl_security: bool) needs { std.os.Libc, SockOptBytes } {
+    let ttl: u8 = if ttl_security { 255u8 } else { 64u8 }
+    let _ = try set_send_ttl(listener, false, ttl)
+    if is_v6_socket(listener.borrow().raw_fd()) {
+        let _ = try set_send_ttl(listener, true, ttl)
+    }
+}
+
+/// Start a non-blocking dial with the neighbor's settings in place before the first SYN is sent.
+fn dial_peer(addr: std.sys.SocketAddr, pol: PeerSocketPolicy) -> std.os.TcpConnectStart needs { std.sys.Net, std.os.Libc, SockOptBytes } fails { std.sys.IoError } {
+    if pol == (PeerSocketPolicy {}) {
+        return std.sys.Net.connect_start(addr)?
+    }
+    let (sa, sa_len): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
+    let family: i32 = if addr is .V6 { .. } { std.os.AF_INET6 } else { std.os.AF_INET }
+    let raw: i32 = try {
+        std.os.Libc.socket(family, std.os.SOCK_STREAM | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC, 0)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, addr.text()),
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    // 0: connected, 1: in progress, otherwise failed with `errno`.
+    let (state, errno): (u8, i32) = try {
+        std.os.fcntl_nonblocking(raw, true)?
+        apply_socket_policy(fd, addr, pol)?
+        let _ = std.os.Libc.connect(raw, sa, sa_len)?
+        (0u8, 0)
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINPROGRESS || code == std.os.EINTR { (1u8, 0) } else { (2u8, code) },
+    }
+    if state == 2u8 {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io_of(errno, addr.text())
+    }
+    // `connect_finish` runs for both: a socket that is already connected is simply writable at once.
+    .InProgress { fd: move fd }
+}
+
+/// Bring the listening socket's keys in line with the configuration, returning the neighbors whose
+/// key the kernel refused. `applied` tracks what the kernel holds.
+fn sync_listener_md5(
+    listener: std.os.Fd,
+    want: Vec<Md5Key>,
+    mut applied: Vec<Md5Key>,
+) -> Vec<(std.sys.SocketAddr, i32)> needs { std.os.Libc, SockOptBytes } {
+    let failed: Vec<(std.sys.SocketAddr, i32)> = []
+    let next: Vec<Md5Key> = []
+    for old in applied {
+        let keep: bool = false
+        for w in want {
+            if w.addr == old.addr { keep = true }
+        }
+        if !keep {
+            let _ = try set_tcp_md5(listener, old.addr, PeerSecret {})
+        }
+    }
+    for w in want {
+        let same: bool = false
+        for old in applied {
+            if old == w { same = true }
+        }
+        if same {
+            next.push(w.clone())
+            continue
+        }
+        match (try set_tcp_md5(listener, w.addr, w.secret)) {
+            .Ok(_) => next.push(w.clone()),
+            .Err(std.os.Errno { code }) => failed.push((w.addr, code)),
+        }
+    }
+    applied = next
+    failed
+}

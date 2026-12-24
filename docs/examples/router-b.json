@@ -1,0 +1,6 @@
+{
+  "global": { "local_as": 65002, "router_id": "2.2.2.2", "bgp_port": 1791, "http_port": 8081, "grpc_port": 50052 },
+  "peers": [
+    { "peer_ip": "127.0.0.1", "remote_as": 65001, "peer_port": 1790, "passive": false }
+  ]
+}

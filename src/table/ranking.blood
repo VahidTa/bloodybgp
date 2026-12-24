@@ -1,0 +1,135 @@
+/// Best-path ranking that does not depend on arrival order (RFC 4271 §9.1.2.2(c)).
+///
+/// MED is only comparable between routes from the same neighboring AS, so a pairwise comparison
+/// including MED is not a total order once three or more routes are involved. Here every route that
+/// has a lower-MED rival from its own neighboring AS is set aside first, and the remaining ones are
+/// compared by the later rules.
+namespace bloodybgp
+
+/// The fields of a route that decide its rank.
+@derive(Copy, Eq, Show)
+struct RankKey {
+    local_pref: u32,
+    as_len: u64,
+    origin: u8,
+    neighbor_as: Option<u32>,
+    med: u32,
+    is_ibgp: bool,
+    router_id: u32,
+    cluster_len: u64,
+    peer_ip: u32,
+    path_id: u32,
+}
+
+fn rank_key_v4(p: Path) -> RankKey {
+    RankKey {
+        local_pref: p.local_pref, as_len: as_path_len(p.as_path), origin: p.origin.rank(),
+        neighbor_as: first_as(p.as_path), med: p.med ?? 0u32, is_ibgp: p.is_ibgp,
+        router_id: p.originator_id ?? p.peer_bgp_id, cluster_len: p.cluster_list.len(),
+        peer_ip: p.peer_ip, path_id: p.path_id,
+    }
+}
+
+fn rank_key_v6(p: Ipv6Path) -> RankKey {
+    RankKey {
+        local_pref: p.local_pref, as_len: as_path_len(p.as_path), origin: p.origin.rank(),
+        neighbor_as: first_as(p.as_path), med: p.med ?? 0u32, is_ibgp: p.is_ibgp,
+        router_id: p.originator_id ?? p.peer_bgp_id, cluster_len: p.cluster_list.len(),
+        peer_ip: p.peer_ip, path_id: p.path_id,
+    }
+}
+
+/// Everything before MED: LOCAL_PREF, AS_PATH length, ORIGIN.
+fn rank_before_med(a: RankKey, b: RankKey) -> Ordering {
+    if a.local_pref != b.local_pref { return cmp_u64(b.local_pref.to_u64(), a.local_pref.to_u64()) }
+    if a.as_len != b.as_len { return cmp_u64(a.as_len, b.as_len) }
+    cmp_u64(a.origin.to_u64(), b.origin.to_u64())
+}
+
+/// Everything after MED: eBGP first, router ID, CLUSTER_LIST length, peer address, path ID.
+fn rank_after_med(a: RankKey, b: RankKey) -> Ordering {
+    if a.is_ibgp != b.is_ibgp { return if b.is_ibgp { Ordering.Less } else { Ordering.Greater } }
+    if a.router_id != b.router_id { return cmp_u64(a.router_id.to_u64(), b.router_id.to_u64()) }
+    if a.cluster_len != b.cluster_len { return cmp_u64(a.cluster_len, b.cluster_len) }
+    if a.peer_ip != b.peer_ip { return cmp_u64(a.peer_ip.to_u64(), b.peer_ip.to_u64()) }
+    cmp_u64(a.path_id.to_u64(), b.path_id.to_u64())
+}
+
+/// Indices of `keys`, best first. Each place goes to the winner among the routes not yet placed.
+fn rank_order(keys: Vec<RankKey>) -> Vec<u64> {
+    let left: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+    for i in 0u64..keys.len() { left.push(i) }
+    // Within a neighboring AS the order is total, so sort by it and then merge the ASes.
+    left.sort_by { x, y =>
+        let a: RankKey = keys[x]
+        let b: RankKey = keys[y]
+        let head: Ordering = rank_before_med(a, b)
+        if !(head is .Equal) { return head }
+        if a.neighbor_as != b.neighbor_as {
+            // Paths without a neighboring AS form their own group (AS 0 never appears in a path).
+            return cmp_u64((a.neighbor_as ?? 0u32).to_u64(), (b.neighbor_as ?? 0u32).to_u64())
+        }
+        if a.med != b.med { return cmp_u64(a.med.to_u64(), b.med.to_u64()) }
+        rank_after_med(a, b)
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+    let start: u64 = 0u64
+    while start < left.len() {
+        // One tier: routes that tie on everything before MED.
+        let end: u64 = start + 1u64
+        while end < left.len() && rank_before_med(keys[left[start]], keys[left[end]]) is .Equal { end += 1u64 }
+        // Next unplaced route of each neighboring AS, and where that AS ends.
+        let heads: Vec<u64> = []
+        let stops: Vec<u64> = []
+        for i in start..end {
+            if i == start || keys[left[i]].neighbor_as != keys[left[i - 1u64]].neighbor_as {
+                if i != start { stops.push(i) }
+                heads.push(i)
+            }
+        }
+        stops.push(end)
+        for _ in start..end {
+            let pick: Option<u64> = .None
+            for g in 0u64..heads.len() {
+                if heads[g] >= stops[g] { continue }
+                pick = match pick {
+                    .Some(b) if !(rank_after_med(keys[left[heads[g]]], keys[left[heads[b]]]) is .Less) => .Some(b),
+                    _ => .Some(g),
+                }
+            }
+            if pick is .Some(g) {
+                out.push(left[heads[g]])
+                heads[g] = heads[g] + 1u64
+            }
+        }
+        start = end
+    }
+    out
+}
+
+/// Where the route that belongs at `at` is now, after `at` swaps have already been made.
+fn rank_source(order: Vec<u64>, at: u64) -> u64 {
+    let src: u64 = order[at]
+    while src < at { src = order[src] }
+    src
+}
+
+fn rank_v4_paths(mut paths: Vec<Path>) {
+    let keys: Vec<RankKey> = Vec.with_capacity<RankKey>(paths.len())
+    for p in paths { keys.push(rank_key_v4(p)) }
+    let order: Vec<u64> = rank_order(keys)
+    for at in 0u64..order.len() {
+        let src: u64 = rank_source(order, at)
+        if src != at { std.Vec.swap(mut paths, at, src) }
+    }
+}
+
+fn rank_v6_paths(mut paths: Vec<Ipv6Path>) {
+    let keys: Vec<RankKey> = Vec.with_capacity<RankKey>(paths.len())
+    for p in paths { keys.push(rank_key_v6(p)) }
+    let order: Vec<u64> = rank_order(keys)
+    for at in 0u64..order.len() {
+        let src: u64 = rank_source(order, at)
+        if src != at { std.Vec.swap(mut paths, at, src) }
+    }
+}

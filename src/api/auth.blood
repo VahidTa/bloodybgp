@@ -1,0 +1,174 @@
+/// Bearer-token authentication shared by the HTTP/JSON API and the gRPC API.
+///
+/// Only a SHA-256 digest of the token is kept after startup, so the token itself cannot reach a
+/// log line, an error message, `GET /config` or the metrics output.
+namespace bloodybgp
+
+pub const API_TOKEN_MIN_LEN: u64 = 16u64
+pub const API_TOKEN_MAX_LEN: u64 = 4096u64
+
+/// Placeholder shown by `GET /config` instead of a configured token. It is refused as a real token,
+/// so a daemon started from an exported configuration never falls back to an open or guessable API.
+pub const API_TOKEN_REDACTED: str = "<redacted>"
+
+/// Settings of the API listeners that other parts of the daemon may show. Never holds the token.
+@derive(Eq, Show)
+pub struct ApiSettings {
+    pub http_listen_addr: str = "",
+    pub grpc_listen_addr: str = "127.0.0.1",
+    pub grpc_port: u16 = 0u16,
+    pub grpc_tls_cert: str = "",
+    pub grpc_tls_key: str = "",
+    pub token_set: bool = false,
+    pub token_file: str = "",
+}
+
+/// Token check used by every API request. Deliberately has no `Show`.
+@derive(Copy)
+pub struct ApiAuth {
+    priv required: bool = false,
+    priv digest: [u8; 32] = [0u8; 32],
+}
+
+priv fn token_digest(token: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(token, mut out)
+    out
+}
+
+/// No token configured: every request is allowed. Only valid on a loopback listener.
+pub fn ApiAuth.open() -> ApiAuth {
+    ApiAuth {}
+}
+
+/// Require `token`. Errors never include the token.
+pub fn ApiAuth.with_token(token: str) -> Result<ApiAuth, str> {
+    if token == API_TOKEN_REDACTED {
+        return .Err("the API token is the redaction placeholder from an exported configuration; set the real token")
+    }
+    if token.len() < API_TOKEN_MIN_LEN {
+        return .Err("the API token is too short: at least $API_TOKEN_MIN_LEN characters are required")
+    }
+    if token.len() > API_TOKEN_MAX_LEN {
+        return .Err("the API token is too long: at most $API_TOKEN_MAX_LEN characters are allowed")
+    }
+    for i in 0u64..token.len() {
+        let b: u8 = token.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 {
+            return .Err("the API token may contain only visible ASCII characters without spaces")
+        }
+    }
+    .Ok(ApiAuth { required: true, digest: token_digest(token) })
+}
+
+pub fn ApiAuth.is_required(a: ApiAuth) -> bool {
+    a.required
+}
+
+/// Check the value of an `authorization` header or metadata entry. The token comparison takes the
+/// same time whatever the candidate is: both sides are compared as fixed-size digests.
+pub fn ApiAuth.allows(a: ApiAuth, authorization: Option<str>) -> bool {
+    if !a.required {
+        return true
+    }
+    let .Some(value) = authorization else {
+        return false
+    }
+    if value.len() < 8u64 || value.len() > API_TOKEN_MAX_LEN + 64u64 {
+        return false
+    }
+    if !std.bytes.eq_ignore_ascii_case(value, 0u64, 7u64, "bearer ") {
+        return false
+    }
+    let at: u64 = 7u64
+    while at < value.len() && value.byte(at) == ' ' {
+        at += 1u64
+    }
+    let digest: [u8; 32] = [0u8; 32]
+    let raw: [u8] = value
+    std.crypto.sha256_into(raw[at..raw.len()], mut digest)
+    std.crypto.ct_eq(digest, a.digest)
+}
+
+/// Read a token from a file, without a trailing line break. Errors name the file only.
+pub fn read_token_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => return .Err("cannot read the API token file $path"),
+    }
+    let text: str = try {
+        std.bytes.to_str(raw.view_of())?
+    } catch {
+        _ => return .Err("the API token file $path is not valid text"),
+    }
+    let end: u64 = text.len()
+    while end > 0u64 && (text.byte(end - 1u64) == '\n' || text.byte(end - 1u64) == '\r') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .Err("the API token file $path is empty")
+    }
+    .Ok(text[0u64..end].clone())
+}
+
+/// Resolve the token from, in this order: `BLOODYBGP_API_TOKEN`, `BLOODYBGP_API_TOKEN_FILE`,
+/// `global.api_token_file`, `global.api_token`. A source that is set but unusable is an error rather
+/// than a reason to run without authentication.
+pub fn load_api_auth(cfg_token: str, cfg_token_file: str) -> Result<ApiAuth, str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODYBGP_API_TOKEN") is .Some(token) {
+        return ApiAuth.with_token(token)
+    }
+    if std.sys.Env.var("BLOODYBGP_API_TOKEN_FILE") is .Some(path) {
+        return match read_token_file(path) {
+            .Ok(token) => ApiAuth.with_token(token),
+            .Err(msg) => .Err(msg),
+        }
+    }
+    if !cfg_token.is_empty() && !cfg_token_file.is_empty() {
+        return .Err("set only one of global.api_token and global.api_token_file")
+    }
+    if !cfg_token_file.is_empty() {
+        return match read_token_file(cfg_token_file) {
+            .Ok(token) => ApiAuth.with_token(token),
+            .Err(msg) => .Err(msg),
+        }
+    }
+    if !cfg_token.is_empty() {
+        return ApiAuth.with_token(cfg_token)
+    }
+    .Ok(ApiAuth.open())
+}
+
+/// `true` for 127.0.0.0/8, `::1` and IPv4-mapped 127.0.0.0/8.
+pub fn is_loopback_addr(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => (ip.bits() >> 24u32) == 127u32,
+        .V6 { ip, .. } => {
+            let o: [u8; 16] = ip.octets()
+            let high: u32 = 0u32
+            for i in 0u64..10u64 {
+                high += o[i].to_u32()
+            }
+            if high != 0u32 {
+                return false
+            }
+            if o[10u64] == 0xFFu8 && o[11u64] == 0xFFu8 {
+                return o[12u64] == 127u8
+            }
+            let mid: u32 = 0u32
+            for i in 10u64..15u64 {
+                mid += o[i].to_u32()
+            }
+            mid == 0u32 && o[15u64] == 1u8
+        },
+    }
+}
+
+/// Refuse an API listener that other machines could reach without authentication.
+pub fn check_api_listener(what: str, addr: std.sys.SocketAddr, shown: str, addr_env: str, auth: ApiAuth) -> Result<(), str> {
+    if auth.is_required() || is_loopback_addr(addr) {
+        return .Ok(())
+    }
+    .Err("refusing to start the $what API on non-loopback address $shown without authentication: set an API token (BLOODYBGP_API_TOKEN, BLOODYBGP_API_TOKEN_FILE, global.api_token_file or global.api_token), or bind it to loopback with $addr_env=127.0.0.1")
+}

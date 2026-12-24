@@ -1,0 +1,540 @@
+/// RFC conformance of the BGP core: next hop self, collisions, peer removal, RPKI caches, RFC 8212.
+namespace bloodybgp
+
+fn core_v6_sent_next_hops(mut d: DaemonState, ip: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in core_updates(mut d, ip) {
+        for a in u.attrs {
+            if a is .MpReachNlri { next_hop, .. } {
+                if (try Ipv6Addr.from_bytes(next_hop.view_of())) is .Ok(nh) { out.push(format_ipv6(nh)) }
+            }
+        }
+    }
+    out
+}
+
+fn core_v4_sent_next_hops(mut d: DaemonState, ip: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in core_updates(mut d, ip) {
+        for a in u.attrs {
+            if a is .NextHop(nh) { out.push(format_ipv4(nh)) }
+        }
+    }
+    out
+}
+
+fn core_local_v4(prefix: str, nh: str) -> Path fails { std.Malformed } {
+    let p: Path = mk_v4_path(prefix, "0.0.0.0", [], [], 100u32, .None, .Igp)?
+    p.next_hop = parse_ipv4(nh)?
+    p.is_ibgp = false
+    p
+}
+
+test "core: next hop self is the session address, explicit next hops are kept (RFC 4271 section 5.1.3)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    mk_established_peer(mut d, b, 65003u32, false, 1u64)
+    d.set_session_endpoints(b, .Some((.V4(parse_ipv4("10.0.0.1")?), 179u16)), .Some((.V4(b), 4000u16)))
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 2u64)
+    assert core_v4_sent_next_hops(mut d, b) == ["10.0.0.1"]
+    d.inject_route(core_local_v4("198.51.100.0/24", "0.0.0.0")?)
+    assert core_v4_sent_next_hops(mut d, b) == ["10.0.0.1"]
+    d.inject_route(core_local_v4("192.0.2.0/24", "10.0.0.77")?)
+    assert core_v4_sent_next_hops(mut d, b) == ["10.0.0.77"]
+}
+
+test "core: IPv6 next hop self is the session address, IPv4-mapped on an IPv4 session (RFC 2545)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let c: u32 = parse_ipv4("10.0.0.4")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    mk_established_peer(mut d, b, 65003u32, false, 1u64)
+    mk_established_peer(mut d, c, 65004u32, false, 1u64)
+    d.set_session_endpoints(b, .Some((.V6(parse_ipv6("2001:db8:ffff::1")?), 179u16)), .None)
+    d.set_session_endpoints(c, .Some((.V4(parse_ipv4("10.0.0.1")?), 179u16)), .None)
+    let _ = d.on_peer_message(a, regr_v6_upd(parse_ipv6_prefix("2001:db8:1::/48")?, [65002u32], parse_ipv6("2001:db8::2")?), 2u64)
+    assert core_v6_sent_next_hops(mut d, b) == ["2001:db8:ffff::1"]
+    assert core_v6_sent_next_hops(mut d, c) == [format_ipv6(v4_mapped_v6(parse_ipv4("10.0.0.1")?))]
+}
+
+test "core: removing a peer sends Cease/3 on its connection (RFC 4486 section 4)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    mk_established_peer(mut d, b, 65003u32, false, 1u64)
+    let sa: u64 = d.peers[0u64].session_id
+    let sb: u64 = d.peers[1u64].session_id
+    assert d.remove_peer(a)
+    let last: (u8, u8, Vec<u8>) = core_notif(d.take_farewell(sa))
+    assert last.0 == ERR_CEASE && last.1 == 3u8
+    assert d.take_farewell(sa).is_empty()
+    // The same on reload.
+    assert apply_daemon_config(mut d, DaemonConfig {}, 5u64) is .Ok(_)
+    let bye: (u8, u8, Vec<u8>) = core_notif(d.take_farewell(sb))
+    assert bye.0 == ERR_CEASE && bye.1 == 3u8
+}
+
+test "core: verdicts for a second connection (RFC 4271 section 6.8, RFC 6286 section 2.3)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "2.2.2.2")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let low: u32 = parse_ipv4("1.1.1.1")?
+    let high: u32 = parse_ipv4("3.3.3.3")?
+    let same: u32 = parse_ipv4("2.2.2.2")?
+    assert d.add_peer(PeerConfig { peer_ip: a, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: false, description: "x" })
+    assert d.judge_candidate(a, low, 0u64, 0u64) == .Promote
+    // Our own connection, no OPEN on it yet: wait only if ours would win, and not for long.
+    let _ = d.on_peer_connected(a, 1u64)
+    assert d.judge_candidate(a, high, 0u64, 0u64) == .Promote
+    assert d.judge_candidate(a, low, 0u64, 0u64) == .Wait
+    assert d.judge_candidate(a, low, 0u64, 6_000u64) == .Promote
+    // OpenConfirm on our connection: the identifiers decide, then the AS numbers.
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 90u16, low)), 2u64)
+    assert d.judge_candidate(a, low, 0u64, 0u64) == .Reject
+    assert d.judge_candidate(a, high, 0u64, 0u64) == .Promote
+    assert d.judge_candidate(a, same, 0u64, 0u64) == .Promote
+    assert outbound_wins_collision(same, 65003u32, same, 65002u32)
+    // Both opened by the peer: the one further along stays.
+    d.peers[0u64].inbound = true
+    assert d.judge_candidate(a, high, 0u64, 0u64) == .Reject
+    // Established: only a restart of that very session.
+    let _ = d.on_peer_message(a, .Keepalive, 3u64)
+    let sid: u64 = d.peers[0u64].session_id
+    assert d.judge_candidate(a, high, 0u64, 9_000u64) == .Reject
+    assert d.judge_candidate(a, high, sid, 0u64) == .Promote
+    assert d.judge_candidate(a, high, sid + 1u64, 0u64) == .Reject
+    d.peers[0u64].config.admin_down = true
+    assert d.judge_candidate(a, high, sid, 0u64) == .Reject
+}
+
+test "core: a second connection may only challenge an Established session with Graceful Restart (RFC 4724 section 4.2)" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    for gr in [false, true] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        assert d.add_peer(PeerConfig {
+            peer_ip: a, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x", gr_enabled: gr, gr_restart_time: 60u16,
+        })
+        let _ = d.on_peer_connected(a, 1u64)
+        let _ = d.on_peer_message(a, .Open(OpenMessage.new_with_caps(65002u32, 90u16, a, .Some(60u16), false, false)), 1u64)
+        let _ = d.on_peer_message(a, .Keepalive, 1u64)
+        let got: IncomingPeerDecision = d.accept_incoming_addr(.V4(a), 2u64)
+        if gr {
+            assert got is .CollisionCandidate { .. }
+            assert d.restartable_session(a) == d.peers[0u64].session_id
+        } else {
+            assert got is .RejectCease7 { .. }
+            assert d.restartable_session(a) == 0u64
+        }
+        // The session itself is untouched by the bare connection.
+        assert d.status().established_count == 1u64
+    }
+}
+
+/// Read what the daemon sends until a NOTIFICATION, end of stream, or about `ticks` * 10 ms.
+fn core_read_until_notif(fd: std.os.Fd, ticks: u64) -> (Vec<BgpMessage>, bool) needs { std.sys.Net, std.tasks.Tasks } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msgs: Vec<BgpMessage> = []
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    for _ in 0u64..ticks {
+        let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut rx, 4096u64)? }
+        loop {
+            let dec: Option<(BgpMessage, u64)> = try decode_message(rx.view_of(), true)
+            let .Some((m, used)) = dec else { break }
+            msgs.push(m.clone())
+            rx.consume(used)
+            if m is .Notification(_) { return (msgs, false) }
+        }
+        match got {
+            .Ok(0u64) => return (msgs, true),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+            .Err(_) => return (msgs, true),
+            .Ok(_) => (),
+        }
+        let _ = try std.tasks.sleep(std.time.millis(10i64))
+    }
+    (msgs, false)
+}
+
+fn core_send(fd: std.os.Fd, msg: BgpMessage) needs { std.sys.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message(msg, true, mut b)
+    let _ = try std.sys.Net.send(fd, b.view_of())
+}
+
+test "core: live, a silent connection does not lock the peer out; restart and removal work" {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let lo: u32 = parse_ipv4("127.0.0.1")?
+        let d: DaemonState = DaemonState.new(LocalConfig { local_as: 65001u32, router_id: parse_ipv4("1.1.1.1")?, listen_addr: "127.0.0.1", bgp_port: port, http_port: 0u16 })
+        assert d.add_peer(PeerConfig { peer_ip: lo, peer_port: 1u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x", gr_enabled: true, gr_restart_time: 60u16 })
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+        defer release_daemon_store(move store)
+        // The Forwarding State bits are what lets the route stay when this peer comes back.
+        let open_msg: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, parse_ipv4("2.2.2.2")?, .Some(60u16), false, false)
+        open_msg.set_gr_forwarding(GR_UNICAST)
+        let open: BgpMessage = .Open(open_msg)
+        let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+        scope {
+            let eng = fork { run_bgp_engine(store.share(), listener, 5i64) }
+            defer std.tasks.Task.cancel(move eng)
+
+            // 1. A connection that never says anything, then a real one.
+            let silent: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move silent)
+            let _ = try std.tasks.sleep(std.time.millis(50i64))
+            let real: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move real)
+            core_send(real, open)
+            core_send(real, .Keepalive)
+            core_send(real, regr_upd(pfx, [65002u32], lo))
+            assert core_wait(store, 1u64, 1u64)
+            let old_sid: u64 = std.sync.Shared.with_mutex(store, { s => s.peers[0u64].session_id })
+
+            // 2. A bare connection, and one with the wrong AS, must not touch the Established session.
+            let bare: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            let _ = try std.tasks.sleep(std.time.millis(50i64))
+            std.sys.Net.close_quiet(move bare)
+            let wrong: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move wrong)
+            core_send(wrong, .Open(OpenMessage.new(65099u32, 90u16, parse_ipv4("2.2.2.2")?)))
+            assert core_notif(core_read_until_notif(wrong, 200u64).0).0 == ERR_OPEN
+            assert std.sync.Shared.with_mutex(store, { s => s.peers[0u64].session_id }) == old_sid
+            assert core_wait(store, 1u64, 1u64)
+
+            // 3. The peer restarted: a valid OPEN replaces the session, and the route stays (stale).
+            let again: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move again)
+            core_send(again, open)
+            core_send(again, .Keepalive)
+            let moved: bool = false
+            for _ in 0u64..300u64 {
+                moved = std.sync.Shared.with_mutex(store, { s =>
+                    s.peers[0u64].session_id != old_sid && s.status().established_count == 1u64 && s.rib.prefix_count() == 1u64
+                })
+                if moved { break }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+            assert moved
+
+            // 4. Removal: the NOTIFICATION arrives even though we have unread input waiting there.
+            core_send(again, .Keepalive)
+            std.sync.Shared.with_mutex(store, { mut s =>
+                let _ = s.remove_peer(lo)
+            })
+            let bye: (u8, u8, Vec<u8>) = core_notif(core_read_until_notif(again, 300u64).0)
+            assert bye.0 == ERR_CEASE && bye.1 == 3u8
+        }
+    }
+}
+
+fn core_wait(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, up: u64, prefixes: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0u64..300u64 {
+        if std.sync.Shared.with_mutex(store, { s => s.status().established_count == up && s.rib.prefix_count() == prefixes }) {
+            return true
+        }
+        let _ = try std.tasks.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+test "core: caches keep their VRPs apart (RFC 8210 section 10)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    for port in [3323u16, 3324u16] {
+        assert d.add_rtr_server(AddRtrRequest { address: "127.0.0.1", port }) is .Ok(_)
+    }
+    for i in 0u64..2u64 {
+        let _ = d.rtr_servers[i].session.query()
+        core_rtr(mut d, i, .CacheResponse { session_id: 1u16 }, 1u64)
+        core_rtr(mut d, i, .Ipv4Prefix { announce: true, prefix_len: 24u8, max_len: 24u8, addr: parse_ipv4("203.0.113.0")?, asn: 65002u32 }, 1u64)
+        core_rtr(mut d, i, .EndOfData { session_id: 1u16, serial: 1u32, refresh: 60u32, retry: 15u32, expire: if i == 0u64 { 600u32 } else { 1200u32 } }, 1u64)
+    }
+    assert d.roas.v4.len() == 2u64
+    assert d.list_rtr_servers()[0u64].roas_v4 == 1u64
+    d.expire_rtr_data(700_000u64)
+    assert d.roas.v4.len() == 1u64
+    assert d.remove_rtr_server("127.0.0.1:3323")
+    assert d.roas.v4.len() == 1u64
+    // Reload without caches drops the rest.
+    assert apply_daemon_config(mut d, DaemonConfig {}, 5u64) is .Ok(_)
+    assert d.roas.v4.is_empty() && d.rtr_servers.is_empty()
+}
+
+test "core: RTR session ID change flushes, timers are limited (RFC 8210 sections 5.1 and 6)" {
+    let s: RtrSession = RtrSession.new()
+    let _ = s.query()
+    let _ = s.on_pdu(.CacheResponse { session_id: 1u16 }, 1u64)
+    let _ = s.on_pdu(.EndOfData { session_id: 1u16, serial: 1u32, refresh: 4_000_000_000u32, retry: 4_000_000_000u32, expire: 4_000_000_000u32 }, 1u64)
+    assert s.refresh_s == 86_400u32 && s.retry_s == 7_200u32 && s.expire_s == 172_800u32
+    let same: Vec<RtrAction> = s.on_pdu(.SerialNotify { session_id: 1u16, serial: 2u32 }, 2u64)
+    assert same.len() == 1u64 && same[0u64] is .Send(_)
+    let _ = s.on_pdu(.CacheResponse { session_id: 1u16 }, 3u64)
+    let bad: Vec<RtrAction> = s.on_pdu(.EndOfData { session_id: 9u16, serial: 2u32, refresh: 60u32, retry: 15u32, expire: 600u32 }, 3u64)
+    assert bad.len() == 3u64 && bad[1u64] is .Flush && bad[2u64] is .Close { .. }
+}
+
+test "core: live, the RTR connection stays open and follows Serial Notify" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        assert d.add_rtr_server(AddRtrRequest { address: "127.0.0.1", port: std.sys.Net.local_port(listener)? }) is .Ok(_)
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+        defer release_daemon_store(move store)
+        let cancel_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+        scope {
+            let worker = fork { run_rtr_worker(store.share(), cancel_src.share(), 10i64) }
+            defer std.tasks.Task.cancel(move worker)
+            defer cancel_src.cancel()
+            let conn: std.os.Fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move conn)
+            let q: std.bytes.Bytes = std.bytes.Bytes.new()
+            for round in 0u32..2u32 {
+                // Reset Query first, then on the same connection a Serial Query after the Notify.
+                q.clear()
+                let _ = std.sys.Net.recv_upto(conn, mut q, 64u64)?
+                if round == 0u32 {
+                    assert decode_rtr_pdu(q.view_of()) is .Pdu { pdu: .ResetQuery, .. }
+                } else {
+                    assert decode_rtr_pdu(q.view_of()) is .Pdu { pdu: .SerialQuery { serial: 1u32, .. }, .. }
+                }
+                let r: std.bytes.Bytes = std.bytes.Bytes.new()
+                encode_rtr_pdu(1u8, .CacheResponse { session_id: 9u16 }, mut r)
+                encode_rtr_pdu(1u8, .Ipv4Prefix { announce: true, prefix_len: 24u8, max_len: 24u8, addr: parse_ipv4("203.0.113.0")? + round * 256u32, asn: 65002u32 }, mut r)
+                encode_rtr_pdu(1u8, .EndOfData { session_id: 9u16, serial: round + 1u32, refresh: 3600u32, retry: 600u32, expire: 7200u32 }, mut r)
+                if round == 0u32 {
+                    encode_rtr_pdu(1u8, .SerialNotify { session_id: 9u16, serial: 2u32 }, mut r)
+                }
+                std.sys.Net.send(conn, r.view_of())?
+            }
+            let both: bool = false
+            for _ in 0u64..200u64 {
+                both = std.sync.Shared.with_mutex(store, { s => s.roas.v4.len() == 2u64 })
+                if both { break }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+            assert both
+            cancel_src.cancel()
+        }
+    }
+}
+
+test "core: best path with MED does not depend on arrival order (RFC 4271 section 9.1.2.2)" {
+    let mk: Vec<(str, u32, u32)> = [("10.0.0.2", 65002u32, 100u32), ("10.0.0.3", 65003u32, 50u32), ("10.0.0.4", 65002u32, 10u32)]
+    let winners: Vec<u32> = []
+    for order in [[0u64, 1u64, 2u64], [2u64, 1u64, 0u64], [1u64, 0u64, 2u64], [1u64, 2u64, 0u64], [0u64, 2u64, 1u64], [2u64, 0u64, 1u64]] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        for i in order {
+            let (ip, asn, med) = mk[i]
+            let p: Path = mk_v4_path("203.0.113.0/24", ip, [asn], [], 100u32, .Some(med), .Igp)?
+            p.is_ibgp = false
+            let _ = d.rib.insert_path(p)
+        }
+        let best: Option<Path> = d.rib.best_path(parse_prefix("203.0.113.0/24")?)
+        assert best is .Some(_)
+        if best is .Some(w) { winners.push(w.peer_ip) }
+    }
+    for w in winners { assert w == winners[0u64] }
+    // The higher MED of AS 65002 is out before router IDs are compared.
+    assert winners[0u64] == parse_ipv4("10.0.0.3")?
+}
+
+fn core_8212_cfg(on: bool, import: Vec<str>, export: Vec<str>) -> DaemonConfig {
+    DaemonConfig {
+        global: GlobalConfigDto { ebgp_requires_policy: on },
+        policies: [PolicyDto { name: "p", statements: [PolicyStatementDto { name: "s", disposition: "accept" }] }],
+        peers: [
+            AddPeerRequest { peer_ip: "10.0.0.2", remote_as: 65002u32, import_policies: import.clone() },
+            AddPeerRequest { peer_ip: "10.0.0.3", remote_as: 65003u32, export_policies: export.clone() },
+            AddPeerRequest { peer_ip: "10.0.0.4", remote_as: 65001u32 },
+        ],
+    }
+}
+
+fn core_up(mut d: DaemonState, ip: u32, asn: u32) {
+    let _ = d.on_peer_connected(ip, 1u64)
+    let _ = d.on_peer_message(ip, .Open(OpenMessage.new(asn, 90u16, ip)), 1u64)
+    let _ = d.on_peer_message(ip, .Keepalive, 1u64)
+    let _ = d.drain_peer_outbox(ip)
+}
+
+test "core: RFC 8212 is off by default and, when on, needs a policy in each direction" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let c: u32 = parse_ipv4("10.0.0.4")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    assert !(DaemonConfig {}).global.ebgp_requires_policy
+    // (on, import policy at A, export policy at B) -> (route accepted, sent to B)
+    for (on, imp, exp, got, sent) in [
+        (false, false, false, true, true),
+        (true, false, false, false, false),
+        (true, true, false, true, false),
+        (true, true, true, true, true),
+        (true, false, true, false, false),
+    ] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        let cfg: DaemonConfig = core_8212_cfg(on, if imp { ["p"] } else { [] }, if exp { ["p"] } else { [] })
+        assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+        assert export_daemon_config(d).global.ebgp_requires_policy == on
+        core_up(mut d, a, 65002u32)
+        core_up(mut d, b, 65003u32)
+        core_up(mut d, c, 65001u32)
+        let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 2u64)
+        assert (d.rib.prefix_count() == 1u64) == got
+        assert (core_updates(mut d, b).len() == 1u64) == sent
+        // Internal peers are not affected.
+        assert (core_updates(mut d, c).len() == 1u64) == got
+        let _ = d.on_peer_message(c, regr_upd(parse_prefix("198.51.100.0/24")?, [65009u32], c), 3u64)
+        assert d.rib.best_path(parse_prefix("198.51.100.0/24")?) is .Some(_)
+    }
+}
+
+test "core: RFC 8212 can be switched on and off by reload" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut d, core_8212_cfg(false, [], []), 1u64) is .Ok(_)
+    core_up(mut d, a, 65002u32)
+    core_up(mut d, b, 65003u32)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 2u64)
+    assert core_updates(mut d, b).len() == 1u64
+
+    assert apply_daemon_config(mut d, core_8212_cfg(true, [], []), 3u64) is .Ok(_)
+    assert d.status().established_count == 2u64
+    assert d.rib.prefix_count() == 0u64
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    assert outbox_has_v4_withdraw(out, pfx)
+    let _ = d.drain_peer_outbox(a)
+
+    // Off again: the peer is asked to resend, and the route flows on.
+    assert apply_daemon_config(mut d, core_8212_cfg(false, [], []), 4u64) is .Ok(_)
+    let (ask, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    let refresh: bool = false
+    for m in ask { refresh = refresh || m is .RouteRefresh { .. } }
+    assert refresh
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 5u64)
+    // End-of-RIB markers of the re-sent table come along.
+    let nlri: Vec<Prefix> = []
+    for u in core_updates(mut d, b) {
+        for p in u.nlri { nlri.push(p) }
+        assert u.withdrawn.is_empty()
+    }
+    assert nlri == [pfx]
+
+    // The environment setting wins over the file, also on reload.
+    d.ebgp_policy_env = .Some(true)
+    assert apply_daemon_config(mut d, core_8212_cfg(false, [], []), 6u64) is .Ok(_)
+    assert d.ebgp_requires_policy && d.rib.prefix_count() == 0u64
+}
+
+test "core: RFC 8212 covers other address families, global policies count, a default action does not" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    d.ebgp_requires_policy = true
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 100u32, [])?), 5u64)
+    assert d.family_adj_in(a, FAM_VPNV4).is_empty()
+    assert d.compile_peer_import(0u64) is .Some(_) && d.compile_peer_export(0u64) is .Some(_)
+    // A named global policy is explicit, a plain accept is not.
+    assert (try d.policy.upsert_policy(RoutePolicy { name: "g", statements: [PolicyStatement { name: "s", conditions: [], actions: PolicyActions {}, disposition: .Accept }] })) is .Ok(_)
+    assert d.import_blocked_by_rfc8212(0u64)
+    d.global_import.policy_names = ["g"]
+    assert !d.import_blocked_by_rfc8212(0u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 100u32, [])?), 6u64)
+    assert d.family_adj_in(a, FAM_VPNV4).len() == 1u64
+}
+
+test "core: BLOODYBGP_EBGP_REQUIRES_POLICY accepts only clear values" {
+    assert parse_env_flag("X", "true") == .Ok(.Some(true))
+    assert parse_env_flag("X", "0") == .Ok(.Some(false))
+    assert parse_env_flag("X", "") == .Ok(.None)
+    assert parse_env_flag("X", "ture") is .Err(_)
+}
+
+test "core: a BMP station that connects late gets the table and End-of-RIB (RFC 7854 section 5)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    let _ = core_feed(mut d, a, core_raw_update(65002u32, []).view_of(), 2u64)
+    let snap: BmpPeerSnapshot = d.bmp_snapshot(0u64, 3u64, "both")
+    let frames: Vec<Vec<u8>> = []
+    while snap.frame(frames.len()) is .Some(f) { frames.push(f.clone()) }
+    // Pre-policy and post-policy: one route, then End-of-RIB for IPv4 and IPv6.
+    assert frames.len() == 6u64
+    let got: Option<(BgpMessage, u64)> = try decode_message(frames[0u64].view_of()[48u64..frames[0u64].len()], true)
+    assert got is .Some((m, _)) && m is .Update(u) && u.nlri == [parse_prefix("203.0.113.0/24")?]
+    let end: Option<(BgpMessage, u64)> = try decode_message(frames[1u64].view_of()[48u64..frames[1u64].len()], true)
+    assert end is .Some((m2, _)) && m2 is .Update(u2) && u2.is_eor_v4()
+}
+
+test "core: BMP Peer Down carries the reason and NOTIFICATION (RFC 7854 section 4.9)" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    for how in [1u8, 3u8, 4u8] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port: 11019u16 }) is .Ok(_)
+        mk_established_peer(mut d, a, 65002u32, false, 1u64)
+        d.bmp_collectors[0u64].outbox.clear()
+        if how == 1u8 {
+            assert d.remove_peer(a)
+        } else if how == 3u8 {
+            let _ = d.on_peer_message(a, .Notification(NotificationMessage { code: 6u8, subcode: 2u8, data: [] }), 5u64)
+        } else {
+            d.on_peer_disconnected(a, 5u64)
+        }
+        assert d.bmp_collectors[0u64].outbox.len() == 1u64
+        let f: Vec<u8> = d.bmp_collectors[0u64].outbox[0u64].clone()
+        assert f[5u64] == BMP_TYPE_PEER_DOWN && f[48u64] == how
+        assert (f.len() > 49u64) == (how != 4u8)
+    }
+}
+
+test "core: RTR retry waits: failed query, version downgrade, failed connect (RFC 8210 section 6)" {
+    for (what, wait) in [("no data", 600_000u64), ("downgrade", 5_000u64), ("connect", 30_000u64)] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        assert d.add_rtr_server(AddRtrRequest { address: "127.0.0.1", port: 3323u16 }) is .Ok(_)
+        assert d.take_due_rtr(1_000u64, 7u64) is .Some(_)
+        if what == "connect" {
+            d.rtr_link_down(7u64, what, 1_000u64, RTR_CONNECT_RETRY_MS)
+        } else {
+            let _ = d.rtr_servers[0u64].session.query()
+            let (_, close) = d.on_rtr_pdu(7u64, .ErrorReport { code: if what == "no data" { 2u16 } else { 4u16 }, text: what.clone() }, 1_000u64)
+            assert close is .Some(_)
+            d.rtr_link_down(7u64, what, 1_000u64, RTR_RECONNECT_MS)
+        }
+        assert d.take_due_rtr(1_000u64 + wait - 1u64, 8u64) is .None
+        assert d.take_due_rtr(1_000u64 + wait, 8u64) is .Some(_)
+    }
+}
+
+test "core: BMP overflow forces a new snapshot instead of a gap" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port: 11019u16 }) is .Ok(_)
+    for _ in 0u64..BMP_MAX_OUTBOX { d.enqueue_bmp_frame([1u8]) }
+    assert !d.bmp_collectors[0u64].overflowed
+    d.enqueue_bmp_frame([1u8])
+    assert d.bmp_collectors[0u64].overflowed
+}
+
+test "core: IPv6 next hops that cannot be a neighbor, and families not negotiated, are refused" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1::/48")?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    for nh in ["::", "::1", "ff02::1"] {
+        let _ = d.on_peer_message(a, regr_v6_upd(pfx, [65002u32], parse_ipv6("2001:db8::2")?), 2u64)
+        assert d.rib.best_v6_path(pfx) is .Some(_)
+        let _ = d.on_peer_message(a, regr_v6_upd(pfx, [65002u32], parse_ipv6(nh)?), 3u64)
+        assert d.rib.best_v6_path(pfx) is .None
+    }
+    let e: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    core_old_peer(mut e, a, 65002u32, 1u64)
+    let _ = e.on_peer_message(a, regr_v6_upd(pfx, [65002u32], parse_ipv6("2001:db8::2")?), 2u64)
+    assert e.rib.best_v6_path(pfx) is .None
+}

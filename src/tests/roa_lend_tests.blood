@@ -1,0 +1,24 @@
+/// The ROA table is lent to the RIB for each UPDATE and must be back afterwards.
+namespace bloodybgp
+
+test "ROAs are complete and in use after every UPDATE" {
+    let d: DaemonState = upd_daemon(true)?
+    let ip: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_static_roa(RoaDto { prefix: "203.0.113.0/24", max_len: .Some(24u8), asn: 65002u32 }) is .Ok(_)
+    assert d.add_static_roa(RoaDto { prefix: "2001:db8::/32", max_len: .Some(48u8), asn: 65002u32 }) is .Ok(_)
+    let before: RoaTable = d.roas.clone()
+    for (asn, state) in [(65002u32, RpkiState.Valid), (65003u32, RpkiState.Invalid), (65002u32, RpkiState.Valid)] {
+        let upd: UpdateMessage = UpdateMessage {
+            withdrawn: [],
+            attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32, asn] }]), .NextHop(ip)],
+            nlri: [parse_prefix("203.0.113.0/24")?],
+        }
+        let _ = d.on_peer_message(ip, .Update(upd), 50u64)
+        assert d.roas == before
+        let got: Option<RpkiState> = match d.rib.best_path(parse_prefix("203.0.113.0/24")?) {
+            .Some(p) => .Some(p.rpki_state),
+            .None => .None,
+        }
+        assert got == .Some(state)
+    }
+}

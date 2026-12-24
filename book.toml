@@ -1,0 +1,14 @@
+[book]
+title = "BloodyBGP"
+description = "Documentation for BloodyBGP, a BGP-4 routing daemon written in Blood"
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+site-url = "/bloodybgp/"
+git-repository-url = "https://github.com/VahidTa/bloodybgp"
+edit-url-template = "https://github.com/VahidTa/bloodybgp/edit/main/{path}"

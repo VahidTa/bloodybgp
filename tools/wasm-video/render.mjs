@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.join(__dirname, 'bloodybgp_video.wasm');
 const outPath = path.resolve(__dirname, '../../docs/assets/bloodybgp-demo.mp4');
-const scratchDir = '/Users/vahid/.gemini/antigravity-cli/brain/866cbb09-6696-4970-b805-f82a2648901c/scratch';
+const scratchDir = path.join(os.tmpdir(), 'bloodybgp-video');
 const audioPcmPath = path.join(scratchDir, 'bloodybgp-audio.s16le');
 
 const totalFrames = 360;

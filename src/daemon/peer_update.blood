@@ -1,0 +1,163 @@
+/// Changing the settings of a configured neighbor, for `PATCH /peers/{ip}` and the gRPC `UpdatePeer`.
+namespace bloodybgp
+
+/// Largest Restart Time the capability can carry: 12 bits (RFC 4724 §3).
+pub const GR_RESTART_TIME_MAX: u16 = 4095u16
+
+/// JSON body of `PATCH /peers/{ip}`. Fields that are left out keep their value.
+@derive(std.Json, Eq, Show)
+pub struct UpdatePeerRequest {
+    pub remote_as: Option<u32> = .None,
+    pub peer_port: Option<u16> = .None,
+    pub hold_time: Option<u16> = .None,
+    pub passive: Option<bool> = .None,
+    pub rr_client: Option<bool> = .None,
+    pub description: Option<str> = .None,
+    pub import_policies: Option<Vec<str>> = .None,
+    pub export_policies: Option<Vec<str>> = .None,
+    pub default_import_accept: Option<bool> = .None,
+    pub default_export_accept: Option<bool> = .None,
+    pub gr_enabled: Option<bool> = .None,
+    pub gr_restart_time: Option<u16> = .None,
+    pub add_path_send: Option<bool> = .None,
+    pub add_path_recv: Option<bool> = .None,
+    pub add_path_max_paths: Option<u8> = .None,
+    pub max_prefixes: Option<u64> = .None,
+    pub max_tx_bytes: Option<u64> = .None,
+    pub families: Option<Vec<str>> = .None,
+    pub flowspec_validate: Option<bool> = .None,
+    pub prefix_sid: Option<bool> = .None,
+    pub next_hop: Option<str> = .None,
+    /// An empty string removes the password.
+    pub auth_password: Option<str> = .None,
+    pub multihop_ttl: Option<u8> = .None,
+    pub ttl_security: Option<u8> = .None,
+}
+
+/// Answer to `PATCH /peers/{ip}`.
+@derive(std.Json, Eq, Show)
+pub struct UpdatePeerResponse {
+    pub peer: PeerSummary,
+    /// The session was reset, because the change only takes effect in a new one.
+    pub session_reset: bool,
+    /// The import policy changed, but the peer cannot resend its routes. Reset the session to apply it.
+    pub needs_soft_reset_in: bool,
+}
+
+/// Why the settings of a neighbor are not acceptable: error code and message.
+pub fn peer_settings_error(c: PeerConfig, password: str) -> Option<(str, str)> {
+    if c.remote_as == 0u32 {
+        return .Some(("invalid_as", "remote_as must be > 0"))
+    }
+    if c.peer_port == 0u16 {
+        return .Some(("invalid_port", "peer_port must be > 0"))
+    }
+    if c.hold_time == 1u16 || c.hold_time == 2u16 {
+        return .Some(("invalid_hold_time", "hold_time must be 0 or >= 3"))
+    }
+    if c.gr_restart_time > GR_RESTART_TIME_MAX {
+        return .Some(("invalid_restart_time", "gr_restart_time must be at most $GR_RESTART_TIME_MAX"))
+    }
+    if tcp_md5_password_error(password) is .Some(why) {
+        return .Some(("invalid_auth_password", why.clone()))
+    }
+    if ttl_settings_error(c.multihop_ttl, c.ttl_security) is .Some(why) {
+        return .Some(("invalid_ttl", why.clone()))
+    }
+    .None
+}
+
+/// `base` with the given fields replaced, or an error code and message.
+pub fn DaemonState.merge_peer_update(d: DaemonState, base: PeerConfig, r: UpdatePeerRequest) -> Result<PeerConfig, (str, str)> {
+    if r == (UpdatePeerRequest {}) {
+        return .Err(("nothing_to_change", "the request names no setting to change"))
+    }
+    let c: PeerConfig = base.clone()
+    c.remote_as = r.remote_as ?? c.remote_as
+    c.peer_port = r.peer_port ?? c.peer_port
+    c.hold_time = r.hold_time ?? c.hold_time
+    c.passive = r.passive ?? c.passive
+    c.rr_client = r.rr_client ?? c.rr_client
+    if r.description is .Some(v) { c.description = v.clone() }
+    if r.import_policies is .Some(v) { c.import_policies = v.clone() }
+    if r.export_policies is .Some(v) { c.export_policies = v.clone() }
+    c.default_import_accept = r.default_import_accept ?? c.default_import_accept
+    c.default_export_accept = r.default_export_accept ?? c.default_export_accept
+    c.gr_enabled = r.gr_enabled ?? c.gr_enabled
+    c.gr_restart_time = r.gr_restart_time ?? c.gr_restart_time
+    c.add_path_send = r.add_path_send ?? c.add_path_send
+    c.add_path_recv = r.add_path_recv ?? c.add_path_recv
+    c.add_path_max_paths = r.add_path_max_paths ?? c.add_path_max_paths
+    c.max_prefixes = r.max_prefixes ?? c.max_prefixes
+    c.max_tx_bytes = r.max_tx_bytes ?? c.max_tx_bytes
+    c.flowspec_validate = r.flowspec_validate ?? c.flowspec_validate
+    c.prefix_sid = r.prefix_sid ?? c.prefix_sid
+    c.multihop_ttl = r.multihop_ttl ?? c.multihop_ttl
+    c.ttl_security = r.ttl_security ?? c.ttl_security
+    if r.families is .Some(names) {
+        match (try parse_families(names)) {
+            .Ok(m) => c.families = m,
+            .Err(_) => return .Err(("invalid_family", "unknown address family in families")),
+        }
+    }
+    if r.next_hop is .Some(name) {
+        match (try parse_next_hop_mode(name)) {
+            .Ok(m) => c.next_hop = m,
+            .Err(_) => return .Err(("invalid_next_hop", "next_hop must be unchanged or self")),
+        }
+    }
+    let password: str = ""
+    if r.auth_password is .Some(p) {
+        password = p.clone()
+        c.auth = PeerSecret.new(p)
+    }
+    if peer_settings_error(c, password) is .Some(why) {
+        return .Err(why.clone())
+    }
+    for list in [c.import_policies.clone(), c.export_policies.clone()] {
+        for n in list {
+            if !d.policy.has_policy(n) { return .Err(("unknown_policy", "policy not found: $n")) }
+        }
+    }
+    .Ok(c)
+}
+
+/// Apply checked settings to neighbor number `i`. The session is reset only for what is agreed when
+/// it starts, or belongs to the socket; everything else takes effect at once. `soft_in` asks the peer
+/// for its routes in any case. `admin_down` is not touched. Returns whether the session was reset and
+/// whether a new import policy still waits for one.
+pub fn DaemonState.update_peer(mut d: DaemonState, i: u64, new: PeerConfig, soft_in: bool, now_ms: u64) -> (bool, bool) {
+    let old: PeerConfig = d.peers[i].config.clone()
+    let key: u32 = old.peer_ip
+    let running: bool = !(d.peers[i].fsm.state is .Idle)
+    let import_changed: bool = old.import_policies != new.import_policies || old.default_import_accept != new.default_import_accept
+    let export_changed: bool = old.export_policies != new.export_policies || old.default_export_accept != new.default_export_accept
+    let socket: bool = old.auth != new.auth || old.multihop_ttl != new.multihop_ttl || old.ttl_security != new.ttl_security
+    let negotiated: bool = old.hold_time != new.hold_time || old.rr_client != new.rr_client
+        || old.gr_enabled != new.gr_enabled || old.gr_restart_time != new.gr_restart_time
+        || old.add_path_send != new.add_path_send || old.add_path_recv != new.add_path_recv
+        || old.add_path_max_paths != new.add_path_max_paths || old.families != new.families
+    let restart: bool = socket || negotiated || old.remote_as != new.remote_as
+
+    d.set_peer_remote_as(key, new.remote_as, now_ms)
+    let next: PeerConfig = new.clone()
+    next.admin_down = old.admin_down
+    // The setters below compare with the old value and do what else belongs to the change.
+    next.auth = old.auth.clone()
+    next.multihop_ttl = old.multihop_ttl
+    next.ttl_security = old.ttl_security
+    next.prefix_sid = old.prefix_sid
+    next.next_hop = old.next_hop
+    d.peers[i].config = next
+    d.flowspec_dirty = d.flowspec_dirty || old.flowspec_validate != new.flowspec_validate
+    d.set_peer_auth(key, new.auth, now_ms)
+    d.set_peer_ttl(key, new.multihop_ttl, new.ttl_security, now_ms)
+    if negotiated && !(d.peers[i].fsm.state is .Idle) {
+        let _ = d.reset_peer(key, now_ms)
+    }
+    d.set_peer_family_options(i, new.prefix_sid, new.next_hop)
+    if import_changed || export_changed { d.drop_routes_without_policy() }
+    d.reapply_peer_policy(i, import_changed || soft_in, export_changed)
+    let up: bool = d.peers[i].fsm.state is .Established
+    (running && restart, import_changed && up && !d.peers[i].fsm.supports_route_refresh)
+}

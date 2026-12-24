@@ -1,0 +1,133 @@
+/// Tests for the conversions between the gRPC API messages and the daemon's own types.
+namespace bloodybgp
+
+fn tc_attr(a: api.Attribute_Attr) -> api.Attribute {
+    api.Attribute { attr: .Some(a.clone()) }
+}
+
+fn tc_nlri(prefix: str, len: u32) -> api.NLRI {
+    api.NLRI { nlri: .Some(.Prefix(api.IPAddressPrefix { prefix: prefix.clone(), prefix_len: len })) }
+}
+
+fn tc_code(p: api.Path) -> grpc.Code {
+    match (try grpc_local_route_from_api(.Some(p.clone()), false)) {
+        .Ok(_) => .Ok,
+        .Err(e) => e.code,
+    }
+}
+
+test "gRPC conversion: families in and out" {
+    assert grpc_family_from_api(.Some(api.Family { afi: .Ip, safi: .Unicast }))? is .V4
+    assert grpc_family_from_api(.Some(api.Family { afi: .Ip6, safi: .Unicast }))? is .V6
+    for f in [
+        (api.Family { afi: .Ip, safi: .MplsVpn }, FAM_VPNV4),
+        (api.Family { afi: .Ip6, safi: .MplsVpn }, FAM_VPNV6),
+        (api.Family { afi: .L2vpn, safi: .Evpn }, FAM_EVPN),
+        (api.Family { afi: .Ip, safi: .FlowSpecUnicast }, FAM_FLOWSPEC4),
+        (api.Family { afi: .Ip6, safi: .FlowSpecUnicast }, FAM_FLOWSPEC6),
+        (api.Family { afi: .Ls, safi: .Ls }, FAM_BGPLS),
+    ] {
+        let (wire, code): (api.Family, u8) = f
+        assert grpc_family_from_api(.Some(wire.clone()))? == .Other(code)
+        assert grpc_family_to_api(.Other(code)) == wire
+    }
+    assert (try grpc_family_from_api(.None)) is .Err(x) && x.code is .InvalidArgument
+    for f in [
+        api.Family { afi: .Ip, safi: .Multicast },
+        api.Family { afi: .Ip, safi: .FlowSpecVpn },
+        api.Family { afi: .L2vpn, safi: .Vpls },
+        api.Family { afi: .Ip, safi: .RouteTargetConstraints },
+    ] {
+        assert (try grpc_family_from_api(.Some(f.clone()))) is .Err(e) && e.code is .Unimplemented
+    }
+}
+
+test "gRPC conversion: IPv4 attributes survive a round trip" {
+    let n: GrpcNlri = .V4(parse_prefix("192.0.2.0/24")?)
+    let a: GrpcAttrs = GrpcAttrs {
+        origin: .Some(.Egp),
+        as_path: [AsPathSegment { is_set: false, asns: [65002u32, 4200000001u32] }, AsPathSegment { is_set: true, asns: [1u32, 2u32] }],
+        next_hop_v4: .Some(parse_ipv4("10.0.0.9")?),
+        med: .Some(0u32),
+        local_pref: .Some(250u32),
+        communities: [parse_community("65001:100")?, 0xFFFF_FF01u32],
+        large_communities: [LargeCommunity { global_admin: 1u32, local_data1: 2u32, local_data2: 3u32 }],
+    }
+    assert grpc_attrs_from_api(grpc_attrs_to_api(a, n), n)? == a
+}
+
+test "gRPC conversion: IPv6 attributes survive a round trip" {
+    let n: GrpcNlri = .V6(parse_ipv6_prefix("2001:db8::/32")?)
+    let a: GrpcAttrs = GrpcAttrs { origin: .Some(.Igp), next_hops_v6: [parse_ipv6("2001:db8::1")?] }
+    assert grpc_attrs_from_api(grpc_attrs_to_api(a, n), n)? == a
+    assert grpc_nlri_from_api(.Some(grpc_nlri_to_api(n)), .V6)? == n
+}
+
+test "gRPC conversion: bad or unsupported paths are refused" {
+    let igp: api.Attribute = tc_attr(.Origin(api.OriginAttribute {}))
+    let nh: api.Attribute = tc_attr(.NextHop(api.NextHopAttribute { next_hop: "10.0.0.9" }))
+    let v4: api.Family = api.Family { afi: .Ip, safi: .Unicast }
+    let v6: api.Family = api.Family { afi: .Ip6, safi: .Unicast }
+    let good: api.Path = api.Path { family: .Some(v4.clone()), nlri: .Some(tc_nlri("192.0.2.0", 24u32)), pattrs: [igp.clone(), nh.clone()] }
+    assert tc_code(good) is .Ok
+    assert tc_code(api.Path { family: .Some(v4.clone()), nlri: .Some(tc_nlri("192.0.2.0", 24u32)), pattrs: [igp.clone()] }) is .InvalidArgument
+    // ORIGIN is mandatory.
+    assert tc_code(api.Path { family: .Some(v4.clone()), nlri: .Some(tc_nlri("192.0.2.0", 24u32)), pattrs: [nh.clone()] }) is .InvalidArgument
+    assert tc_code(api.Path { family: .Some(v4.clone()), nlri: .Some(tc_nlri("192.0.2.0", 33u32)), pattrs: [igp.clone(), nh.clone()] }) is .InvalidArgument
+    assert tc_code(api.Path { family: .Some(v4.clone()), nlri: .Some(tc_nlri("nonsense", 24u32)), pattrs: [igp.clone(), nh.clone()] }) is .InvalidArgument
+    assert tc_code(api.Path { family: .Some(v4.clone()), nlri: .Some(tc_nlri("2001:db8::", 32u32)), pattrs: [igp.clone(), nh.clone()] }) is .InvalidArgument
+    assert tc_code(api.Path { family: .Some(v4.clone()), nlri: .Some(tc_nlri("192.0.2.0", 24u32)), pattrs: [igp.clone(), nh.clone(), nh.clone()] }) is .InvalidArgument
+    assert tc_code(api.Path { family: .Some(v4), nlri: .Some(tc_nlri("192.0.2.0", 24u32)), pattrs: [nh, tc_attr(.Origin(api.OriginAttribute { origin: 9u32 }))] }) is .InvalidArgument
+    let six: api.NLRI = tc_nlri("2001:db8::", 32u32)
+    let zero: api.Attribute = tc_attr(.MpReach(api.MpReachNLRIAttribute { family: .Some(v6.clone()), next_hops: ["::"], nlris: [six.clone()] }))
+    assert tc_code(api.Path { family: .Some(v6), nlri: .Some(six), pattrs: [igp, zero] }) is .InvalidArgument
+    assert (try grpc_local_route_from_api(.None, false)) is .Err(e) && e.code is .InvalidArgument
+}
+
+test "gRPC conversion: peer fields, and the password is never repeated in an error" {
+    let rid: u32 = parse_ipv4("10.0.0.1")?
+    let conf: api.PeerConf = api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, description: "edge" }
+    let spec: GrpcPeerSpec = grpc_peer_from_api(.Some(api.Peer { conf: .Some(conf.clone()) }), 65001u32, rid, .None)?
+    assert spec.cfg.peer_ip == parse_ipv4("10.0.0.2")? && spec.cfg.remote_as == 65002u32
+    assert spec.cfg.description == "edge" && spec.cfg.peer_port == 179u16 && !spec.cfg.passive
+
+    let secret: str = "tcp-md5-secret"
+    conf.auth_password = secret.clone()
+    let r: Result<GrpcPeerSpec, grpc.Status> = try grpc_peer_from_api(.Some(api.Peer { conf: .Some(conf.clone()) }), 65001u32, rid, .None)
+    if tcp_md5_supported() {
+        assert r is .Ok(s) && s.cfg.auth == PeerSecret.new(secret)
+    } else {
+        assert r is .Err(e) && e.code is .Unimplemented && !e.message.contains(secret)
+    }
+    let long: str = "x"
+    for _ in 0u64..80u64 { long.push("y") }
+    conf.auth_password = long.clone()
+    assert (try grpc_peer_from_api(.Some(api.Peer { conf: .Some(conf.clone()) }), 65001u32, rid, .None)) is .Err(e) && e.code is .InvalidArgument && !e.message.contains(long)
+    conf.auth_password = ""
+
+    for bad in [
+        api.Peer { conf: .Some(conf.clone()), tcp_ao: .Some(api.TcpAoPeerConfig {}) },
+        api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, peer_group: "pg" }) },
+        api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, vrf: "red" }) },
+        api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, local_asn: 64999u32 }) },
+    ] {
+        assert (try grpc_peer_from_api(.Some(bad.clone()), 65001u32, rid, .None)) is .Err(x) && x.code is .Unimplemented
+    }
+    for wrong in [
+        api.Peer {},
+        api.Peer { conf: .Some(api.PeerConf { neighbor_address: "nonsense", peer_asn: 65002u32 }) },
+        api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2" }) },
+    ] {
+        assert (try grpc_peer_from_api(.Some(wrong.clone()), 65001u32, rid, .None)) is .Err(y) && y.code is .InvalidArgument
+    }
+}
+
+test "gRPC conversion: capabilities from a peer, whole and truncated" {
+    assert grpc_other_cap_to_api(5u8, [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 9u8]) is .ExtendedNexthop(e) && e.tuples.len() == 1u64
+    assert grpc_other_cap_to_api(73u8, [2u8, 97u8, 98u8, 1u8, 99u8]) is .Fqdn(f) && f.host_name == "ab" && f.domain_name == "c"
+    assert grpc_other_cap_to_api(73u8, [200u8, 97u8]) is .Fqdn(g) && g.host_name == ""
+    assert grpc_other_cap_to_api(73u8, []) is .Fqdn(_)
+    assert grpc_other_cap_to_api(75u8, [3u8, 0xFFu8, 0xFEu8, 0xFDu8]) is .SoftwareVersion(v) && v.software_version == ""
+    assert grpc_other_cap_to_api(71u8, [0u8, 1u8, 1u8]) is .LongLivedGracefulRestart(l) && l.tuples.is_empty()
+    assert grpc_other_cap_to_api(200u8, [1u8]) is .Unknown(u) && u.code == 200u32
+}

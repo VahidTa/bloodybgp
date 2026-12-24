@@ -1,0 +1,524 @@
+/// gRPC tests for the VPN, EVPN, flowspec and BGP-LS families, for neighbor updates that must not lose
+/// settings, and for behavior that follows GoBGP.
+namespace bloodybgp
+
+fn tf_rd() -> Option<api.RouteDistinguisher> {
+    .Some(api.RouteDistinguisher { rd: .Some(.TwoOctetAsn(api.RouteDistinguisherTwoOctetASN { admin: 65001u32, assigned: 100u32 })) })
+}
+
+fn tf_family(f: u8) -> api.Family {
+    grpc_family_to_api(.Other(f))
+}
+
+fn tf_esi(kind: u32) -> Option<api.EthernetSegmentIdentifier> {
+    .Some(api.EthernetSegmentIdentifier { r#type: kind, value: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8] })
+}
+
+fn tf_mac(mac: str) -> api.NLRI_Nlri {
+    .EvpnMacadv(api.EVPNMACIPAdvertisementRoute { rd: tf_rd(), esi: tf_esi(0u32), ethernet_tag: 10u32, mac_address: mac.clone(), ip_address: "192.0.2.5", labels: [100u32] })
+}
+
+fn tf_item(op: u32, value: u64) -> api.FlowSpecComponentItem {
+    api.FlowSpecComponentItem { op, value }
+}
+
+fn tf_flow() -> api.NLRI_Nlri {
+    .FlowSpec(api.FlowSpecNLRI { rules: [
+        api.FlowSpecRule { rule: .Some(.IpPrefix(api.FlowSpecIPPrefix { r#type: 1u32, prefix_len: 24u32, prefix: "192.0.2.0" })) },
+        api.FlowSpecRule { rule: .Some(.Component(api.FlowSpecComponent { r#type: 3u32, items: [tf_item(1u32, 6u64)] })) },
+        api.FlowSpecRule { rule: .Some(.Component(api.FlowSpecComponent { r#type: 5u32, items: [tf_item(3u32, 1000u64), tf_item(0x45u32, 2000u64)] })) },
+    ] })
+}
+
+fn tf_node(asn: u32) -> Option<api.LsNodeDescriptor> {
+    .Some(api.LsNodeDescriptor { asn, bgp_ls_id: 1u32, igp_router_id: "0000.0000.0001" })
+}
+
+fn tf_ls(kind: api.LsNLRIType, body: api.LsAddrPrefix_LsNLRI_Nlri) -> api.NLRI_Nlri {
+    .LsAddrPrefix(api.LsAddrPrefix { r#type: kind, nlri: .Some(api.LsAddrPrefix_LsNLRI { nlri: .Some(body.clone()) }), protocol_id: .IsisL2, identifier: 7u64 })
+}
+
+/// One sample per route type.
+fn tf_samples() -> Vec<(u8, api.NLRI_Nlri)> {
+    [
+        (FAM_VPNV4, .LabeledVpnIpPrefix(api.LabeledVPNIPAddressPrefix { labels: [100u32], rd: tf_rd(), prefix_len: 24u32, prefix: "10.1.2.0" })),
+        (FAM_VPNV6, .LabeledVpnIpPrefix(api.LabeledVPNIPAddressPrefix { labels: [100u32], rd: tf_rd(), prefix_len: 48u32, prefix: "2001:db8:1::" })),
+        (FAM_EVPN, .EvpnEthernetAd(api.EVPNEthernetAutoDiscoveryRoute { rd: tf_rd(), esi: tf_esi(0u32), ethernet_tag: 5u32, label: 200u32 })),
+        (FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:ff")),
+        (FAM_EVPN, .EvpnMulticast(api.EVPNInclusiveMulticastEthernetTagRoute { rd: tf_rd(), ethernet_tag: 10u32, ip_address: "10.0.0.1" })),
+        (FAM_EVPN, .EvpnEthernetSegment(api.EVPNEthernetSegmentRoute { rd: tf_rd(), esi: tf_esi(3u32), ip_address: "10.0.0.1" })),
+        (FAM_EVPN, .EvpnIpPrefix(api.EVPNIPPrefixRoute { rd: tf_rd(), ethernet_tag: 10u32, ip_prefix: "10.9.0.0", ip_prefix_len: 16u32, gw_address: "10.0.0.7", label: 300u32 })),
+        (FAM_FLOWSPEC4, tf_flow()),
+        (FAM_BGPLS, tf_ls(.Node, .Node(api.LsNodeNLRI { local_node: tf_node(65001u32) }))),
+        (FAM_BGPLS, tf_ls(.Link, .Link(api.LsLinkNLRI { local_node: tf_node(65001u32), remote_node: tf_node(65002u32), link_descriptor: .Some(api.LsLinkDescriptor { link_local_id: .Some(0u32), link_remote_id: .Some(4u32), interface_addr_ipv4: "10.0.0.1", neighbor_addr_ipv4: "10.0.0.2", multi_topo_ids: [2u32] }) }))),
+        (FAM_BGPLS, tf_ls(.PrefixV4, .PrefixV4(api.LsPrefixV4NLRI { local_node: tf_node(65001u32), prefix_descriptor: .Some(api.LsPrefixDescriptor { ip_reachability: ["10.20.30.0/24"] }) }))),
+        (FAM_BGPLS, tf_ls(.PrefixV6, .PrefixV6(api.LsPrefixV6NLRI { local_node: tf_node(65001u32), prefix_descriptor: .Some(api.LsPrefixDescriptor { ip_reachability: ["2001:db8::/32"] }) }))),
+    ]
+}
+
+fn tf_origin() -> api.Attribute {
+    api.Attribute { attr: .Some(.Origin(api.OriginAttribute {})) }
+}
+
+fn tf_ext(list: Vec<api.ExtendedCommunity_Extcom>) -> api.Attribute {
+    let communities: Vec<api.ExtendedCommunity> = []
+    for x in list { communities.push(api.ExtendedCommunity { extcom: .Some(x.clone()) }) }
+    api.Attribute { attr: .Some(.ExtendedCommunities(api.ExtendedCommunitiesAttribute { communities })) }
+}
+
+fn tf_rt() -> api.ExtendedCommunity_Extcom {
+    .TwoOctetAsSpecific(api.TwoOctetAsSpecificExtended { is_transitive: true, sub_type: 2u32, asn: 65001u32, local_admin: 100u32 })
+}
+
+fn tf_path(f: u8, n: api.NLRI_Nlri) -> api.Path {
+    let nlri: api.NLRI = api.NLRI { nlri: .Some(n.clone()) }
+    let next_hops: Vec<str> = if family_is_flowspec(f) { [] } else { ["10.0.0.9"] }
+    let pattrs: Vec<api.Attribute> = [tf_origin(), api.Attribute { attr: .Some(.MpReach(api.MpReachNLRIAttribute { family: .Some(tf_family(f)), next_hops, nlris: [nlri.clone()] })) }, tf_ext([tf_rt()])]
+    api.Path { family: .Some(tf_family(f)), nlri: .Some(nlri), pattrs }
+}
+
+fn tf_list(f: u8) -> api.ListPathRequest {
+    api.ListPathRequest { table_type: .Global, family: .Some(tf_family(f)) }
+}
+
+fn tf_add(mut c: TgClient, p: api.Path) -> str needs { std.sys.Random } fails { grpc.Status, http.H2Error } {
+    tg_code(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { table_type: .Global, path: .Some(p.clone()) }))?
+}
+
+test "gRPC families: every NLRI type survives a round trip, typed and binary" {
+    for s in tf_samples() {
+        let (f, n): (u8, api.NLRI_Nlri) = s
+        let wire: FamilyNlri = grpc_family_nlri_from_api(n, f)?
+        let (typed, whole): (Option<api.NLRI>, bool) = grpc_family_nlri_to_api(wire)
+        assert whole
+        let .Some(t) = typed else { fail grpc.Status.internal("unexpected value") }
+        let .Some(back) = t.nlri else { fail grpc.Status.internal("unexpected value") }
+        assert grpc_family_nlri_from_api(back, f)? == wire
+        assert grpc_family_nlri_from_binary(wire.raw, f, false, false)? == wire
+        // The key alone rebuilds an NLRI for the same route.
+        assert grpc_nlri_from_key(wire.table_key()).table_key() == wire.table_key()
+    }
+}
+
+test "gRPC families: malformed and mismatched NLRI are refused" {
+    for s in tf_samples() {
+        let (f, n): (u8, api.NLRI_Nlri) = s
+        for other in [FAM_VPNV4, FAM_EVPN, FAM_FLOWSPEC4, FAM_BGPLS] {
+            if other != f && !(f == FAM_VPNV6 && other == FAM_VPNV4) {
+                assert (try grpc_family_nlri_from_api(n, other)) is .Err(e) && e.code is .InvalidArgument
+            }
+        }
+        // Cut short, or followed by more.
+        let raw: Vec<u8> = grpc_family_nlri_from_api(n, f)?.raw
+        let cut: Vec<u8> = raw.view_of()[0u64..raw.len() - 1u64].to_vec()
+        assert (try grpc_family_nlri_from_binary(cut, f, false, false)) is .Err(_)
+        raw.push(0u8)
+        assert (try grpc_family_nlri_from_binary(raw, f, false, false)) is .Err(_)
+    }
+    let vpn6: api.NLRI_Nlri = .LabeledVpnIpPrefix(api.LabeledVPNIPAddressPrefix { labels: [1u32], rd: tf_rd(), prefix_len: 48u32, prefix: "2001:db8::" })
+    assert (try grpc_family_nlri_from_api(vpn6, FAM_VPNV4)) is .Err(_)
+    assert (try grpc_family_nlri_from_api(tf_mac("not-a-mac"), FAM_EVPN)) is .Err(_)
+    assert (try grpc_family_nlri_from_api(.LabeledVpnIpPrefix(api.LabeledVPNIPAddressPrefix { labels: [1u32], prefix_len: 24u32, prefix: "10.0.0.0" }), FAM_VPNV4)) is .Err(_)
+    // A unicast NLRI in an EVPN path, and the reverse.
+    assert tc_code(tf_path(FAM_EVPN, .Prefix(api.IPAddressPrefix { prefix: "10.0.0.0", prefix_len: 8u32 }))) is .InvalidArgument
+    let p: api.Path = tf_path(FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:ff"))
+    p.family = .Some(api.Family { afi: .Ip, safi: .Unicast })
+    assert tc_code(p) is .InvalidArgument
+    // No label, and no next hop.
+    assert tc_code(tf_path(FAM_VPNV4, .LabeledVpnIpPrefix(api.LabeledVPNIPAddressPrefix { rd: tf_rd(), prefix_len: 24u32, prefix: "10.0.0.0" }))) is .InvalidArgument
+    let q: api.Path = tf_path(FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:ff"))
+    q.pattrs = [tf_origin()]
+    assert tc_code(q) is .InvalidArgument
+}
+
+test "gRPC families: extended communities and attributes survive a round trip" {
+    let list: Vec<api.ExtendedCommunity_Extcom> = [
+        tf_rt(),
+        .TrafficRate(api.TrafficRateExtended { asn: 65001u32, rate: 1000.0 }),
+        .TrafficAction(api.TrafficActionExtended { terminal: true, sample: true }),
+        .RedirectTwoOctetAsSpecific(api.RedirectTwoOctetAsSpecificExtended { asn: 65001u32, local_admin: 9u32 }),
+        .FlowSpecRedirectToIpv4(api.FlowSpecRedirectToIPv4Extended { address: "10.0.0.4", r#copy: true }),
+        .Encap(api.EncapExtended { tunnel_type: 8u32 }),
+        .DefaultGateway(api.DefaultGatewayExtended {}),
+        .EsiLabel(api.ESILabelExtended { is_single_active: true, label: 77u32 }),
+        .EsImport(api.ESImportRouteTarget { es_import: "aa:bb:cc:dd:ee:ff" }),
+        .MacMobility(api.MacMobilityExtended { is_sticky: true, sequence_num: 3u32 }),
+        .RouterMac(api.RouterMacExtended { mac: "aa:bb:cc:dd:ee:01" }),
+        .LinkBandwidth(api.LinkBandwidthExtended { asn: 65001u32, bandwidth: 125000.0 }),
+        .Etree(api.ETreeExtended { is_leaf: true, label: 5u32 }),
+        .ArpNd(api.ArpNdExtended { is_router: true, is_proxy: true }),
+        .MulticastFlags(api.MulticastFlagsExtended { is_mld_proxy: true }),
+    ]
+    for x in list {
+        let c: ExtCommunity = grpc_ext_community_from_api(api.ExtendedCommunity { extcom: .Some(x.clone()) })?
+        assert grpc_ext_community_to_api(c).extcom == .Some(x.clone())
+    }
+
+    let p: api.Path = tf_path(FAM_EVPN, .EvpnMulticast(api.EVPNInclusiveMulticastEthernetTagRoute { rd: tf_rd(), ethernet_tag: 10u32, ip_address: "10.0.0.1" }))
+    let extra: Vec<api.Attribute_Attr> = [
+        .PmsiTunnel(api.PmsiTunnelAttribute { r#type: 6u32, label: 100u32, id: [10u8, 0u8, 0u8, 1u8] }),
+        .Unknown(api.UnknownAttribute { flags: 0xC0u32, r#type: 40u32, value: [1u8, 0u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] }),
+        .Aggregator(api.AggregatorAttribute { asn: 4_200_000_001u32, address: "10.0.0.3" }),
+        .AtomicAggregate(api.AtomicAggregateAttribute {}),
+    ]
+    for x in extra { p.pattrs.push(api.Attribute { attr: .Some(x.clone()) }) }
+    let r: GrpcLocalRoute = grpc_local_route_from_api(.Some(p.clone()), false)?
+    let shown: Vec<api.Attribute> = grpc_attrs_to_api(r.attrs, r.nlri)
+    for x in extra {
+        assert shown.contains(api.Attribute { attr: .Some(x.clone()) })
+    }
+    // The same attributes in wire form are the same route.
+    let b: api.Path = api.Path { family: p.family.clone(), nlri_binary: grpc_nlri_to_binary(r.nlri), pattrs_binary: grpc_attrs_to_binary(r.attrs, r.nlri) }
+    let again: GrpcLocalRoute = grpc_local_route_from_api(.Some(b), false)?
+    assert again.nlri == r.nlri
+    assert grpc_attrs_to_binary(again.attrs, again.nlri) == grpc_attrs_to_binary(r.attrs, r.nlri)
+
+    // A repeated attribute, one that has its own message, and BGP-LS data on another family.
+    p.pattrs.push(api.Attribute { attr: .Some(.AtomicAggregate(api.AtomicAggregateAttribute {})) })
+    assert tc_code(p) is .InvalidArgument
+    for bad in [
+        api.UnknownAttribute { flags: 0x40u32, r#type: 1u32, value: [0u8] },
+        api.UnknownAttribute { flags: 0x80u32, r#type: 29u32, value: [] },
+        api.UnknownAttribute { flags: 0xC0u32, r#type: 300u32, value: [] },
+    ] {
+        let q: api.Path = tf_path(FAM_VPNV4, .LabeledVpnIpPrefix(api.LabeledVPNIPAddressPrefix { labels: [100u32], rd: tf_rd(), prefix_len: 24u32, prefix: "10.1.2.0" }))
+        q.pattrs.push(api.Attribute { attr: .Some(.Unknown(bad.clone())) })
+        assert tc_code(q) is .InvalidArgument
+    }
+}
+
+test "gRPC paths: binary unicast routes, and what they may not contain" {
+    let v4: Option<api.Family> = .Some(api.Family { afi: .Ip, safi: .Unicast })
+    let r: GrpcLocalRoute = grpc_local_route_from_api(.Some(tg_v4_path("192.0.2.0", 24u32, "10.0.0.9")), false)?
+    let good: api.Path = api.Path { family: v4.clone(), nlri_binary: [24u8, 192u8, 0u8, 2u8], pattrs_binary: grpc_attrs_to_binary(r.attrs, r.nlri) }
+    assert grpc_local_route_from_api(.Some(good.clone()), false)? == r
+    // The binary NLRI wins over the typed one.
+    good.nlri = .Some(tc_nlri("198.51.100.0", 24u32))
+    assert grpc_local_route_from_api(.Some(good.clone()), false)?.nlri == r.nlri
+    let bad: api.Path = good.clone()
+    bad.nlri_binary = [24u8, 192u8]
+    assert tc_code(bad) is .InvalidArgument
+    bad = good.clone()
+    bad.nlri_binary = [33u8, 192u8, 0u8, 2u8, 0u8, 0u8]
+    assert tc_code(bad) is .InvalidArgument
+    bad = good.clone()
+    bad.pattrs_binary = [[0x40u8, 1u8, 5u8, 0u8]]
+    assert tc_code(bad) is .InvalidArgument
+    // LOCAL_PREF is fine; an attribute the unicast table cannot hold is not dropped.
+    bad = good.clone()
+    bad.pattrs_binary.push([0xC0u8, 99u8, 1u8, 1u8])
+    assert tc_code(bad) is .Unimplemented
+}
+
+test "gRPC families: add, list, filter, count and delete" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        for s in tf_samples() {
+            let (f, n): (u8, api.NLRI_Nlri) = s
+            let p: api.Path = tf_path(f, n)
+            if n is .EvpnMulticast(_) {
+                // The PMSI Tunnel attribute is mandatory here (RFC 7432 section 11.2).
+                assert tf_add(mut c, p)? == "3"
+                p.pattrs.push(api.Attribute { attr: .Some(.PmsiTunnel(api.PmsiTunnelAttribute { r#type: 6u32, label: 100u32, id: [10u8, 0u8, 0u8, 1u8] })) })
+            }
+            assert tf_add(mut c, p)? == "0"
+        }
+        let want: Vec<(u8, u64)> = [(FAM_VPNV4, 1u64), (FAM_VPNV6, 1u64), (FAM_EVPN, 5u64), (FAM_FLOWSPEC4, 1u64), (FAM_FLOWSPEC6, 0u64), (FAM_BGPLS, 4u64)]
+        for w in want {
+            let (f, count): (u8, u64) = w
+            let got: Vec<api.Destination> = tg_list_paths(mut c, tf_list(f))?
+            assert got.len() == count
+            for g in got {
+                assert g.paths.len() == 1u64 && g.paths[0u64].best && g.paths[0u64].nlri is .Some(_)
+                assert g.paths[0u64].family == .Some(tf_family(f)) && !g.prefix.is_empty()
+            }
+            let t: Vec<Vec<u8>> = tg_ok(mut c, .GetTable, api.GetTableRequest.encode(api.GetTableRequest { table_type: .Global, family: .Some(tf_family(f)) }))?
+            assert api.GetTableResponse.decode(t[0u64].view_of(), TG_LIMITS.clone())?.num_path == count
+        }
+
+        // Binary output on request, alone or as well.
+        let req: api.ListPathRequest = tf_list(FAM_FLOWSPEC4)
+        req.enable_only_binary = true
+        let only: Vec<api.Destination> = tg_list_paths(mut c, req)?
+        assert only[0u64].paths[0u64].nlri is .None && only[0u64].paths[0u64].pattrs.is_empty()
+        assert only[0u64].paths[0u64].nlri_binary == grpc_family_nlri_from_api(tf_flow(), FAM_FLOWSPEC4)?.raw
+        assert !only[0u64].paths[0u64].pattrs_binary.is_empty()
+
+        // Filters.
+        let vpn: api.ListPathRequest = tf_list(FAM_VPNV4)
+        for q in [("10.0.0.0/8", "", api.TableLookupPrefix_Type.Longer, 1u64), ("10.1.2.0/24", "65001:100", .Exact, 1u64), ("10.1.2.0/24", "65001:101", .Exact, 0u64), ("10.1.2.0/25", "", .Shorter, 1u64), ("10.1.0.0/16", "", .Exact, 0u64)] {
+            let (prefix, rd, kind, count): (str, str, api.TableLookupPrefix_Type, u64) = q
+            vpn.prefixes = [api.TableLookupPrefix { prefix: prefix.clone(), r#type: kind, rd: rd.clone() }]
+            assert tg_list_paths(mut c, vpn)?.len() == count
+        }
+        let evpn: api.ListPathRequest = tf_list(FAM_EVPN)
+        evpn.prefixes = [api.TableLookupPrefix { prefix: "macadv" }, api.TableLookupPrefix { prefix: "prefix" }]
+        assert tg_list_paths(mut c, evpn)?.len() == 2u64
+        evpn.prefixes = [api.TableLookupPrefix { prefix: "10.0.0.0/8" }]
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(evpn))? == "3"
+        let ls: api.ListPathRequest = tf_list(FAM_BGPLS)
+        ls.prefixes = [api.TableLookupPrefix { prefix: "10.0.0.0/8" }]
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(ls))? == "3"
+
+        // By path; again is no error; then one family; then everything.
+        for _ in 0u64..2u64 {
+            let del: api.Path = api.Path { family: .Some(tf_family(FAM_EVPN)), nlri: .Some(api.NLRI { nlri: .Some(tf_mac("aa:bb:cc:dd:ee:ff")) }) }
+            assert tg_code(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { table_type: .Global, path: .Some(del) }))? == "0"
+            assert tg_list_paths(mut c, tf_list(FAM_EVPN))?.len() == 4u64
+        }
+        assert tg_code(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { family: .Some(tf_family(FAM_EVPN)) }))? == "0"
+        assert tg_list_paths(mut c, tf_list(FAM_EVPN))?.is_empty()
+        assert tg_list_paths(mut c, tf_list(FAM_BGPLS))?.len() == 4u64
+        assert tg_code(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { path: .Some(tg_v4_path("192.0.2.0", 24u32, "10.0.0.9")) }))? == "0"
+        assert tg_code(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { table_type: .Global }))? == "0"
+        assert std.sync.Shared.with_mutex(c.store, { d => d.fam_rib.is_empty() && d.rib.prefix_count() == 0u64 })
+    }
+}
+
+test "gRPC families: a uuid deletes its own route only" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        let added: Vec<Vec<u8>> = tg_ok(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { path: .Some(tf_path(FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:01"))) }))?
+        assert tf_add(mut c, tf_path(FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:02")))? == "0"
+        let uuid: Vec<u8> = api.AddPathResponse.decode(added[0u64].view_of(), TG_LIMITS.clone())?.uuid
+        assert tg_code(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { uuid: uuid.clone() }))? == "0"
+        assert tg_list_paths(mut c, tf_list(FAM_EVPN))?.len() == 1u64
+        assert tg_code(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { uuid }))? == "5"
+    }
+}
+
+test "gRPC EVPN: the next MAC mobility sequence number (RFC 7432 section 15)" {
+    let rt: ExtCommunity = ExtCommunity { raw: 0x0002_FDE9_0000_0064u64 }
+    let seq: ExtCommunity = ExtCommunity { raw: 0x0600_0000_0000_0003u64 }
+    let mac: Vec<u8> = [1u8]
+    let zero: Vec<u8> = [0u8, 0u8]
+    let seg: Vec<u8> = [0u8, 7u8]
+    assert grpc_next_mac_sequence(mac, zero, [rt], []) == -1i64
+    // The first move: a route without the community counts as 0.
+    assert grpc_next_mac_sequence(mac, zero, [rt], [GrpcMacSeen { mac: mac.clone(), is_local: false, esi: zero.clone(), communities: [rt] }]) == 1i64
+    assert grpc_next_mac_sequence(mac, zero, [rt], [GrpcMacSeen { mac: mac.clone(), is_local: false, esi: zero.clone(), communities: [rt, seq] }]) == 4i64
+    // Another route target, our own route, and another router on the same segment are no move.
+    assert grpc_next_mac_sequence(mac, zero, [], [GrpcMacSeen { mac: mac.clone(), is_local: false, esi: zero.clone(), communities: [rt, seq] }]) == -1i64
+    assert grpc_next_mac_sequence(mac, zero, [rt], [GrpcMacSeen { mac: mac.clone(), is_local: true, esi: zero.clone(), communities: [rt] }]) == -1i64
+    assert grpc_next_mac_sequence(mac, seg, [rt], [GrpcMacSeen { mac: mac.clone(), is_local: false, esi: seg.clone(), communities: [rt] }]) == -1i64
+    assert grpc_next_mac_sequence(mac, seg, [rt], [GrpcMacSeen { mac: mac.clone(), is_local: false, esi: seg.clone(), communities: [rt, seq] }]) == 3i64
+    assert grpc_next_mac_sequence(mac, seg, [rt], [GrpcMacSeen { mac: mac.clone(), is_local: false, esi: zero, communities: [rt] }]) == 1i64
+}
+
+test "gRPC EVPN: ES-Import and MAC mobility are completed" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        let seg: api.NLRI_Nlri = .EvpnEthernetSegment(api.EVPNEthernetSegmentRoute { rd: tf_rd(), esi: tf_esi(3u32), ip_address: "10.0.0.1" })
+        assert tf_add(mut c, tf_path(FAM_EVPN, seg))? == "0"
+        let shown: Vec<api.Destination> = tg_list_paths(mut c, tf_list(FAM_EVPN))?
+        let import_rt: api.ExtendedCommunity = api.ExtendedCommunity { extcom: .Some(.EsImport(api.ESImportRouteTarget { es_import: "01:02:03:04:05:06" })) }
+        let found: bool = false
+        for a in shown[0u64].paths[0u64].pattrs {
+            if a.attr is .Some(.ExtendedCommunities(x)) && x.communities.contains(import_rt) { found = true }
+        }
+        assert found
+
+        // Another router advertises the MAC with sequence number 4.
+        let r: GrpcLocalRoute = grpc_local_route_from_api(.Some(tf_path(FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:ff"))), false)?
+        let .Other(n) = r.nlri else { fail grpc.Status.internal("unexpected value") }
+        std.sync.Shared.with_mutex(c.store, { mut d =>
+            // On another Ethernet segment.
+            let there: FamilyNlri = n.clone()
+            there.raw[19u64] = 0xEEu8
+            let p: FamilyPath = grpc_family_path(there, r.attrs, 0x0A00_0001u32, 1u64)
+            p.peer_ip = 0x0A00_0002u32
+            p.is_local = false
+            p.ext_communities.push(ExtCommunity { raw: 0x0600_0000_0000_0004u64 })
+            let _ = d.fam_rib.insert_path(p)
+        })
+        let low: api.Path = tf_path(FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:ff"))
+        low.pattrs[2u64] = tf_ext([tf_rt(), .MacMobility(api.MacMobilityExtended { sequence_num: 2u32 })])
+        assert tf_add(mut c, low)? == "3"
+        assert tf_add(mut c, tf_path(FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:ff")))? == "0"
+        let key: Vec<u8> = n.table_key()
+        let own: Option<FamilyPath> = std.sync.Shared.with_mutex(c.store, { d => d.fam_rib.path_of_peer(key, 0u32) })
+        assert own is .Some(p) && p.ext_communities.contains(ExtCommunity { raw: 0x0600_0000_0000_0005u64 })
+    }
+}
+
+fn tf_peer_of(mut c: TgClient, addr: str) -> (api.Peer, Vec<u8>) needs { std.sys.Random } fails { grpc.Status, http.H2Error, proto.Error } {
+    let one: Vec<Vec<u8>> = tg_ok(mut c, .ListPeer, api.ListPeerRequest.encode(api.ListPeerRequest { address: addr.clone(), enable_advertised: true }))?
+    (api.ListPeerResponse.decode(one[0u64].view_of(), TG_LIMITS.clone())?.peer ?? (api.Peer {}), one[0u64].clone())
+}
+
+fn tf_holds(hay: Vec<u8>, needle: str) -> bool {
+    let want: [u8] = needle
+    let at: u64 = 0u64
+    while at + want.len() <= hay.len() {
+        if hay.view_of()[at..at + want.len()] == want { return true }
+        at += 1u64
+    }
+    false
+}
+
+test "gRPC peers: UpdatePeer keeps the password, families and daemon-only settings" {
+    provide { std.sys.Host } {
+        let secret: str = "tcp-md5-secret"
+        let key: u32 = parse_ipv4("10.0.0.2")?
+        let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+        assert d.add_peer_with_retry(PeerConfig {
+            peer_ip: key,
+            peer_port: 179u16,
+            remote_as: 65002u32,
+            hold_time: 90u16,
+            passive: false,
+            description: "",
+            rr_client: false,
+            max_prefixes: 77u64,
+            families: family_bit(FAM_EVPN) | family_bit(FAM_FLOWSPEC4),
+            flowspec_validate: false,
+            prefix_sid: true,
+            next_hop: .Unchanged,
+            auth: PeerSecret.new(secret),
+        }, 5_000u64)
+        let c: TgClient = tg_open(move d, ApiAuth.open())
+        defer tg_close(move c)
+        let before: PeerConfig = std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.clone() })
+        let (peer, raw): (api.Peer, Vec<u8>) = tf_peer_of(mut c, "10.0.0.2")?
+        assert tf_holds(raw, "10.0.0.2") && !tf_holds(raw, secret)
+        assert !std.text.show(peer).contains(secret)
+        assert peer.conf is .Some(cf) && cf.auth_password.is_empty()
+        assert peer.afi_safis.len() == 4u64
+
+        // List, edit, update.
+        let conf: api.PeerConf = peer.conf ?? (api.PeerConf {})
+        conf.description = "edited"
+        peer.conf = .Some(conf.clone())
+        let _ = tg_ok(mut c, .UpdatePeer, api.UpdatePeerRequest.encode(api.UpdatePeerRequest { peer: .Some(peer.clone()) }))?
+        before.description = "edited"
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.clone() }) == before
+
+        // Without a family list the families stay too.
+        peer.afi_safis = []
+        let _ = tg_ok(mut c, .UpdatePeer, api.UpdatePeerRequest.encode(api.UpdatePeerRequest { peer: .Some(peer.clone()) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.clone() }) == before
+
+        // Naming both unicast families alone clears the others; the password still stays.
+        peer.afi_safis = [
+            api.AfiSafi { config: .Some(api.AfiSafiConfig { family: .Some(api.Family { afi: .Ip, safi: .Unicast }) }) },
+            api.AfiSafi { config: .Some(api.AfiSafiConfig { family: .Some(api.Family { afi: .Ip6, safi: .Unicast }) }) },
+        ]
+        let _ = tg_ok(mut c, .UpdatePeer, api.UpdatePeerRequest.encode(api.UpdatePeerRequest { peer: .Some(peer.clone()) }))?
+        let after: PeerConfig = std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.clone() })
+        assert after.families == 0u16 && after.auth == PeerSecret.new(secret) && after.max_prefixes == 77u64
+
+        // A new password goes through the setter, which bumps the listener's key revision.
+        let rev: u64 = std.sync.Shared.with_mutex(c.store, { d => d.md5_revision })
+        conf.auth_password = "another-secret"
+        peer.conf = .Some(conf)
+        let r: TgReply = tg_call(mut c, .UpdatePeer, api.UpdatePeerRequest.encode(api.UpdatePeerRequest { peer: .Some(peer) }))?
+        assert !r.message.contains("another-secret")
+        if tcp_md5_supported() {
+            assert r.code == "0"
+            assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.auth.clone() }) == PeerSecret.new("another-secret")
+            assert std.sync.Shared.with_mutex(c.store, { d => d.md5_revision }) > rev
+        } else {
+            assert r.code == "12"
+            assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.auth.clone() }) == PeerSecret.new(secret)
+        }
+    }
+}
+
+test "gRPC peers: families and TTL settings" {
+    let rid: u32 = parse_ipv4("10.0.0.1")?
+    let peer: api.Peer = tg_peer("10.0.0.2", 65002u32)
+    let one: api.AfiSafi = api.AfiSafi { config: .Some(api.AfiSafiConfig { family: .Some(tf_family(FAM_EVPN)) }) }
+    peer.afi_safis = [one.clone()]
+    assert grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)?.cfg.families == family_bit(FAM_EVPN)
+    peer.afi_safis = [one.clone(), one.clone()]
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(e) && e.code is .InvalidArgument
+    one.add_paths = .Some(api.AddPaths { config: .Some(api.AddPathsConfig { receive: true }) })
+    peer.afi_safis = [one]
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(f) && f.code is .Unimplemented
+    peer.afi_safis = [api.AfiSafi { config: .Some(api.AfiSafiConfig { family: .Some(api.Family { afi: .Ip, safi: .Unicast }) }) }]
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(g) && g.code is .Unimplemented
+
+    peer.afi_safis = []
+    peer.ebgp_multihop = .Some(api.EbgpMultihop { enabled: true })
+    assert grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)?.cfg.multihop_ttl == 255u8
+    peer.ebgp_multihop = .Some(api.EbgpMultihop { enabled: true, multihop_ttl: 5u32 })
+    assert grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)?.cfg.multihop_ttl == 5u8
+    peer.ttl_security = .Some(api.TtlSecurity { enabled: true })
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(h) && h.code is .InvalidArgument
+    peer.ttl_security = .None
+    peer.ebgp_multihop = .Some(api.EbgpMultihop { enabled: true, multihop_ttl: 256u32 })
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(i) && i.code is .InvalidArgument
+    peer.ebgp_multihop = .Some(api.EbgpMultihop { multihop_ttl: 9u32 })
+    peer.ttl_security = .Some(api.TtlSecurity { enabled: true })
+    match (try grpc_peer_from_api(.Some(peer), 65001u32, rid, .None)) {
+        .Ok(s) => assert s.cfg.ttl_security == 255u8 && s.cfg.multihop_ttl == 0u8,
+        .Err(j) => assert j.code is .Unimplemented && !(std.os.target() is .Linux),
+    }
+}
+
+test "gRPC peers: an empty address means every neighbor; shutdown does not disable" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        for a in ["10.0.0.2", "10.0.0.3"] {
+            let _ = tg_ok(mut c, .AddPeer, api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(tg_peer(a, 65002u32)) }))?
+        }
+        let _ = tg_ok(mut c, .ShutdownPeer, [])?
+        assert std.sync.Shared.with_mutex(c.store, { d => !d.peers[0u64].config.admin_down && d.peers[0u64].next_connect_ms == c.now_ms + 120_000u64 })
+        let _ = tg_ok(mut c, .DisablePeer, [])?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.admin_down && d.peers[1u64].config.admin_down })
+        let _ = tg_ok(mut c, .EnablePeer, [])?
+        assert std.sync.Shared.with_mutex(c.store, { d => !d.peers[0u64].config.admin_down && !d.peers[1u64].config.admin_down })
+        assert tg_code(mut c, .DeletePeer, [])? == "3"
+    }
+}
+
+test "gRPC watch: best routes, received routes and End-of-RIB of the new families" {
+    provide { std.sys.Host } {
+        let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+        d.watch.update_subs = 1u32
+        d.watch.best_subs = 1u32
+        let r: GrpcLocalRoute = grpc_local_route_from_api(.Some(tf_path(FAM_EVPN, tf_mac("aa:bb:cc:dd:ee:ff"))), false)?
+        assert d.grpc_add_route(r, .None, 1u64) is .Ok(_)
+        let .Other(n) = r.nlri else { fail grpc.Status.internal("unexpected value") }
+        let ip: u32 = parse_ipv4("10.0.0.2")?
+        d.watch.note_update(ip, ip, false, 1u64, UpdateMessage { withdrawn: [], attrs: [.Origin(.Igp), .MpReachFamily { family: FAM_EVPN, next_hop: [10u8, 0u8, 0u8, 9u8], nlri: [n.clone()] }], nlri: [] })
+        d.watch.note_update(ip, ip, false, 1u64, UpdateMessage.eor_family(FAM_EVPN))
+        d.watch.note_update(ip, ip, false, 1u64, UpdateMessage.eor_v4())
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+        defer std.sync.Shared.release_mutex<DaemonState>(move store)
+        let backlog: GrpcWatchBacklog = GrpcWatchBacklog {}
+        let one: GrpcWatchRound = grpc_watch_round(store, mut backlog, 2u64, 0i64)
+        assert one.best.len() == 1u64 && one.best[0u64].nlri == r.nlri && !one.best[0u64].withdrawn
+        assert one.pre.len() == 1u64 && one.pre[0u64].nlri == r.nlri && one.pre[0u64].attrs.next_hop_v4 == .Some(0x0A00_0009u32)
+        assert one.eor.len() == 2u64 && one.eor[0u64].nlri.family() == .Other(FAM_EVPN) && one.eor[1u64].nlri.family() is .V4
+
+        // An End-of-RIB event names the family and has no route.
+        let w: GrpcWatch = GrpcWatch { filters: [GrpcWatchFilter { kind: .Eor, peer: "" }] }
+        w.offer(one)?
+        let .Some(msg) = w.pop() else { fail grpc.Status.internal("unexpected value") }
+        assert api.WatchEventResponse.decode(msg.view_of(), TG_LIMITS.clone())?.event is .Some(.Table(t)) && t.paths.len() == 2u64 && t.timestamp is .Some(_)
+            && t.paths[0u64].nlri is .None && t.paths[0u64].nlri_binary.is_empty() && t.paths[0u64].family == .Some(tf_family(FAM_EVPN))
+
+        std.sync.Shared.with_mutex(store, { mut d2 =>
+            let _ = d2.grpc_delete_route(r.nlri)
+        })
+        let two: GrpcWatchRound = grpc_watch_round(store, mut backlog, 3u64, 0i64)
+        let .Other(gone) = two.best[0u64].nlri else { fail grpc.Status.internal("unexpected value") }
+        assert two.best.len() == 1u64 && two.best[0u64].withdrawn && gone.table_key() == n.table_key()
+    }
+}
+
+test "gRPC policy: a statement for several families matches exactly those" {
+    let fams: Vec<api.Family> = [api.Family { afi: .Ip, safi: .Unicast }, api.Family { afi: .Ip6, safi: .Unicast }]
+    let t: GrpcPolicyTxn = GrpcPolicyTxn { cat: ApiPolicyCatalog {}, eng: PolicyEngine.new() }
+    let out: Vec<PolicyStatement> = t.compile_statement(api.Statement { name: "s", conditions: .Some(api.Conditions { afi_safi_in: fams.clone() }) })?
+    assert out.len() == 2u64
+    assert out[0u64].conditions == [.Family(AFI_IPV4)] && out[1u64].conditions == [.Family(AFI_IPV6)]
+    fams = [tf_family(FAM_EVPN)]
+    let one: Vec<PolicyStatement> = t.compile_statement(api.Statement { name: "s", conditions: .Some(api.Conditions { afi_safi_in: fams }) })?
+    assert one.len() == 1u64 && one[0u64].conditions == [.Family(family_policy_code(FAM_EVPN))]
+}

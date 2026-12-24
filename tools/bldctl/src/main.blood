@@ -1,13 +1,41 @@
 /// Standalone entrypoint for the `bldctl` CLI client.
 namespace bldctl
 
+/// API token from `BLDCTL_TOKEN`, or from the file named by `BLDCTL_TOKEN_FILE`. There is no command
+/// line flag for it, because other users of the machine can read process arguments.
+fn load_token() -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLDCTL_TOKEN") is .Some(token) {
+        return .Ok(if token.is_empty() { .None } else { .Some(token) })
+    }
+    let .Some(path) = std.sys.Env.var("BLDCTL_TOKEN_FILE") else {
+        return .Ok(.None)
+    }
+    match bloodybgp.read_token_file(path) {
+        .Ok(token) => .Ok(.Some(token)),
+        .Err(msg) => .Err(msg),
+    }
+}
+
 pub fn main() -> u8 {
-    let client_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+    // `http.ClientFetch` cannot connect to IPv6 addresses.
+    let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig {
         allow_http: true,
         allow_private_ips: true,
     }
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(client_cfg) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_cfg) } {
         let default_addr: str = std.sys.Env.var("BLDCTL_ADDR") ?? "http://127.0.0.1:8080"
-        bloodybgp.run_bldctl(std.os.args(), default_addr)
+        let token: Option<str> = match load_token() {
+            .Ok(t) => t,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bldctl: $msg")
+                return 2u8
+            },
+        }
+        match token {
+            .Some(t) => provide { http.Client.Bearer(t.clone()) } {
+                bloodybgp.run_bldctl(std.os.args(), default_addr)
+            },
+            .None => bloodybgp.run_bldctl(std.os.args(), default_addr),
+        }
     }
 }

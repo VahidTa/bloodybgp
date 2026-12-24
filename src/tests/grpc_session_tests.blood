@@ -1,0 +1,631 @@
+/// gRPC API tests over an in-memory HTTP/2 connection: authentication, routing and every RPC family.
+namespace bloodybgp
+
+const TG_TOKEN: str = "correct-horse-battery-staple"
+
+struct TgClient {
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    auth: ApiAuth,
+    usage: GrpcUsage,
+    server: GrpcSession,
+    h2: http.H2Conn,
+    out: std.bytes.Bytes,
+    now_ms: u64,
+}
+
+@derive(Eq, Show)
+struct TgReply {
+    ended: bool = false,
+    code: str = "",
+    message: str = "",
+    msgs: Vec<Vec<u8>> = [],
+}
+
+fn tg_open(move d: DaemonState, auth: ApiAuth) -> TgClient {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([7u8; 16])
+    let h2: http.H2Conn = http.H2Conn.open_with_key(.Client, http.H2Config.streaming(), key, mut out)
+    TgClient {
+        store: std.sync.Shared.new_mutex<DaemonState>(move d),
+        auth,
+        usage: GrpcUsage {},
+        server: GrpcSession.new(key, 1_000u64),
+        h2,
+        out,
+        now_ms: 1_000u64,
+    }
+}
+
+fn tg_close(move c: TgClient) {
+    let TgClient { store, usage, server, .. } = c
+    server.shutdown(store, mut usage)
+    assert usage == (GrpcUsage {})
+    std.sync.Shared.release_mutex<DaemonState>(move store)
+}
+
+fn tg_field(fields: Vec<http.H2Field>, name: str) -> str {
+    for f in fields {
+        if (std.text.from_utf8_slice(f.name.view_of()) ?? "") == name {
+            return std.text.from_utf8_slice(f.value.view_of()) ?? ""
+        }
+    }
+    ""
+}
+
+/// Move bytes both ways once and collect what stream `id` received.
+fn tg_exchange(mut c: TgClient, id: u32, mut raw: std.bytes.Bytes, mut r: TgReply, round: Option<GrpcWatchRound>) needs { std.sys.Random } {
+    c.server.receive(c.store, c.auth, mut c.usage, c.out.view_of(), c.now_ms, 1_700_000_000i64)
+    c.out.clear()
+    let _ = c.server.pump(c.store, c.auth, mut c.usage, round, c.now_ms, 1_700_000_000i64)
+    let back: Vec<u8> = c.server.tx.view_of()[0u64..c.server.tx.len()].to_vec()
+    c.server.tx.clear()
+    let at: u64 = 0u64
+    loop {
+        let ev: Option<http.H2StreamEvent> = match move (try c.h2.receive_stream(back.view_of(), mut at, mut c.out)) {
+            .Ok(e) => e,
+            .Err(_) => {
+                r.code = "h2-error"
+                r.ended = true
+                return
+            },
+        }
+        match move ev {
+            .None => if at >= back.len() { break },
+            .Some(e) => match move e {
+                .Headers { stream, headers, end_stream } => if stream == id && end_stream {
+                    r.ended = true
+                    r.code = tg_field(headers, "grpc-status")
+                    r.message = tg_field(headers, "grpc-message")
+                },
+                .Trailers { stream, trailers } => if stream == id {
+                    r.ended = true
+                    r.code = tg_field(trailers, "grpc-status")
+                    r.message = tg_field(trailers, "grpc-message")
+                },
+                .Data { stream, bytes, .. } => {
+                    if stream == id { raw.push_bytes(bytes.view_of()) }
+                    let _ = try c.h2.release_stream_capacity(stream, bytes.len(), mut c.out)
+                },
+                _ => (),
+            },
+        }
+    }
+}
+
+fn tg_unframe(raw: std.bytes.Bytes) -> Vec<Vec<u8>> fails { grpc.Status } {
+    let d: grpc.Deframer = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits {})
+    let msgs: Vec<Vec<u8>> = []
+    d.feed(raw.view_of(), mut msgs)?
+    msgs
+}
+
+/// Open a call; the request metadata carries `authorization` when given.
+fn tg_start(mut c: TgClient, path: str, authorization: Option<str>) -> u32 fails { grpc.Status, http.H2Error } {
+    let md: grpc.Metadata = grpc.Metadata.new()
+    if authorization is .Some(a) { md.append("authorization", a)? }
+    let fields: Vec<http.H2Field> = grpc.request_headers(path, "http", "test", grpc.CallOptions { metadata: md }, 0u64)?
+    c.h2.open_stream(move fields, false, mut c.out)?
+}
+
+fn tg_send(mut c: TgClient, id: u32, msg: Vec<u8>, end: bool) fails { grpc.Status, http.H2Error } {
+    let framed: Vec<u8> = grpc.frame_message(msg.view_of(), .Identity, grpc.EnvelopeLimits {})?
+    c.h2.send_data(id, framed.view_of(), end, mut c.out)?
+}
+
+/// One call with one request message, run to its end.
+fn tg_call(mut c: TgClient, rpc: GrpcRpc, msg: Vec<u8>) -> TgReply needs { std.sys.Random } fails { grpc.Status, http.H2Error } {
+    let id: u32 = tg_start(mut c, rpc.path(), if c.auth.is_required() { .Some("Bearer $TG_TOKEN") } else { .None })?
+    tg_send(mut c, id, msg, true)?
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let r: TgReply = TgReply {}
+    for _ in 0u64..200u64 {
+        tg_exchange(mut c, id, mut raw, mut r, .None)
+        if r.ended { break }
+    }
+    r.msgs = tg_unframe(raw)?
+    r
+}
+
+fn tg_ok(mut c: TgClient, rpc: GrpcRpc, msg: Vec<u8>) -> Vec<Vec<u8>> needs { std.sys.Random } fails { grpc.Status, http.H2Error } {
+    let r: TgReply = tg_call(mut c, rpc, msg)?
+    if r.code != "0" { fail grpc.Status.internal("${std.text.show(rpc)}: ${r.code} ${r.message}") }
+    r.msgs
+}
+
+fn tg_code(mut c: TgClient, rpc: GrpcRpc, msg: Vec<u8>) -> str needs { std.sys.Random } fails { grpc.Status, http.H2Error } {
+    let r: TgReply = tg_call(mut c, rpc, msg)?
+    r.code
+}
+
+const TG_LIMITS: proto.Options = proto.Options { max_message_bytes: 4_194_304u64, max_unknown_bytes: 0u64 }
+
+fn tg_policy(c: TgClient, name: str) -> RoutePolicy {
+    let found: Option<RoutePolicy> = std.sync.Shared.with_mutex(c.store, { d => d.policy.get_policy(name) })
+    found ?? (RoutePolicy { name: "", statements: [] })
+}
+
+fn tg_v4_path(prefix: str, len: u32, nh: str) -> api.Path {
+    api.Path {
+        family: .Some(api.Family { afi: .Ip, safi: .Unicast }),
+        nlri: .Some(api.NLRI { nlri: .Some(.Prefix(api.IPAddressPrefix { prefix: prefix.clone(), prefix_len: len })) }),
+        pattrs: [
+            api.Attribute { attr: .Some(.Origin(api.OriginAttribute { origin: 0u32 })) },
+            api.Attribute { attr: .Some(.NextHop(api.NextHopAttribute { next_hop: nh.clone() })) },
+        ],
+    }
+}
+
+fn tg_v6_path(prefix: str, len: u32, nh: str) -> api.Path {
+    let fam: api.Family = api.Family { afi: .Ip6, safi: .Unicast }
+    let nlri: api.NLRI = api.NLRI { nlri: .Some(.Prefix(api.IPAddressPrefix { prefix: prefix.clone(), prefix_len: len })) }
+    api.Path {
+        family: .Some(fam.clone()),
+        nlri: .Some(nlri.clone()),
+        pattrs: [
+            api.Attribute { attr: .Some(.Origin(api.OriginAttribute { origin: 0u32 })) },
+            api.Attribute { attr: .Some(.MpReach(api.MpReachNLRIAttribute { family: .Some(fam), next_hops: [nh.clone()], nlris: [nlri] })) },
+        ],
+    }
+}
+
+fn tg_peer(addr: str, asn: u32) -> api.Peer {
+    api.Peer { conf: .Some(api.PeerConf { neighbor_address: addr.clone(), peer_asn: asn }) }
+}
+
+fn tg_list_paths(mut c: TgClient, req: api.ListPathRequest) -> Vec<api.Destination> needs { std.sys.Random } fails { grpc.Status, http.H2Error, proto.Error } {
+    let out: Vec<api.Destination> = []
+    for m in tg_ok(mut c, .ListPath, api.ListPathRequest.encode(req))? {
+        let resp: api.ListPathResponse = api.ListPathResponse.decode(m.view_of(), TG_LIMITS.clone())?
+        if resp.destination is .Some(d) { out.push(d.clone()) }
+    }
+    out
+}
+
+test "gRPC auth: unary calls need the right token, and nothing else runs" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, match ApiAuth.with_token(TG_TOKEN) { .Ok(a) => a, .Err(_) => ApiAuth.open() })
+        defer tg_close(move c)
+        assert c.auth.is_required()
+        let req: Vec<u8> = api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(tg_peer("10.0.0.2", 65002u32)) })
+        let bad: Vec<Option<str>> = [.None, .Some("Bearer wrong-token-wrong-token"), .Some(TG_TOKEN), .Some("Basic $TG_TOKEN"), .Some("Bearer"), .Some("Bearer ${TG_TOKEN}x")]
+        for a in bad {
+            let id: u32 = tg_start(mut c, GrpcRpc.AddPeer.path(), a)?
+            tg_send(mut c, id, req, true)?
+            let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            let r: TgReply = TgReply {}
+            tg_exchange(mut c, id, mut raw, mut r, .None)
+            assert r.ended && r.code == "16"
+            assert !r.message.contains(TG_TOKEN)
+            assert raw.len() == 0u64
+        }
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers.len() }) == 0u64
+        assert tg_code(mut c, .AddPeer, req)? == "0"
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers.len() }) == 1u64
+    }
+}
+
+test "gRPC auth: streaming calls are refused before any message is acted on" {
+    provide { std.sys.Host } {
+        let auth: ApiAuth = match ApiAuth.with_token(TG_TOKEN) { .Ok(a) => a, .Err(_) => ApiAuth.open() }
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, auth)
+        defer tg_close(move c)
+        let msg: Vec<u8> = api.AddPathStreamRequest.encode(api.AddPathStreamRequest { table_type: .Global, paths: [tg_v4_path("192.0.2.0", 24u32, "10.0.0.9")] })
+
+        // Client streaming without a token: the status arrives although the request is still open.
+        let id: u32 = tg_start(mut c, GrpcRpc.AddPathStream.path(), .None)?
+        tg_send(mut c, id, msg, false)?
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let r: TgReply = TgReply {}
+        tg_exchange(mut c, id, mut raw, mut r, .None)
+        assert r.ended && r.code == "16"
+        assert std.sync.Shared.with_mutex(c.store, { d => d.rib.prefix_count() }) == 0u64
+
+        // Server streaming with a wrong token: no subscription is made.
+        let watch: Vec<u8> = api.WatchEventRequest.encode(api.WatchEventRequest { peer: .Some(api.WatchEventRequest_Peer {}) })
+        let wid: u32 = tg_start(mut c, GrpcRpc.WatchEvent.path(), .Some("Bearer nope-nope-nope-nope"))?
+        tg_send(mut c, wid, watch, true)?
+        let wr: TgReply = TgReply {}
+        tg_exchange(mut c, wid, mut raw, mut wr, .None)
+        assert wr.ended && wr.code == "16"
+        assert std.sync.Shared.with_mutex(c.store, { d => d.watch.peer_subs }) == 0u32
+
+        // The right token: messages are applied while the stream is open, one after the other.
+        let ok: u32 = tg_start(mut c, GrpcRpc.AddPathStream.path(), .Some("bearer $TG_TOKEN"))?
+        tg_send(mut c, ok, msg, false)?
+        let gr: TgReply = TgReply {}
+        tg_exchange(mut c, ok, mut raw, mut gr, .None)
+        assert !gr.ended
+        assert std.sync.Shared.with_mutex(c.store, { d => d.rib.prefix_count() }) == 1u64
+        let two: Vec<u8> = api.AddPathStreamRequest.encode(api.AddPathStreamRequest { table_type: .Global, paths: [tg_v6_path("2001:db8::", 32u32, "2001:db8::1")] })
+        tg_send(mut c, ok, two, true)?
+        tg_exchange(mut c, ok, mut raw, mut gr, .None)
+        assert gr.ended && gr.code == "0"
+        assert std.sync.Shared.with_mutex(c.store, { d => d.rib.v6_prefix_count() }) == 1u64
+    }
+}
+
+test "gRPC auth: an unauthenticated connection is closed after repeated failures or 10 seconds" {
+    provide { std.sys.Host } {
+        let auth: ApiAuth = match ApiAuth.with_token(TG_TOKEN) { .Ok(a) => a, .Err(_) => ApiAuth.open() }
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, auth)
+        defer tg_close(move c)
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let r: TgReply = TgReply {}
+        tg_exchange(mut c, 1u32, mut raw, mut r, .None)
+        assert !c.server.closing
+        c.now_ms += 10_000u64
+        tg_exchange(mut c, 1u32, mut raw, mut r, .None)
+        assert c.server.closing
+
+        let e: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, auth)
+        defer tg_close(move e)
+        for _ in 0u64..8u64 {
+            let id: u32 = tg_start(mut e, GrpcRpc.GetBgp.path(), .None)?
+            tg_send(mut e, id, [], true)?
+            let er: TgReply = TgReply {}
+            tg_exchange(mut e, id, mut raw, mut er, .None)
+        }
+        assert e.server.closing
+    }
+}
+
+test "gRPC routing: all 59 RPCs have a path; unsupported ones answer UNIMPLEMENTED" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        let all: Vec<GrpcRpc> = grpc_all_rpcs()
+        assert all.len() == 59u64
+        let unsupported: u64 = 0u64
+        for rpc in all {
+            assert grpc_rpc_from_path(rpc.path()) == .Some(rpc)
+            let r: TgReply = tg_call(mut c, rpc, [])?
+            assert r.ended
+            if rpc.unsupported() is .Some(why) {
+                unsupported += 1u64
+                assert r.code == "12"
+                assert !why.is_empty() && !r.message.is_empty()
+            } else if rpc is .WatchEvent {
+                assert r.code == "3"
+            } else {
+                assert r.code != "12"
+            }
+        }
+        assert unsupported == 21u64
+
+        let id: u32 = tg_start(mut c, "/apipb.GobgpApi/GetBgp", .None)?
+        tg_send(mut c, id, [], true)?
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let r: TgReply = TgReply {}
+        tg_exchange(mut c, id, mut raw, mut r, .None)
+        assert r.code == "12"
+    }
+}
+
+test "gRPC requests: garbage, unknown fields and missing messages are refused" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        assert tg_code(mut c, .GetBgp, [0xFFu8, 0xFFu8])? == "3"
+        // Field 100, varint 1: from some newer API.
+        assert tg_code(mut c, .GetBgp, [0xA0u8, 0x06u8, 0x01u8])? == "3"
+        assert tg_code(mut c, .StartBgp, [])? == "9"
+        let id: u32 = tg_start(mut c, GrpcRpc.GetBgp.path(), .None)?
+        c.h2.send_data(id, [], true, mut c.out)?
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let r: TgReply = TgReply {}
+        tg_exchange(mut c, id, mut raw, mut r, .None)
+        assert r.ended && r.code == "3"
+
+        let msgs: Vec<Vec<u8>> = tg_ok(mut c, .GetBgp, [])?
+        let g: api.Global = api.GetBgpResponse.decode(msgs[0u64].view_of(), TG_LIMITS.clone())?.global ?? (api.Global {})
+        assert g.asn == 65001u32 && g.router_id == "10.0.0.1"
+    }
+}
+
+test "gRPC peers: add, list, update, disable, delete" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        let _ = tg_ok(mut c, .AddPeer, api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(tg_peer("10.0.0.2", 65002u32)) }))?
+        let _ = tg_ok(mut c, .AddPeer, api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(tg_peer("2001:db8::2", 65001u32)) }))?
+        assert tg_code(mut c, .AddPeer, api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(tg_peer("10.0.0.2", 65002u32)) }))? == "6"
+        assert tg_ok(mut c, .ListPeer, [])?.len() == 2u64
+
+        // A listed peer can be sent back unchanged.
+        let one: Vec<Vec<u8>> = tg_ok(mut c, .ListPeer, api.ListPeerRequest.encode(api.ListPeerRequest { address: "10.0.0.2" }))?
+        assert one.len() == 1u64
+        let peer: api.Peer = api.ListPeerResponse.decode(one[0u64].view_of(), TG_LIMITS.clone())?.peer ?? (api.Peer {})
+        let before: PeerConfig = std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.clone() })
+        let _ = tg_ok(mut c, .UpdatePeer, api.UpdatePeerRequest.encode(api.UpdatePeerRequest { peer: .Some(peer.clone()) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.clone() }) == before
+
+        let conf: api.PeerConf = peer.conf ?? (api.PeerConf {})
+        conf.description = "edge"
+        conf.peer_asn = 65003u32
+        conf.r#type = .External
+        peer.conf = .Some(conf)
+        let _ = tg_ok(mut c, .UpdatePeer, api.UpdatePeerRequest.encode(api.UpdatePeerRequest { peer: .Some(peer) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.remote_as }) == 65003u32
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.description.clone() }) == "edge"
+
+        let _ = tg_ok(mut c, .DisablePeer, api.DisablePeerRequest.encode(api.DisablePeerRequest { address: "10.0.0.2" }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.admin_down })
+        let _ = tg_ok(mut c, .EnablePeer, api.EnablePeerRequest.encode(api.EnablePeerRequest { address: "10.0.0.2" }))?
+        assert !std.sync.Shared.with_mutex(c.store, { d => d.peers[0u64].config.admin_down })
+        assert tg_code(mut c, .ShutdownPeer, api.ShutdownPeerRequest.encode(api.ShutdownPeerRequest { address: "10.0.0.2", communication: "bye" }))? == "12"
+        assert tg_code(mut c, .ResetPeer, api.ResetPeerRequest.encode(api.ResetPeerRequest { address: "10.0.0.2", soft: true, direction: .In }))? == "0"
+        assert tg_code(mut c, .ResetPeer, api.ResetPeerRequest.encode(api.ResetPeerRequest { address: "10.0.0.2", soft: true }))? == "3"
+        assert tg_code(mut c, .ResetPeer, api.ResetPeerRequest.encode(api.ResetPeerRequest { address: "10.9.9.9" }))? == "5"
+
+        let _ = tg_ok(mut c, .DeletePeer, api.DeletePeerRequest.encode(api.DeletePeerRequest { address: "2001:db8::2" }))?
+        assert tg_code(mut c, .DeletePeer, api.DeletePeerRequest.encode(api.DeletePeerRequest { address: "2001:db8::2" }))? == "5"
+        assert tg_ok(mut c, .ListPeer, [])?.len() == 1u64
+    }
+}
+
+test "gRPC paths: add, list, look up and delete IPv4 and IPv6 routes" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        let added: Vec<Vec<u8>> = tg_ok(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { table_type: .Global, path: .Some(tg_v4_path("192.0.2.0", 24u32, "0.0.0.0")) }))?
+        let uuid: Vec<u8> = api.AddPathResponse.decode(added[0u64].view_of(), TG_LIMITS.clone())?.uuid
+        assert uuid.len() == 16u64
+        let _ = tg_ok(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { path: .Some(tg_v4_path("192.0.0.0", 16u32, "10.0.0.9")) }))?
+        let _ = tg_ok(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { path: .Some(tg_v6_path("2001:db8:1::", 48u32, "2001:db8::1")) }))?
+
+        let v4: api.Family = api.Family { afi: .Ip, safi: .Unicast }
+        let v6: api.Family = api.Family { afi: .Ip6, safi: .Unicast }
+        let all: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: .Some(v4.clone()) })?
+        assert all.len() == 2u64
+        assert all[0u64].prefix == "192.0.0.0/16" && all[1u64].prefix == "192.0.2.0/24"
+        assert all[1u64].paths[0u64].best && all[1u64].paths[0u64].neighbor_ip == ""
+        // 0.0.0.0 stands for this router, and is listed as such, like in GoBGP.
+        let nh: bool = false
+        for a in all[1u64].paths[0u64].pattrs {
+            if a.attr is .Some(.NextHop(x)) && x.next_hop == "0.0.0.0" { nh = true }
+        }
+        assert nh
+        let six: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: .Some(v6) })?
+        assert six.len() == 1u64 && six[0u64].prefix == "2001:db8:1::/48"
+
+        // A bare address finds the longest match; LONGER and SHORTER follow the prefix tree.
+        let hit: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: .Some(v4.clone()), prefixes: [api.TableLookupPrefix { prefix: "192.0.2.77" }] })?
+        assert hit.len() == 1u64 && hit[0u64].prefix == "192.0.2.0/24"
+        let longer: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: .Some(v4.clone()), prefixes: [api.TableLookupPrefix { prefix: "192.0.0.0/16", r#type: .Longer }] })?
+        assert longer.len() == 2u64
+        let exact: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: .Some(v4.clone()), prefixes: [api.TableLookupPrefix { prefix: "192.0.0.0/20" }] })?
+        assert exact.is_empty()
+
+        let n: Vec<Vec<u8>> = tg_ok(mut c, .GetTable, api.GetTableRequest.encode(api.GetTableRequest { table_type: .Global, family: .Some(v4.clone()) }))?
+        assert api.GetTableResponse.decode(n[0u64].view_of(), TG_LIMITS.clone())?.num_destination == 2u64
+
+        // Refused, not ignored.
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Global, enable_filtered: true }))? == "12"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Vrf, name: "red", family: .Some(v4.clone()) }))? == "12"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Global, family: .Some(api.Family { afi: .L2vpn, safi: .Vpls }) }))? == "12"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Global }))? == "3"
+        assert tg_code(mut c, .GetTable, api.GetTableRequest.encode(api.GetTableRequest { table_type: .Global }))? == "3"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .AdjIn, name: "10.0.0.5", family: .Some(v4.clone()) }))? == "5"
+
+        let _ = tg_ok(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { uuid: uuid.clone() }))?
+        assert tg_code(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { uuid }))? == "5"
+        let _ = tg_ok(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { table_type: .Global, family: .Some(v4) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.rib.prefix_count() }) == 0u64
+        assert std.sync.Shared.with_mutex(c.store, { d => d.rib.v6_prefix_count() }) == 1u64
+        let _ = tg_ok(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { path: .Some(tg_v6_path("2001:db8:1::", 48u32, "2001:db8::1")) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.rib.v6_prefix_count() }) == 0u64
+    }
+}
+
+test "gRPC paths: a long listing is streamed completely and in order" {
+    provide { std.sys.Host } {
+        let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+        for i in 0u32..3_000u32 {
+            let _ = d.grpc_add_route(GrpcLocalRoute {
+                nlri: .V4(Prefix { addr: 0x0B00_0000u32 + (i << 8u32), len: 24u8 }),
+                attrs: GrpcAttrs { origin: .Some(.Igp), next_hop_v4: .Some(0x0A00_0009u32), communities: [1u32, 2u32, 3u32] },
+                withdraw: false,
+            }, .None, 1u64)
+        }
+        let c: TgClient = tg_open(move d, ApiAuth.open())
+        defer tg_close(move c)
+        let all: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: .Some(api.Family { afi: .Ip, safi: .Unicast }) })?
+        assert all.len() == 3_000u64
+        assert all[0u64].prefix == "11.0.0.0/24" && all[2_999u64].prefix == "11.11.183.0/24"
+    }
+}
+
+test "gRPC watch: initial table, changes, peer state and unsubscribing" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        let _ = tg_ok(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { path: .Some(tg_v4_path("192.0.2.0", 24u32, "10.0.0.9")) }))?
+        let _ = tg_ok(mut c, .AddPeer, api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(tg_peer("10.0.0.2", 65002u32)) }))?
+        let req: api.WatchEventRequest = api.WatchEventRequest {
+            peer: .Some(api.WatchEventRequest_Peer {}),
+            table: .Some(api.WatchEventRequest_Table { filters: [api.WatchEventRequest_Table_Filter { r#type: .Best, init: true }] }),
+        }
+        let id: u32 = tg_start(mut c, GrpcRpc.WatchEvent.path(), .None)?
+        tg_send(mut c, id, api.WatchEventRequest.encode(req), true)?
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let r: TgReply = TgReply {}
+        tg_exchange(mut c, id, mut raw, mut r, .None)
+        tg_exchange(mut c, id, mut raw, mut r, .None)
+        assert !r.ended
+        let first: Vec<Vec<u8>> = tg_unframe(raw)?
+        assert first.len() == 3u64
+        assert api.WatchEventResponse.decode(first[0u64].view_of(), TG_LIMITS.clone())?.event is .Some(.Peer(p0)) && p0.r#type is .Init
+        assert api.WatchEventResponse.decode(first[1u64].view_of(), TG_LIMITS.clone())?.event is .Some(.Peer(p1)) && p1.r#type is .EndOfInit
+        assert api.WatchEventResponse.decode(first[2u64].view_of(), TG_LIMITS.clone())?.event is .Some(.Table(t2)) && t2.paths.len() == 1u64
+
+        // A withdrawal, a new route and a peer change are reported in the next round.
+        raw.clear()
+        std.sync.Shared.with_mutex(c.store, { mut d =>
+            let _ = d.grpc_delete_route(.V4(Prefix { addr: 0xC000_0200u32, len: 24u8 }))
+            let _ = d.grpc_add_route(GrpcLocalRoute { nlri: .V4(Prefix { addr: 0xC633_6400u32, len: 24u8 }), attrs: GrpcAttrs { next_hop_v4: .Some(1u32) }, withdraw: false }, .None, 5u64)
+            let _ = d.disable_peer(0x0A00_0002u32, 5u64)
+        })
+        let backlog: GrpcWatchBacklog = GrpcWatchBacklog {}
+        let round: GrpcWatchRound = grpc_watch_round(c.store, mut backlog, c.now_ms, 1_700_000_000i64)
+        tg_exchange(mut c, id, mut raw, mut r, .Some(round))
+        let gone: u64 = 0u64
+        let seen: u64 = 0u64
+        let peers: u64 = 0u64
+        for m in tg_unframe(raw)? {
+            match api.WatchEventResponse.decode(m.view_of(), TG_LIMITS.clone())?.event {
+                .Some(.Table(t)) => for p in t.paths {
+                    if p.is_withdraw { gone += 1u64 } else { seen += 1u64 }
+                },
+                .Some(.Peer(_)) => peers += 1u64,
+                .None => (),
+            }
+        }
+        assert gone == 1u64 && seen == 1u64 && peers == 1u64
+
+        // Cancelling the call removes the subscription.
+        c.h2.reset(id, .Cancel, mut c.out)
+        tg_exchange(mut c, id, mut raw, mut r, .None)
+        assert c.usage.watchers == 0u64
+        assert std.sync.Shared.with_mutex(c.store, { d => d.watch.best_subs + d.watch.peer_subs }) == 0u32
+    }
+}
+
+test "gRPC watch: received routes before and after import policy" {
+    provide { std.sys.Host } {
+        let ip_b: u32 = parse_ipv4("10.0.0.2")?
+        let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+        d.watch.update_subs = 1u32
+        let upd: UpdateMessage = UpdateMessage {
+            withdrawn: [parse_prefix("198.51.100.0/24")?],
+            attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip_b)],
+            nlri: [parse_prefix("192.0.2.0/24")?],
+        }
+        d.watch.note_update(ip_b, ip_b, false, 1u64, upd)
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+        let backlog: GrpcWatchBacklog = GrpcWatchBacklog {}
+        let r: GrpcWatchRound = grpc_watch_round(store, mut backlog, 2u64, 0i64)
+        assert r.pre.len() == 2u64 && r.post.len() == 2u64
+        assert r.pre[0u64].withdrawn && !r.pre[1u64].withdrawn
+        assert r.pre[1u64].attrs.as_path[0u64].asns == [65002u32]
+        // Nothing was stored for the announcement, as after a rejecting import policy.
+        assert r.post[1u64].withdrawn
+        std.sync.Shared.release_mutex<DaemonState>(move store)
+    }
+}
+
+test "gRPC policy: sets, statements, policies and assignments" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        let ps: api.DefinedSet = api.DefinedSet { defined_type: .Prefix, name: "ps1", prefixes: [api.Prefix { ip_prefix: "10.0.0.0/8", mask_length_min: 16u32, mask_length_max: 24u32 }] }
+        let cs: api.DefinedSet = api.DefinedSet { defined_type: .Community, name: "cs1", list: ["^65001:100$"] }
+        let _ = tg_ok(mut c, .AddDefinedSet, api.AddDefinedSetRequest.encode(api.AddDefinedSetRequest { defined_set: .Some(ps.clone()) }))?
+        let _ = tg_ok(mut c, .AddDefinedSet, api.AddDefinedSetRequest.encode(api.AddDefinedSetRequest { defined_set: .Some(cs.clone()) }))?
+        assert tg_code(mut c, .AddDefinedSet, api.AddDefinedSetRequest.encode(api.AddDefinedSetRequest { defined_set: .Some(api.DefinedSet { defined_type: .Community, name: "re", list: ["^65001:.*$"] }) }))? == "12"
+
+        // Built up one condition and one action at a time, as the CLI does.
+        let st: api.Statement = api.Statement { name: "st1", conditions: .Some(api.Conditions { prefix_set: .Some(api.MatchSet { r#type: .Any, name: "ps1" }) }) }
+        let _ = tg_ok(mut c, .AddStatement, api.AddStatementRequest.encode(api.AddStatementRequest { statement: .Some(st.clone()) }))?
+        assert tg_code(mut c, .AddStatement, api.AddStatementRequest.encode(api.AddStatementRequest { statement: .Some(st) }))? == "6"
+        let act: api.Statement = api.Statement { name: "st1", actions: .Some(api.Actions { route_action: .Reject, local_pref: .Some(api.LocalPrefAction { value: 200u32 }) }) }
+        let _ = tg_ok(mut c, .AddStatement, api.AddStatementRequest.encode(api.AddStatementRequest { statement: .Some(act) }))?
+        let _ = tg_ok(mut c, .AddStatement, api.AddStatementRequest.encode(api.AddStatementRequest { statement: .Some(api.Statement { name: "st1", conditions: .Some(api.Conditions { community_set: .Some(api.MatchSet { r#type: .Any, name: "cs1" }) }) }) }))?
+
+        let pol: api.Policy = api.Policy { name: "p1", statements: [api.Statement { name: "st1" }] }
+        let _ = tg_ok(mut c, .AddPolicy, api.AddPolicyRequest.encode(api.AddPolicyRequest { policy: .Some(pol.clone()), refer_existing_statements: true }))?
+        let eng: RoutePolicy = tg_policy(c, "p1")
+        assert eng.statements.len() == 1u64
+        assert eng.statements[0u64].conditions == [.PrefixSet { name: "ps1", option: .Any }, .Community { values: [parse_community("65001:100")?], option: .Any }]
+        assert eng.statements[0u64].disposition is .Reject && eng.statements[0u64].actions.local_pref == .Some(200u32)
+
+        // Changing a set recompiles the policies that use it.
+        let _ = tg_ok(mut c, .AddDefinedSet, api.AddDefinedSetRequest.encode(api.AddDefinedSetRequest { defined_set: .Some(api.DefinedSet { defined_type: .Community, name: "cs1", list: ["65001:200"] }) }))?
+        let e2: RoutePolicy = tg_policy(c, "p1")
+        assert e2.statements[0u64].conditions[1u64] == .Community { values: [parse_community("65001:100")?, parse_community("65001:200")?], option: .Any }
+
+        let asg: api.PolicyAssignment = api.PolicyAssignment { name: "global", direction: .Import, policies: [api.Policy { name: "p1" }], default_action: .Reject }
+        let _ = tg_ok(mut c, .AddPolicyAssignment, api.AddPolicyAssignmentRequest.encode(api.AddPolicyAssignmentRequest { assignment: .Some(asg.clone()) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.global_import.clone() }) == (PolicyAssignment { default_action: .Reject, policy_names: ["p1"] })
+        assert tg_ok(mut c, .ListPolicyAssignment, api.ListPolicyAssignmentRequest.encode(api.ListPolicyAssignmentRequest { name: "global", direction: .Import }))?.len() == 1u64
+
+        // Nothing in use can be deleted.
+        assert tg_code(mut c, .DeletePolicy, api.DeletePolicyRequest.encode(api.DeletePolicyRequest { policy: .Some(pol.clone()), r#all: true }))? == "9"
+        assert tg_code(mut c, .DeleteStatement, api.DeleteStatementRequest.encode(api.DeleteStatementRequest { statement: .Some(api.Statement { name: "st1" }), r#all: true }))? == "9"
+        assert tg_code(mut c, .DeleteDefinedSet, api.DeleteDefinedSetRequest.encode(api.DeleteDefinedSetRequest { defined_set: .Some(ps), r#all: true }))? == "9"
+        let _ = tg_ok(mut c, .DeletePolicyAssignment, api.DeletePolicyAssignmentRequest.encode(api.DeletePolicyAssignmentRequest { assignment: .Some(asg), r#all: true }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => d.global_import.clone() }) == (PolicyAssignment {})
+        let _ = tg_ok(mut c, .DeletePolicy, api.DeletePolicyRequest.encode(api.DeletePolicyRequest { policy: .Some(pol), r#all: true }))?
+        assert tg_ok(mut c, .ListPolicy, [])?.is_empty()
+        assert tg_ok(mut c, .ListStatement, [])?.is_empty()
+    }
+}
+
+test "gRPC policy: SetPolicies replaces everything or nothing" {
+    provide { std.sys.Host } {
+        let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+        d.policy.upsert_policy(RoutePolicy { name: "old", statements: [] })?
+        let c: TgClient = tg_open(move d, ApiAuth.open())
+        defer tg_close(move c)
+        let bad: api.SetPoliciesRequest = api.SetPoliciesRequest { policies: [api.Policy { name: "new" }], assignments: [api.PolicyAssignment { direction: .Export, policies: [api.Policy { name: "missing" }] }] }
+        assert tg_code(mut c, .SetPolicies, api.SetPoliciesRequest.encode(bad))? == "5"
+        assert std.sync.Shared.with_mutex(c.store, { d => d.policy.has_policy("old") && !d.policy.has_policy("new") })
+        let good: api.SetPoliciesRequest = api.SetPoliciesRequest { policies: [api.Policy { name: "new" }], assignments: [api.PolicyAssignment { direction: .Export, policies: [api.Policy { name: "new" }] }] }
+        let _ = tg_ok(mut c, .SetPolicies, api.SetPoliciesRequest.encode(good))?
+        assert std.sync.Shared.with_mutex(c.store, { d => !d.policy.has_policy("old") && d.global_export.policy_names == ["new"] })
+    }
+}
+
+test "gRPC RPKI and BMP: servers, records and stations" {
+    provide { std.sys.Host } {
+        let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+        let _ = d.add_static_roa(RoaDto { prefix: "192.0.2.0/24", max_len: .Some(24u8), asn: 65002u32 })
+        let c: TgClient = tg_open(move d, ApiAuth.open())
+        defer tg_close(move c)
+        let add: api.AddRpkiRequest = api.AddRpkiRequest { address: "10.0.0.7", port: 323u32 }
+        let _ = tg_ok(mut c, .AddRpki, api.AddRpkiRequest.encode(add.clone()))?
+        assert tg_code(mut c, .AddRpki, api.AddRpkiRequest.encode(add.clone()))? == "6"
+        add.lifetime = 60i64
+        assert tg_code(mut c, .AddRpki, api.AddRpkiRequest.encode(add))? == "12"
+        assert tg_ok(mut c, .ListRpki, [])?.len() == 1u64
+        let roas: Vec<Vec<u8>> = tg_ok(mut c, .ListRpkiTable, [])?
+        let roa: api.Roa = api.ListRpkiTableResponse.decode(roas[0u64].view_of(), TG_LIMITS.clone())?.roa ?? (api.Roa {})
+        assert roas.len() == 1u64 && roa.prefix == "192.0.2.0" && roa.prefixlen == 24u32 && roa.asn == 65002u32
+        let _ = tg_ok(mut c, .ResetRpki, api.ResetRpkiRequest.encode(api.ResetRpkiRequest { address: "10.0.0.7" }))?
+        let _ = tg_ok(mut c, .DeleteRpki, api.DeleteRpkiRequest.encode(api.DeleteRpkiRequest { address: "10.0.0.7" }))?
+        assert tg_code(mut c, .DeleteRpki, api.DeleteRpkiRequest.encode(api.DeleteRpkiRequest { address: "10.0.0.7" }))? == "5"
+
+        assert tg_code(mut c, .AddBmp, api.AddBmpRequest.encode(api.AddBmpRequest { address: "10.0.0.8", port: 11019u32, policy: .Local }))? == "12"
+        let _ = tg_ok(mut c, .AddBmp, api.AddBmpRequest.encode(api.AddBmpRequest { address: "10.0.0.8", port: 11019u32, policy: .Post }))?
+        assert tg_ok(mut c, .ListBmp, [])?.len() == 1u64
+        let _ = tg_ok(mut c, .DeleteBmp, api.DeleteBmpRequest.encode(api.DeleteBmpRequest { address: "10.0.0.8", port: 11019u32 }))?
+        assert tg_ok(mut c, .ListBmp, [])?.is_empty()
+    }
+}
+
+test "gRPC server: serves a real client on loopback and stops when cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(parse_ip_socket_addr("127.0.0.1", 0u16)?, std.sys.ListenOptions {})?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+        let listen: GrpcListen = GrpcListen.Open { fd: move listener, pem: GrpcPem {} }
+        defer GrpcListen.close(move listen)
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "10.0.0.1")?)
+        defer release_daemon_store(move store)
+        let auth: ApiAuth = match ApiAuth.with_token(TG_TOKEN) { .Ok(a) => a, .Err(_) => ApiAuth.open() }
+        let asn: u32 = 0u32
+        let refused: bool = false
+        scope {
+            let srv = fork { run_grpc_server(store.share(), listen, auth) }
+            defer std.tasks.Task.cancel(move srv)
+            let cfg: grpc.ChannelConfig = grpc.ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips().with_default_timeout_ms(5_000u64)
+            let client: api.GoBgpServiceClient = api.GoBgpServiceClient.new(grpc.Channel.open(move cfg)?)
+            defer api.GoBgpServiceClient.close(move client)
+            refused = (try client.get_bgp(api.GetBgpRequest {})) is .Err(e) && e.code is .Unauthenticated
+            let md: grpc.Metadata = grpc.Metadata.new()
+            md.append("authorization", "Bearer $TG_TOKEN")?
+            let r: api.GetBgpResponse = client.get_bgp_with(api.GetBgpRequest {}, grpc.CallOptions { metadata: md })?
+            if r.global is .Some(g) { asn = g.asn }
+        }
+        assert refused
+        assert asn == 65001u32
+    }
+}

@@ -1,0 +1,941 @@
+/// Conversion between GoBGP API paths and the daemon's routes.
+///
+/// This file has the parts every family shares and the unicast NLRI; `convert_family.blood` has the
+/// NLRI and attributes of the other families. What a function here does not know is refused with
+/// `UNIMPLEMENTED`; nothing is dropped silently.
+namespace bloodybgp
+
+/// Address families the daemon can store and advertise.
+@derive(Copy, Eq, Show)
+pub enum GrpcFamily {
+    V4,
+    V6,
+    /// One of the `FAM_*` families of `nlri.blood`.
+    Other(u8),
+}
+
+/// A decoded NLRI, one variant per supported family.
+@derive(Eq, Show)
+pub enum GrpcNlri {
+    V4(Prefix),
+    V6(Ipv6Prefix),
+    Other(FamilyNlri),
+}
+
+/// Family-neutral path attributes.
+@derive(Eq, Show)
+pub struct GrpcAttrs {
+    pub origin: Option<Origin> = .None,
+    pub as_path: Vec<AsPathSegment> = [],
+    pub next_hop_v4: Option<u32> = .None,
+    pub next_hops_v6: Vec<Ipv6Addr> = [],
+    pub med: Option<u32> = .None,
+    pub local_pref: Option<u32> = .None,
+    pub communities: Vec<u32> = [],
+    pub ext_communities: Vec<ExtCommunity> = [],
+    pub large_communities: Vec<LargeCommunity> = [],
+    pub originator_id: Option<u32> = .None,
+    pub cluster_list: Vec<u32> = [],
+    pub atomic_aggregate: bool = false,
+    /// Attributes the daemon only relays.
+    pub other: Vec<PathAttr> = [],
+}
+
+/// One route on its way out to a client.
+@derive(Eq, Show)
+pub struct GrpcRoute {
+    pub nlri: GrpcNlri,
+    pub attrs: GrpcAttrs = GrpcAttrs {},
+    pub peer_ip: u32 = 0u32,
+    pub peer_bgp_id: u32 = 0u32,
+    pub is_local: bool = false,
+    pub is_ibgp: bool = false,
+    pub path_id: u32 = 0u32,
+    pub received_at_ms: Option<u64> = .None,
+    pub rpki: Option<RpkiState> = .None,
+    pub best: bool = false,
+    pub stale: bool = false,
+    pub withdrawn: bool = false,
+    /// Kept, but not usable: a flowspec rule that is not feasible under RFC 8955 section 6.
+    pub filtered: bool = false,
+}
+
+/// Peer data needed to label routes, copied out of the daemon state.
+@derive(Eq, Show)
+pub struct GrpcPeerLabel {
+    pub key: u32,
+    pub addr: str,
+    pub asn: u32,
+}
+
+/// Snapshot of everything outside a route that its API form needs.
+@derive(Eq, Show)
+pub struct GrpcRouteCtx {
+    pub local_as: u32 = 0u32,
+    pub peers: Vec<GrpcPeerLabel> = [],
+    pub now_ms: u64 = 0u64,
+    pub wall_s: i64 = 0i64,
+    pub binary: GrpcBinary = GrpcBinary {},
+}
+
+/// Which wire forms a `ListPath` client asked for.
+@derive(Copy, Eq, Show)
+pub struct GrpcBinary {
+    pub nlri: bool = false,
+    pub attrs: bool = false,
+    /// Leave out the typed messages.
+    pub only: bool = false,
+}
+
+/// Turn a monotonic timestamp of the daemon into wall-clock protobuf time.
+pub fn grpc_timestamp(now_ms: u64, wall_s: i64, at_ms: u64) -> google.protobuf.Timestamp {
+    let ago_ms: u64 = if at_ms < now_ms { now_ms - at_ms } else { 0u64 }
+    google.protobuf.Timestamp { seconds: wall_s - (ago_ms / 1_000u64).to_i64(), nanos: 0i32 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Families and NLRI
+// ---------------------------------------------------------------------------------------------
+
+/// Map an API family. It has to be given, as in GoBGP.
+pub fn grpc_family_from_api(f: Option<api.Family>) -> GrpcFamily fails { grpc.Status } {
+    let .Some(fam) = f else {
+        fail grpc.Status.invalid_argument("family is required")
+    }
+    if fam.unknown.len() != 0u64 {
+        fail grpc.Status.invalid_argument("family has a field unknown to this API version")
+    }
+    match (fam.afi, fam.safi) {
+        (.Ip, .Unicast) => .V4,
+        (.Ip6, .Unicast) => .V6,
+        (.Unspecified, _) => fail grpc.Status.invalid_argument("family.afi is not set"),
+        (_, .Unspecified) => fail grpc.Status.invalid_argument("family.safi is not set"),
+        (afi, safi) => {
+            let a: i32 = api.Family_Afi.to_i32(afi)
+            let s: i32 = api.Family_Safi.to_i32(safi)
+            let f: u8 = if a >= 0 && a <= 65535 && s >= 0 && s <= 255 { family_from_afi_safi(a.to_u16(), s.to_u8()) } else { FAM_NONE }
+            if f == FAM_NONE {
+                fail grpc.Status.unimplemented("address family ${std.text.show(afi)}/${std.text.show(safi)} is not supported")
+            }
+            GrpcFamily.Other(f)
+        },
+    }
+}
+
+pub fn grpc_family_to_api(f: GrpcFamily) -> api.Family {
+    match f {
+        .V4 => api.Family { afi: .Ip, safi: .Unicast },
+        .V6 => api.Family { afi: .Ip6, safi: .Unicast },
+        .Other(f) => api.Family { afi: api.Family_Afi.from_i32(family_afi(f).to_i32()), safi: api.Family_Safi.from_i32(family_safi(f).to_i32()) },
+    }
+}
+
+pub fn GrpcNlri.family(n: GrpcNlri) -> GrpcFamily {
+    match n {
+        .V4(_) => .V4,
+        .V6(_) => .V6,
+        .Other(x) => .Other(x.family),
+    }
+}
+
+pub fn GrpcNlri.to_text(n: GrpcNlri) -> str {
+    match n {
+        .V4(p) => p.to_cidr(),
+        .V6(p) => p.to_cidr(),
+        .Other(x) => x.to_text(),
+    }
+}
+
+/// Decode an NLRI of the given family.
+pub fn grpc_nlri_from_api(n: Option<api.NLRI>, family: GrpcFamily) -> GrpcNlri fails { grpc.Status } {
+    let .Some(outer) = n else {
+        fail grpc.Status.invalid_argument("path.nlri is required")
+    }
+    if outer.unknown.len() != 0u64 {
+        fail grpc.Status.invalid_argument("path.nlri uses a type unknown to this API version")
+    }
+    let .Some(inner) = outer.nlri else {
+        fail grpc.Status.invalid_argument("path.nlri is empty")
+    }
+    if family is .Other(f) {
+        return .Other(grpc_family_nlri_from_api(inner, f)?)
+    }
+    match inner {
+        .Prefix(p) => {
+            if p.unknown.len() != 0u64 {
+                fail grpc.Status.invalid_argument("path.nlri.prefix has a field unknown to this API version")
+            }
+            if p.prefix_len > 128u32 {
+                fail grpc.Status.invalid_argument("invalid prefix length ${p.prefix_len}")
+            }
+            let len: u8 = p.prefix_len.to_u8()
+            match family {
+                .V4 => try {
+                    GrpcNlri.V4(Prefix.new(parse_ipv4(p.prefix)?, len)?)
+                } catch {
+                    std.Malformed { .. } => fail grpc.Status.invalid_argument("invalid IPv4 prefix ${p.prefix}/${p.prefix_len}"),
+                },
+                .V6 => try {
+                    GrpcNlri.V6(Ipv6Prefix.new(parse_ipv6(p.prefix)?, len)?)
+                } catch {
+                    std.Malformed { .. } => fail grpc.Status.invalid_argument("invalid IPv6 prefix ${p.prefix}/${p.prefix_len}"),
+                },
+                .Other(_) => fail grpc.Status.internal("unexpected family"),
+            }
+        },
+        _ => fail grpc.Status.invalid_argument("path.nlri is not a unicast prefix, but the family is unicast"),
+    }
+}
+
+pub fn grpc_nlri_to_api(n: GrpcNlri) -> api.NLRI {
+    match n {
+        .V4(p) => api.NLRI { nlri: .Some(.Prefix(api.IPAddressPrefix { prefix_len: p.len.to_u32(), prefix: format_ipv4(p.addr) })) },
+        .V6(p) => api.NLRI { nlri: .Some(.Prefix(api.IPAddressPrefix { prefix_len: p.len.to_u32(), prefix: format_ipv6(p.addr) })) },
+        .Other(x) => match grpc_family_nlri_to_api(x) {
+            (.Some(v), _) => v.clone(),
+            _ => api.NLRI {},
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------------------------
+
+fn grpc_ip4(s: str, what: str) -> u32 fails { grpc.Status } {
+    try {
+        parse_ipv4(s)?
+    } catch {
+        std.Malformed { .. } => fail grpc.Status.invalid_argument("$what: invalid IPv4 address $s"),
+    }
+}
+
+fn grpc_ip6(s: str, what: str) -> Ipv6Addr fails { grpc.Status } {
+    try {
+        parse_ipv6(s)?
+    } catch {
+        std.Malformed { .. } => fail grpc.Status.invalid_argument("$what: invalid IPv6 address $s"),
+    }
+}
+
+fn grpc_u16(v: u32, what: str) -> u16 fails { grpc.Status } {
+    if v > 65535u32 {
+        fail grpc.Status.invalid_argument("$what must be at most 65535")
+    }
+    v.to_u16()
+}
+
+pub fn grpc_ext_community_from_api(c: api.ExtendedCommunity) -> ExtCommunity fails { grpc.Status } {
+    let .Some(kind) = c.extcom else {
+        fail grpc.Status.invalid_argument("empty extended community")
+    }
+    match kind {
+        .TwoOctetAsSpecific(x) => {
+            if x.sub_type > 255u32 {
+                fail grpc.Status.invalid_argument("extended community sub_type must be at most 255")
+            }
+            let asn: u16 = grpc_u16(x.asn, "extended community asn")?
+            let head: u64 = if x.is_transitive { 0x00u64 } else { 0x40u64 }
+            ExtCommunity { raw: (head << 56u64) | (x.sub_type.to_u64() << 48u64) | (asn.to_u64() << 32u64) | x.local_admin.to_u64() }
+        },
+        .Ipv4AddressSpecific(x) => {
+            if x.sub_type > 255u32 {
+                fail grpc.Status.invalid_argument("extended community sub_type must be at most 255")
+            }
+            let local: u16 = grpc_u16(x.local_admin, "extended community local_admin")?
+            let head: u64 = if x.is_transitive { 0x01u64 } else { 0x41u64 }
+            let ip: u32 = grpc_ip4(x.address, "extended community address")?
+            ExtCommunity { raw: (head << 56u64) | (x.sub_type.to_u64() << 48u64) | (ip.to_u64() << 16u64) | local.to_u64() }
+        },
+        .FourOctetAsSpecific(x) => {
+            if x.sub_type > 255u32 {
+                fail grpc.Status.invalid_argument("extended community sub_type must be at most 255")
+            }
+            let local: u16 = grpc_u16(x.local_admin, "extended community local_admin")?
+            let head: u64 = if x.is_transitive { 0x02u64 } else { 0x42u64 }
+            ExtCommunity { raw: (head << 56u64) | (x.sub_type.to_u64() << 48u64) | (x.asn.to_u64() << 16u64) | local.to_u64() }
+        },
+        .Unknown(x) => {
+            if x.r#type > 255u32 || x.value.len() != 7u64 {
+                fail grpc.Status.invalid_argument("an unknown extended community needs a one-byte type and seven value bytes")
+            }
+            let raw: u64 = x.r#type.to_u64()
+            for b in x.value {
+                raw = (raw << 8u64) | b.to_u64()
+            }
+            ExtCommunity { raw }
+        },
+        _ => grpc_family_ext_from_api(kind)?,
+    }
+}
+
+pub fn grpc_ext_community_to_api(c: ExtCommunity) -> api.ExtendedCommunity {
+    if grpc_family_ext_to_api(c) is .Some(typed) {
+        return api.ExtendedCommunity { extcom: .Some(typed.clone()) }
+    }
+    let head: u64 = c.raw >> 56u64
+    let sub_type: u32 = ((c.raw >> 48u64) & 0xFFu64).to_u32()
+    let is_transitive: bool = head & 0x40u64 == 0u64
+    let kind: u64 = head & 0xBFu64
+    let ext: api.ExtendedCommunity_Extcom = if kind == 0u64 {
+        .TwoOctetAsSpecific(api.TwoOctetAsSpecificExtended {
+            is_transitive,
+            sub_type,
+            asn: ((c.raw >> 32u64) & 0xFFFFu64).to_u32(),
+            local_admin: (c.raw & 0xFFFF_FFFFu64).to_u32(),
+        })
+    } else if kind == 1u64 {
+        .Ipv4AddressSpecific(api.IPv4AddressSpecificExtended {
+            is_transitive,
+            sub_type,
+            address: format_ipv4(((c.raw >> 16u64) & 0xFFFF_FFFFu64).to_u32()),
+            local_admin: (c.raw & 0xFFFFu64).to_u32(),
+        })
+    } else if kind == 2u64 {
+        .FourOctetAsSpecific(api.FourOctetAsSpecificExtended {
+            is_transitive,
+            sub_type,
+            asn: ((c.raw >> 16u64) & 0xFFFF_FFFFu64).to_u32(),
+            local_admin: (c.raw & 0xFFFFu64).to_u32(),
+        })
+    } else if kind == 3u64 {
+        let value: Vec<u8> = []
+        push_u64_bytes(c.raw & 0xff_ffff_ffff_ffffu64, 7u64, mut value)
+        .Opaque(api.OpaqueExtended { is_transitive, value })
+    } else {
+        let value: Vec<u8> = Vec.with_capacity<u8>(7u64)
+        for i in 0u64..7u64 {
+            value.push(((c.raw >> ((6u64 - i) * 8u64)) & 0xFFu64).to_u8())
+        }
+        .Unknown(api.UnknownExtended { r#type: head.to_u32(), value })
+    }
+    api.ExtendedCommunity { extcom: .Some(ext) }
+}
+
+fn grpc_duplicate(what: str) -> grpc.Status {
+    grpc.Status.invalid_argument("path.pattrs: attribute $what is given more than once")
+}
+
+// Conversions that few routes need live in their own functions, so that the ones every route goes
+// through keep small stack frames; a full table arrives this way.
+
+fn grpc_mp_reach_from_api(a: api.MpReachNLRIAttribute, nlri: GrpcNlri, mut out: GrpcAttrs) fails { grpc.Status } {
+    if grpc_family_from_api(a.family)? != nlri.family() {
+        fail grpc.Status.invalid_argument("mp_reach.family differs from the path's family")
+    }
+    if (a.next_hops.is_empty() && !(nlri is .Other(x) && family_is_flowspec(x.family))) || a.next_hops.len() > 2u64 {
+        fail grpc.Status.invalid_argument("mp_reach needs one next hop, or a global and a link-local one")
+    }
+    for item in a.nlris {
+        // Some routes only have a binary form; their typed NLRI is empty.
+        if item.nlri is .Some(_) && grpc_nlri_from_api(.Some(item.clone()), nlri.family())? != nlri {
+            fail grpc.Status.invalid_argument("mp_reach.nlris differs from path.nlri")
+        }
+    }
+    for nh in a.next_hops {
+        if nh.contains(":") {
+            out.next_hops_v6.push(grpc_ip6(nh, "mp_reach.next_hops")?)
+        } else {
+            if out.next_hop_v4 is .Some(_) {
+                fail grpc.Status.invalid_argument("mp_reach has more than one IPv4 next hop")
+            }
+            out.next_hop_v4 = .Some(grpc_ip4(nh, "mp_reach.next_hops")?)
+        }
+    }
+}
+
+fn grpc_push_family_attr(other: api.Attribute_Attr, fam: u8, mut out: GrpcAttrs) fails { grpc.Status } {
+    let one: PathAttr = grpc_family_attr_from_api(other, fam)?
+    for prev in out.other {
+        if grpc_attr_code(prev) == grpc_attr_code(one) {
+            fail grpc_duplicate("${grpc_attr_code(one)}")
+        }
+    }
+    out.other.push(one)
+}
+
+/// Decode path attributes. `nlri` is the path's own NLRI: an `MP_REACH_NLRI` may repeat it but not
+/// name a different route.
+pub fn grpc_attrs_from_api(attrs: Vec<api.Attribute>, nlri: GrpcNlri) -> GrpcAttrs fails { grpc.Status } {
+    let out: GrpcAttrs = GrpcAttrs {}
+    let seen_as_path: bool = false
+    let seen_mp: bool = false
+    let fam: u8 = if nlri is .Other(x) { x.family } else { FAM_NONE }
+    for wrapped in attrs {
+        if wrapped.unknown.len() != 0u64 {
+            fail grpc.Status.invalid_argument("path.pattrs contains an attribute unknown to this API version")
+        }
+        let .Some(attr) = wrapped.attr else {
+            fail grpc.Status.invalid_argument("path.pattrs contains an empty attribute")
+        }
+        match attr {
+            .Origin(a) => {
+                if out.origin is .Some(_) {
+                    fail grpc_duplicate("origin")
+                }
+                out.origin = match a.origin {
+                    0u32 => .Some(.Igp),
+                    1u32 => .Some(.Egp),
+                    2u32 => .Some(.Incomplete),
+                    v => fail grpc.Status.invalid_argument("invalid origin value $v"),
+                }
+            },
+            .AsPath(a) => {
+                if seen_as_path {
+                    fail grpc_duplicate("as_path")
+                }
+                seen_as_path = true
+                for seg in a.segments {
+                    let is_set: bool = match seg.r#type {
+                        .AsSequence => false,
+                        .AsSet => true,
+                        .AsConfedSequence | .AsConfedSet => fail grpc.Status.unimplemented("confederation AS_PATH segments are not supported"),
+                        _ => fail grpc.Status.invalid_argument("invalid AS_PATH segment type"),
+                    }
+                    if seg.numbers.is_empty() || seg.numbers.len() > 255u64 {
+                        fail grpc.Status.invalid_argument("an AS_PATH segment must hold 1 to 255 AS numbers")
+                    }
+                    out.as_path.push(AsPathSegment { is_set, asns: seg.numbers.clone() })
+                }
+            },
+            .NextHop(a) => {
+                if out.next_hop_v4 is .Some(_) || !out.next_hops_v6.is_empty() {
+                    fail grpc_duplicate("next_hop")
+                }
+                if a.next_hop.contains(":") {
+                    out.next_hops_v6.push(grpc_ip6(a.next_hop, "next_hop")?)
+                } else {
+                    out.next_hop_v4 = .Some(grpc_ip4(a.next_hop, "next_hop")?)
+                }
+            },
+            .MultiExitDisc(a) => {
+                if out.med is .Some(_) {
+                    fail grpc_duplicate("multi_exit_disc")
+                }
+                out.med = .Some(a.med)
+            },
+            .LocalPref(a) => {
+                if out.local_pref is .Some(_) {
+                    fail grpc_duplicate("local_pref")
+                }
+                out.local_pref = .Some(a.local_pref)
+            },
+            .Communities(a) => {
+                if !out.communities.is_empty() {
+                    fail grpc_duplicate("communities")
+                }
+                out.communities = a.communities.clone()
+            },
+            .ExtendedCommunities(a) => {
+                if !out.ext_communities.is_empty() {
+                    fail grpc_duplicate("extended_communities")
+                }
+                for c in a.communities {
+                    out.ext_communities.push(grpc_ext_community_from_api(c)?)
+                }
+            },
+            .LargeCommunities(a) => {
+                if !out.large_communities.is_empty() {
+                    fail grpc_duplicate("large_communities")
+                }
+                for c in a.communities {
+                    out.large_communities.push(LargeCommunity { global_admin: c.global_admin, local_data1: c.local_data1, local_data2: c.local_data2 })
+                }
+            },
+            .MpReach(a) => {
+                if seen_mp || out.next_hop_v4 is .Some(_) || !out.next_hops_v6.is_empty() {
+                    fail grpc_duplicate("next_hop / mp_reach")
+                }
+                seen_mp = true
+                grpc_mp_reach_from_api(a, nlri, mut out)?
+            },
+            other if fam != FAM_NONE => grpc_push_family_attr(other, fam, mut out)?,
+            .Unknown(a) => fail grpc.Status.unimplemented("unknown path attribute type ${a.r#type} cannot be originated"),
+            .AtomicAggregate(_) => fail grpc.Status.unimplemented("ATOMIC_AGGREGATE cannot be originated"),
+            .Aggregator(_) => fail grpc.Status.unimplemented("AGGREGATOR cannot be originated"),
+            .OriginatorId(_) => fail grpc.Status.unimplemented("ORIGINATOR_ID cannot be originated"),
+            .ClusterList(_) => fail grpc.Status.unimplemented("CLUSTER_LIST cannot be originated"),
+            _ => fail grpc.Status.unimplemented("this path attribute type is not supported"),
+        }
+    }
+    out
+}
+
+fn grpc_attr(a: api.Attribute_Attr) -> api.Attribute {
+    api.Attribute { attr: .Some(a.clone()) }
+}
+
+/// Encode path attributes. IPv6 next hops go in `MP_REACH_NLRI`, as on the wire.
+pub fn grpc_attrs_to_api(a: GrpcAttrs, nlri: GrpcNlri) -> Vec<api.Attribute> {
+    let out: Vec<api.Attribute> = []
+    if a.origin is .Some(o) {
+        out.push(grpc_attr(.Origin(api.OriginAttribute { origin: o.rank().to_u32() })))
+        let segments: Vec<api.AsSegment> = Vec.with_capacity<api.AsSegment>(a.as_path.len())
+        for seg in a.as_path {
+            segments.push(api.AsSegment { r#type: if seg.is_set { .AsSet } else { .AsSequence }, numbers: seg.asns.clone() })
+        }
+        out.push(grpc_attr(.AsPath(api.AsPathAttribute { segments })))
+    }
+    let fam: u8 = if nlri is .Other(x) { x.family } else { FAM_NONE }
+    if fam == FAM_NONE && a.next_hop_v4 is .Some(nh) {
+        out.push(grpc_attr(.NextHop(api.NextHopAttribute { next_hop: format_ipv4(nh) })))
+    }
+    if a.med is .Some(med) {
+        out.push(grpc_attr(.MultiExitDisc(api.MultiExitDiscAttribute { med })))
+    }
+    if a.local_pref is .Some(local_pref) {
+        out.push(grpc_attr(.LocalPref(api.LocalPrefAttribute { local_pref })))
+    }
+    if a.atomic_aggregate {
+        out.push(grpc_attr(.AtomicAggregate(api.AtomicAggregateAttribute {})))
+    }
+    if !a.communities.is_empty() {
+        out.push(grpc_attr(.Communities(api.CommunitiesAttribute { communities: a.communities.clone() })))
+    }
+    if a.originator_id is .Some(id) {
+        out.push(grpc_attr(.OriginatorId(api.OriginatorIdAttribute { id: format_ipv4(id) })))
+    }
+    if !a.cluster_list.is_empty() {
+        let ids: Vec<str> = Vec.with_capacity<str>(a.cluster_list.len())
+        for id in a.cluster_list {
+            ids.push(format_ipv4(id))
+        }
+        out.push(grpc_attr(.ClusterList(api.ClusterListAttribute { ids })))
+    }
+    if !a.next_hops_v6.is_empty() || (fam != FAM_NONE && a.origin is .Some(_)) {
+        let next_hops: Vec<str> = []
+        if fam != FAM_NONE && a.next_hop_v4 is .Some(nh) {
+            next_hops.push(format_ipv4(nh))
+        }
+        for nh in a.next_hops_v6 {
+            next_hops.push(format_ipv6(nh))
+        }
+        out.push(grpc_attr(.MpReach(api.MpReachNLRIAttribute {
+            family: .Some(grpc_family_to_api(nlri.family())),
+            next_hops,
+            nlris: [grpc_nlri_to_api(nlri)],
+        })))
+    }
+    if !a.ext_communities.is_empty() {
+        let cs: Vec<api.ExtendedCommunity> = Vec.with_capacity<api.ExtendedCommunity>(a.ext_communities.len())
+        for c in a.ext_communities {
+            cs.push(grpc_ext_community_to_api(c))
+        }
+        out.push(grpc_attr(.ExtendedCommunities(api.ExtendedCommunitiesAttribute { communities: cs })))
+    }
+    if !a.large_communities.is_empty() {
+        let cs: Vec<api.LargeCommunity> = Vec.with_capacity<api.LargeCommunity>(a.large_communities.len())
+        for c in a.large_communities {
+            cs.push(api.LargeCommunity { global_admin: c.global_admin, local_data1: c.local_data1, local_data2: c.local_data2 })
+        }
+        out.push(grpc_attr(.LargeCommunities(api.LargeCommunitiesAttribute { communities: cs })))
+    }
+    for x in a.other {
+        if grpc_other_attr_to_api(x) is .Some(v) {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+/// Attributes of a wire UPDATE, for Adj-RIB-Out listings and pre-policy watch events.
+pub fn grpc_attrs_from_wire(attrs: Vec<PathAttr>) -> GrpcAttrs {
+    let out: GrpcAttrs = GrpcAttrs {}
+    for attr in attrs {
+        match attr {
+            .Origin(o) => out.origin = .Some(o),
+            .AsPath(segs) => out.as_path = segs.clone(),
+            .NextHop(nh) => out.next_hop_v4 = .Some(nh),
+            .Med(m) => out.med = .Some(m),
+            .LocalPref(lp) => out.local_pref = .Some(lp),
+            .AtomicAggregate => out.atomic_aggregate = true,
+            .Communities(cs) => out.communities = cs.clone(),
+            .ExtCommunities(cs) => out.ext_communities = cs.clone(),
+            .LargeCommunities(cs) => out.large_communities = cs.clone(),
+            .OriginatorId(id) => out.originator_id = .Some(id),
+            .ClusterList(ids) => out.cluster_list = ids.clone(),
+            .MpReachNlri { next_hop, .. } => {
+                let raw: [u8] = next_hop.view_of()
+                let at: u64 = 0u64
+                while at + 16u64 <= raw.len() {
+                    if (try Ipv6Addr.from_bytes(raw[at..at + 16u64])) is .Ok(nh) {
+                        out.next_hops_v6.push(nh)
+                    }
+                    at += 16u64
+                }
+            },
+            .MpReachFamily { next_hop, .. } => out.set_next_hop(next_hop.view_of()),
+            .Unknown { .. } => out.other.push(attr.clone()),
+            .MpUnreachNlri { .. } | .MpUnreachFamily { .. } => (),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wire forms
+// ---------------------------------------------------------------------------------------------
+
+/// The NLRI as it stands in an UPDATE, without a path identifier.
+fn grpc_nlri_to_binary(n: GrpcNlri) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match n {
+        .V4(p) => push_prefix(p, mut out),
+        .V6(p) => push_ipv6_prefix(p, mut out),
+        .Other(x) => out.push_bytes(x.raw.view_of()),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The attributes as they stand in an UPDATE with four-octet AS numbers, each with its header.
+fn grpc_attrs_to_binary(a: GrpcAttrs, nlri: GrpcNlri) -> Vec<Vec<u8>> {
+    let list: Vec<PathAttr> = []
+    if a.origin is .Some(o) {
+        list.push(.Origin(o))
+        list.push(.AsPath(a.as_path.clone()))
+    }
+    let v6: Vec<u8> = []
+    for h in a.next_hops_v6 { push_all(h.to_bytes().view_of(), mut v6) }
+    match nlri {
+        .V4(_) => if a.next_hop_v4 is .Some(nh) { list.push(.NextHop(nh)) },
+        .V6(p) => if !v6.is_empty() { list.push(.MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: v6, nlri: [p] }) },
+        .Other(x) => if a.origin is .Some(_) {
+            if a.next_hop_v4 is .Some(nh) { push_u64_bytes(nh.to_u64(), 4u64, mut v6) }
+            list.push(.MpReachFamily { family: x.family, next_hop: v6, nlri: [x.clone()] })
+        },
+    }
+    if a.med is .Some(m) { list.push(.Med(m)) }
+    if a.local_pref is .Some(lp) { list.push(.LocalPref(lp)) }
+    if a.atomic_aggregate { list.push(.AtomicAggregate) }
+    if !a.communities.is_empty() { list.push(.Communities(a.communities.clone())) }
+    if a.originator_id is .Some(id) { list.push(.OriginatorId(id)) }
+    if !a.cluster_list.is_empty() { list.push(.ClusterList(a.cluster_list.clone())) }
+    if !a.ext_communities.is_empty() { list.push(.ExtCommunities(a.ext_communities.clone())) }
+    if !a.large_communities.is_empty() { list.push(.LargeCommunities(a.large_communities.clone())) }
+    let rest: Vec<PathAttr> = a.other.clone()
+    std.Vec.sort_by<PathAttr>(mut rest, { x, y => grpc_attr_code(x).cmp(grpc_attr_code(y)) })
+    for x in rest { list.push(x.clone()) }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(list.len())
+    for x in list {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_attr(x, WireOpts { four_byte_as: true, add_path_v4: false, add_path_v6: false }, [], [], mut b)
+        out.push(std.bytes.Bytes.into_vec(move b))
+    }
+    out
+}
+
+fn grpc_nlri_from_binary(raw: Vec<u8>, family: GrpcFamily, withdrawing: bool, single_label: bool) -> GrpcNlri fails { grpc.Status } {
+    if family is .Other(f) {
+        return .Other(grpc_family_nlri_from_binary(raw, f, withdrawing, single_label)?)
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(raw.view_of())
+    let found: Option<GrpcNlri> = if family is .V4 {
+        match (try decode_prefix(mut r)) {
+            .Ok(p) => .Some(.V4(p)),
+            .Err(_) => .None,
+        }
+    } else {
+        match (try decode_ipv6_prefix(mut r)) {
+            .Ok(p) => .Some(.V6(p)),
+            .Err(_) => .None,
+        }
+    }
+    if found is .Some(n) && r.remaining() == 0u64 {
+        return n.clone()
+    }
+    fail grpc.Status.invalid_argument("path.nlri_binary must hold exactly one valid prefix")
+}
+
+/// Decode `pattrs_binary` with the decoder for received UPDATEs.
+fn grpc_attrs_from_binary(raw: Vec<Vec<u8>>) -> Vec<PathAttr> fails { grpc.Status } {
+    if raw.is_empty() {
+        return []
+    }
+    let list: Vec<u8> = []
+    for a in raw { push_all(a.view_of(), mut list) }
+    if list.len() > BGP_MAX_MSG_LEN {
+        fail grpc.Status.invalid_argument("path.pattrs_binary does not fit in one UPDATE")
+    }
+    let body: Vec<u8> = [0u8, 0u8]
+    push_u64_bytes(list.len(), 2u64, mut body)
+    push_all(list.view_of(), mut body)
+    let got: Option<UpdateMessage> = try decode_update(body.view_of(), WireOpts { four_byte_as: true, add_path_v4: false, add_path_v6: false, families: ALL_FAMILIES })
+    if got is .Some(u) && u.rfc7606_action is .Normal && u.discarded_attrs == 0u8 {
+        return u.attrs.clone()
+    }
+    fail grpc.Status.invalid_argument("path.pattrs_binary holds a malformed or repeated attribute")
+}
+
+fn grpc_has_prefix_sid(typed: Vec<api.Attribute>, native: Vec<PathAttr>) -> bool {
+    for a in native {
+        if grpc_attr_code(a) == ATTR_PREFIX_SID { return true }
+    }
+    for a in typed {
+        if a.attr is .Some(.Unknown(x)) && x.r#type == ATTR_PREFIX_SID.to_u32() { return true }
+    }
+    false
+}
+
+/// The rules of [[grpc_attrs_from_api]] for attributes that came in wire form.
+fn grpc_attrs_from_native(list: Vec<PathAttr>, nlri: GrpcNlri) -> GrpcAttrs fails { grpc.Status } {
+    let bad: grpc.Status = grpc.Status.invalid_argument("path.pattrs_binary has an MP_REACH_NLRI for another route, or an MP_UNREACH_NLRI")
+    for a in list {
+        match a {
+            .MpReachNlri { afi, safi, nlri: ns, .. } => {
+                if afi != AFI_IPV6 || safi != SAFI_UNICAST || !(nlri is .V6(_)) { fail bad.clone() }
+                for n in ns {
+                    if GrpcNlri.V6(n) != nlri { fail bad.clone() }
+                }
+            },
+            .MpReachFamily { family, nlri: ns, .. } => {
+                if GrpcFamily.Other(family) != nlri.family() { fail bad.clone() }
+                for n in ns {
+                    if GrpcNlri.Other(n.clone()) != nlri { fail bad.clone() }
+                }
+            },
+            .MpUnreachNlri { .. } | .MpUnreachFamily { .. } => fail bad.clone(),
+            _ => (),
+        }
+    }
+    let out: GrpcAttrs = grpc_attrs_from_wire(list)
+    if out.originator_id is .Some(_) || !out.cluster_list.is_empty() {
+        fail grpc.Status.unimplemented("ORIGINATOR_ID and CLUSTER_LIST cannot be originated")
+    }
+    if nlri is .Other(x) {
+        let kept: Vec<PathAttr> = if out.atomic_aggregate { [.AtomicAggregate] } else { [] }
+        for a in out.other {
+            if a is .Unknown { flags, code, data } {
+                kept.push(if code == ATTR_AGGREGATOR { a.clone() } else { grpc_check_raw_attr(flags, code, data, x.family)? })
+            }
+        }
+        out.other = kept
+        out.atomic_aggregate = false
+    } else if out.atomic_aggregate || !out.other.is_empty() {
+        fail grpc.Status.unimplemented("path.pattrs_binary has an attribute that cannot be originated on a unicast route")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole paths
+// ---------------------------------------------------------------------------------------------
+
+/// Stored IPv4 path to a family-neutral route. `rpki` is reported only when ROAs are loaded.
+pub fn grpc_route_from_v4(p: Path, best: bool, have_roas: bool) -> GrpcRoute {
+    GrpcRoute {
+        nlri: .V4(p.prefix),
+        attrs: GrpcAttrs {
+            origin: .Some(p.origin),
+            as_path: p.as_path.clone(),
+            next_hop_v4: .Some(p.next_hop),
+            med: p.med,
+            local_pref: if p.is_ibgp || p.is_local || p.local_pref != DEFAULT_LOCAL_PREF { .Some(p.local_pref) } else { .None },
+            communities: p.communities.clone(),
+            ext_communities: p.ext_communities.clone(),
+            large_communities: p.large_communities.clone(),
+            originator_id: p.originator_id,
+            cluster_list: p.cluster_list.clone(),
+        },
+        peer_ip: p.peer_ip,
+        peer_bgp_id: p.peer_bgp_id,
+        is_local: p.is_local,
+        is_ibgp: p.is_ibgp,
+        path_id: p.path_id,
+        received_at_ms: .Some(p.received_at_ms),
+        rpki: if have_roas { .Some(p.rpki_state) } else { .None },
+        best,
+        stale: p.stale,
+    }
+}
+
+/// Stored IPv6 path to a family-neutral route.
+pub fn grpc_route_from_v6(p: Ipv6Path, best: bool, have_roas: bool) -> GrpcRoute {
+    GrpcRoute {
+        nlri: .V6(p.prefix),
+        attrs: GrpcAttrs {
+            origin: .Some(p.origin),
+            as_path: p.as_path.clone(),
+            next_hops_v6: [p.next_hop],
+            med: p.med,
+            local_pref: if p.is_ibgp || p.is_local || p.local_pref != DEFAULT_LOCAL_PREF { .Some(p.local_pref) } else { .None },
+            communities: p.communities.clone(),
+            ext_communities: p.ext_communities.clone(),
+            large_communities: p.large_communities.clone(),
+            originator_id: p.originator_id,
+            cluster_list: p.cluster_list.clone(),
+        },
+        peer_ip: p.peer_ip,
+        peer_bgp_id: p.peer_bgp_id,
+        is_local: p.is_local,
+        is_ibgp: p.is_ibgp,
+        path_id: p.path_id,
+        received_at_ms: .Some(p.received_at_ms),
+        rpki: if have_roas { .Some(p.rpki_state) } else { .None },
+        best,
+        stale: p.stale,
+    }
+}
+
+pub fn grpc_route_to_api(r: GrpcRoute, ctx: GrpcRouteCtx) -> api.Path {
+    let out: api.Path = api.Path {
+        family: .Some(grpc_family_to_api(r.nlri.family())),
+        filtered: r.filtered,
+        best: r.best,
+        stale: r.stale,
+        is_withdraw: r.withdrawn,
+        identifier: r.path_id,
+        source_asn: ctx.local_as,
+    }
+    // A typed NLRI that is missing or incomplete comes with its wire form, asked for or not.
+    let whole: bool = true
+    if !ctx.binary.only {
+        if r.nlri is .Other(x) {
+            let (typed, complete): (Option<api.NLRI>, bool) = grpc_family_nlri_to_api(x)
+            out.nlri = typed.clone()
+            whole = complete
+        } else {
+            out.nlri = .Some(grpc_nlri_to_api(r.nlri))
+        }
+        out.pattrs = grpc_attrs_to_api(r.attrs, r.nlri)
+    }
+    if ctx.binary.nlri || ctx.binary.only || !whole {
+        out.nlri_binary = grpc_nlri_to_binary(r.nlri)
+    }
+    if ctx.binary.attrs || ctx.binary.only {
+        out.pattrs_binary = grpc_attrs_to_binary(r.attrs, r.nlri)
+    }
+    if r.received_at_ms is .Some(at) {
+        out.age = .Some(grpc_timestamp(ctx.now_ms, ctx.wall_s, at))
+    }
+    if r.peer_bgp_id != 0u32 {
+        out.source_id = format_ipv4(r.peer_bgp_id)
+    }
+    if !r.is_local {
+        for p in ctx.peers {
+            if p.key == r.peer_ip {
+                out.neighbor_ip = p.addr.clone()
+                out.source_asn = p.asn
+                break
+            }
+        }
+        out.is_from_external = !r.is_ibgp
+    }
+    if r.rpki is .Some(state) {
+        out.validation = .Some(api.Validation {
+            state: match state {
+                .Valid => .Valid,
+                .Invalid => .Invalid,
+                .NotFound => .NotFound,
+            },
+            reason: .None,
+        })
+        if state is .Invalid {
+            // The daemon does not record whether the AS number or the length was at fault.
+            out.validation = .Some(api.Validation { state: .Invalid, reason: .Unspecified })
+        }
+    }
+    out
+}
+
+/// A route a client wants to add or withdraw.
+@derive(Eq, Show)
+pub struct GrpcLocalRoute {
+    pub nlri: GrpcNlri,
+    pub attrs: GrpcAttrs,
+    pub withdraw: bool,
+}
+
+/// Decode and check an `api.Path` for `AddPath`, `AddPathStream` or `DeletePath`. Fields that only
+/// describe listed routes (`age`, `best`) are allowed so that a listed path can be sent back.
+pub fn grpc_local_route_from_api(p: Option<api.Path>, for_delete: bool) -> GrpcLocalRoute fails { grpc.Status } {
+    let .Some(path) = p else {
+        fail grpc.Status.invalid_argument("path is required")
+    }
+    grpc_local_route(path, for_delete)?
+}
+
+pub fn grpc_local_route(path: api.Path, for_delete: bool) -> GrpcLocalRoute fails { grpc.Status } {
+    if path.unknown.len() != 0u64 {
+        fail grpc.Status.invalid_argument("path has a field unknown to this API version")
+    }
+    if path.no_implicit_withdraw {
+        fail grpc.Status.unimplemented("path.no_implicit_withdraw is not supported")
+    }
+    if path.identifier != 0u32 || path.local_identifier != 0u32 {
+        fail grpc.Status.unimplemented("a path identifier cannot be set on a local route")
+    }
+    if path.source_asn != 0u32 || !path.source_id.is_empty() || !path.neighbor_ip.is_empty() || path.is_from_external {
+        fail grpc.Status.unimplemented("a local route cannot claim another source (source_asn, source_id, neighbor_ip, is_from_external)")
+    }
+    if path.filtered || path.stale || path.is_nexthop_invalid || path.send_max_filtered || path.validation is .Some(_) {
+        fail grpc.Status.invalid_argument("path has state fields that cannot be set (filtered, stale, validation, is_nexthop_invalid, send_max_filtered)")
+    }
+    if !path.uuid.is_empty() {
+        fail grpc.Status.invalid_argument("path.uuid cannot be set; use DeletePathRequest.uuid to delete by UUID")
+    }
+    let family: GrpcFamily = grpc_family_from_api(path.family)?
+    let withdraw: bool = for_delete || path.is_withdraw
+    if !path.nlri_binary.is_empty() || !path.pattrs_binary.is_empty() {
+        return grpc_binary_route(path, family, withdraw)?
+    }
+    if !withdraw && !(family is .V4 || family is .V6) && path.nlri is .Some(n) && n.nlri is .Some(inner) && !grpc_nlri_has_labels(inner) {
+        fail grpc.Status.invalid_argument("path.nlri needs a label")
+    }
+    let nlri: GrpcNlri = grpc_nlri_from_api(path.nlri, family)?
+    let attrs: GrpcAttrs = grpc_attrs_from_api(path.pattrs, nlri)?
+    if !withdraw {
+        grpc_check_local_route(nlri, attrs)?
+    }
+    GrpcLocalRoute { nlri, attrs, withdraw }
+}
+
+/// A path with a binary NLRI, binary attributes or both. They win over the typed ones, as in GoBGP
+/// and RustyBGP.
+fn grpc_binary_route(path: api.Path, family: GrpcFamily, withdraw: bool) -> GrpcLocalRoute fails { grpc.Status } {
+    let native: Vec<PathAttr> = grpc_attrs_from_binary(path.pattrs_binary)?
+    let nlri: GrpcNlri = if path.nlri_binary.is_empty() {
+        if !withdraw && path.nlri is .Some(n) && n.nlri is .Some(inner) && !grpc_nlri_has_labels(inner) {
+            fail grpc.Status.invalid_argument("path.nlri needs a label")
+        }
+        grpc_nlri_from_api(path.nlri, family)?
+    } else {
+        grpc_nlri_from_binary(path.nlri_binary, family, withdraw, grpc_has_prefix_sid(path.pattrs, native))?
+    }
+    let attrs: GrpcAttrs = if path.pattrs_binary.is_empty() {
+        grpc_attrs_from_api(path.pattrs, nlri)?
+    } else {
+        grpc_attrs_from_native(native, nlri)?
+    }
+    if !withdraw {
+        grpc_check_local_route(nlri, attrs)?
+    }
+    GrpcLocalRoute { nlri, attrs, withdraw }
+}
+
+/// What a route needs besides valid fields.
+fn grpc_check_local_route(nlri: GrpcNlri, attrs: GrpcAttrs) fails { grpc.Status } {
+    if attrs.origin is .None {
+        // Mandatory (RFC 4271 section 5.1.1); GoBGP refuses the path too.
+        fail grpc.Status.invalid_argument("path.pattrs needs an origin attribute")
+    }
+    match nlri {
+        .V4(_) => {
+            if attrs.next_hop_v4 is .None || !attrs.next_hops_v6.is_empty() {
+                fail grpc.Status.invalid_argument("an IPv4 route needs an IPv4 next hop")
+            }
+        },
+        .V6(_) => {
+            if attrs.next_hops_v6.len() == 2u64 {
+                fail grpc.Status.unimplemented("a link-local next hop next to the global one is not supported")
+            }
+            if attrs.next_hops_v6.len() != 1u64 || attrs.next_hop_v4 is .Some(_) {
+                fail grpc.Status.invalid_argument("an IPv6 route needs an IPv6 next hop")
+            }
+            // Unlike 0.0.0.0 it has no meaning here: the daemon has no IPv6 address of its own.
+            if format_ipv6(attrs.next_hops_v6[0u64]) == "::" {
+                fail grpc.Status.invalid_argument("the next hop of an IPv6 route must be a real address, not ::")
+            }
+        },
+        .Other(n) => grpc_check_family_route(n, attrs)?,
+    }
+}

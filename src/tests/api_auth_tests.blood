@@ -1,0 +1,106 @@
+/// Tests for the API token: loading it, checking it, the HTTP layer, and never showing it.
+namespace bloodybgp
+
+const TA_TOKEN: str = "correct-horse-battery-staple"
+
+fn ta_auth() -> ApiAuth {
+    match ApiAuth.with_token(TA_TOKEN) {
+        .Ok(a) => a,
+        .Err(_) => ApiAuth.open(),
+    }
+}
+
+test "API auth: only the exact bearer token is accepted" {
+    let a: ApiAuth = ta_auth()
+    assert a.is_required()
+    assert a.allows(.Some("Bearer $TA_TOKEN"))
+    assert a.allows(.Some("bearer $TA_TOKEN"))
+    assert !a.allows(.None)
+    assert !a.allows(.Some(""))
+    assert !a.allows(.Some("Bearer "))
+    assert !a.allows(.Some(TA_TOKEN))
+    assert !a.allows(.Some("Bearer ${TA_TOKEN}x"))
+    assert !a.allows(.Some("Bearer correct-horse-battery-stapl"))
+    assert !a.allows(.Some("Basic $TA_TOKEN"))
+    assert ApiAuth.open().allows(.None)
+    assert ApiAuth.with_token("short") is .Err(_)
+    assert ApiAuth.with_token("has a space in the middle") is .Err(_)
+    assert ApiAuth.with_token("<redacted>") is .Err(_)
+}
+
+test "API auth: token sources, their order and their errors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/tok", b"file-token-file-token\n".to_vec())?
+        std.sys.Fs.write("/empty", b"\n".to_vec())?
+        provide { std.sys.Env.Empty } {
+            assert load_api_auth("", "") is .Ok(none) && !none.is_required()
+            assert load_api_auth(TA_TOKEN, "") is .Ok(t) && t.allows(.Some("Bearer $TA_TOKEN"))
+            assert load_api_auth("", "/tok") is .Ok(f) && f.allows(.Some("Bearer file-token-file-token"))
+            assert load_api_auth(TA_TOKEN, "/tok") is .Err(_)
+            // A configured but unusable token must not mean "no token".
+            assert load_api_auth("", "/missing") is .Err(_)
+            assert load_api_auth("", "/empty") is .Err(_)
+            assert load_api_auth("too-short", "") is .Err(m) && !m.contains("too-short")
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODYBGP_API_TOKEN", "env-token-env-token-env")])?) } {
+            assert load_api_auth(TA_TOKEN, "") is .Ok(e) && e.allows(.Some("Bearer env-token-env-token-env")) && !e.allows(.Some("Bearer $TA_TOKEN"))
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODYBGP_API_TOKEN_FILE", "/tok")])?) } {
+            assert load_api_auth("", "") is .Ok(v) && v.allows(.Some("Bearer file-token-file-token"))
+        }
+    }
+}
+
+test "API auth: a non-loopback listener needs a token" {
+    for a in ["127.0.0.1", "127.8.8.8", "::1"] {
+        assert check_api_listener("gRPC", parse_ip_socket_addr(a, 50051u16)?, a, "X", ApiAuth.open()) is .Ok(_)
+    }
+    for a in ["0.0.0.0", "10.0.0.1", "::", "2001:db8::1"] {
+        assert check_api_listener("gRPC", parse_ip_socket_addr(a, 50051u16)?, a, "X", ApiAuth.open()) is .Err(m) && m.contains("refusing to start the gRPC API")
+        assert check_api_listener("gRPC", parse_ip_socket_addr(a, 50051u16)?, a, "X", ta_auth()) is .Ok(_)
+    }
+}
+
+test "HTTP API: 401 without the token on every route but /health" {
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "10.0.0.1")?)
+    let raw: std.sync.Shared<std.sync.Mutex<DaemonState>> = store.share()
+    defer release_daemon_store(move raw)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, AuthApiApp(ta_auth(), move store) } {
+        for path in ["/", "/metrics", "/config", "/peers", "/rib", "/bmp", "/no-such-route"] {
+            for h in ["", "Authorization: Bearer wrong-wrong-wrong-wrong\r\n", "Authorization: $TA_TOKEN\r\n"] {
+                let r: http.Response = http.call(http.Method.Get, path, h)
+                assert r.status == 401u16
+                assert r.header("www-authenticate") is .Some(_)
+                assert !std.bytes.to_str(r.body.as_bytes())?.contains(TA_TOKEN)
+            }
+        }
+        // A refused request changes nothing.
+        let body: str = r#"{"peer_ip":"10.0.0.2","peer_port":179,"remote_as":65002}"#
+        assert http.call(http.Method.Post, "/peers", "Content-Type: application/json\r\n", body).status == 401u16
+        assert std.sync.Shared.with_mutex(raw, { d => d.peers.len() }) == 0u64
+
+        // Liveness stays open but says nothing about the router.
+        let open: http.Response = http.call(http.Method.Get, "/health")
+        assert open.status == 200u16
+        assert std.bytes.to_str(open.body.as_bytes())? == r#"{"status":"ok"}"#
+
+        let ok: str = "Authorization: Bearer $TA_TOKEN\r\n"
+        assert http.call(http.Method.Get, "/rib", ok).status == 200u16
+        assert std.bytes.to_str(http.call(http.Method.Get, "/health", ok).body.as_bytes())?.contains("10.0.0.1")
+    }
+}
+
+test "API token: absent from GET /config, metrics and status" {
+    let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    d.api = ApiSettings { grpc_port: 50051u16, token_set: true }
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, AuthApiApp(ta_auth(), move store) } {
+        let ok: str = "Authorization: Bearer $TA_TOKEN\r\n"
+        for path in ["/config", "/metrics", "/peers", "/health"] {
+            let r: http.Response = http.call(http.Method.Get, path, ok)
+            assert r.status == 200u16
+            assert !std.bytes.to_str(r.body.as_bytes())?.contains(TA_TOKEN)
+        }
+        assert std.bytes.to_str(http.call(http.Method.Get, "/config", ok).body.as_bytes())?.contains("<redacted>")
+    }
+}

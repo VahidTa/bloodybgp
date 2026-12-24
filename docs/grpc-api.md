@@ -1,0 +1,275 @@
+# gRPC API
+
+BloodyBGP supplies the gRPC API of GoBGP v4 (`api.GoBgpService`, version 4.12.0). RustyBGP supplies the same API. You can use the `gobgp` v4 command and clients that you made from the GoBGP v4 `.proto` files.
+
+> **Note:** GoBGP v3 clients are not compatible. They receive `UNIMPLEMENTED`.
+
+## Start
+
+The API is enabled by default at `127.0.0.1:50051`.
+
+```sh
+./bloodybgp
+gobgp global
+gobgp neighbor add 10.0.0.2 as 65002
+gobgp global rib add 192.0.2.0/24 nexthop 10.0.0.1 community 65001:100
+gobgp global rib add -a ipv6 2001:db8:1::/48 nexthop 2001:db8::1
+gobgp global rib add -a evpn macadv aa:bb:cc:dd:ee:ff 192.0.2.5 etag 100 label 200 rd 65001:200 rt 65001:200 encap vxlan
+gobgp monitor global rib
+```
+
+- To change the address or the port, refer to [Settings](configuration.md).
+- To set a token or TLS, refer to [API security](api-security.md).
+
+The `gobgp` command cannot send a token. If the daemon has a token, use a different client.
+
+BloodyBGP does not support server reflection. Thus, `grpcurl` must have the `.proto` files from `src/grpc/proto`.
+
+## Supported calls
+
+The API has 59 calls. BloodyBGP supports 11 calls fully and 27 calls with limits. The other 21 calls give `UNIMPLEMENTED`.
+
+If a request has a field that BloodyBGP cannot use, BloodyBGP refuses the request. The error gives the name of the field. There are two exceptions: `afi_safis[].config.enabled` and the `family` of `ListRpki` have no effect.
+
+### Daemon and peers
+
+| Call | Support | Notes |
+|---|---|---|
+| `GetBgp` | full | |
+| `StartBgp` | limits | Always `FAILED_PRECONDITION`. BGP operates while the daemon operates |
+| `StopBgp` | none | Stop the daemon with `SIGTERM` |
+| `AddPeer` | limits | Refer to [Peers](#peers) |
+| `UpdatePeer` | limits | Refer to [Peers](#peers) |
+| `DeletePeer` | full | |
+| `ListPeer` | limits | The message counters are totals. There is no local address |
+| `ResetPeer` | limits | Hard, or soft for import, export, or both. No `communication` |
+| `ShutdownPeer` | limits | The session starts again after the connect-retry time. No `communication` |
+| `EnablePeer` | full | |
+| `DisablePeer` | limits | The peer stays disabled until `EnablePeer`. No `communication` |
+| `WatchEvent` | limits | Refer to [Events](#events) |
+| `AddPeerGroup`, `DeletePeerGroup`, `ListPeerGroup`, `UpdatePeerGroup` | none | |
+| `AddDynamicNeighbor`, `ListDynamicNeighbor`, `DeleteDynamicNeighbor` | none | |
+
+### Routes
+
+| Call | Support | Notes |
+|---|---|---|
+| `AddPath` | limits | All eight address families, only in the global table |
+| `AddPathStream` | limits | BloodyBGP applies each message when it arrives |
+| `DeletePath` | limits | By route, by UUID, all routes of a family, or all routes |
+| `ListPath` | limits | Global, adj-in, and adj-out. Exact, longer, shorter, and longest match |
+| `GetTable` | limits | Global, adj-in, and adj-out |
+| `AddVrf`, `DeleteVrf`, `ListVrf` | none | |
+
+### Policies
+
+| Call | Support | Notes |
+|---|---|---|
+| `AddPolicy`, `DeletePolicy`, `SetPolicies` | limits | Refer to [Policies](#policies-1) |
+| `ListPolicy` | limits | It fails if the API cannot describe one of the policies |
+| `AddDefinedSet`, `DeleteDefinedSet`, `ListDefinedSet` | limits | No tag sets or next-hop sets |
+| `AddStatement`, `DeleteStatement`, `ListStatement` | limits | Refer to [Policies](#policies-1) |
+| `AddPolicyAssignment`, `DeletePolicyAssignment`, `ListPolicyAssignment`, `SetPolicyAssignment` | full | Global, or for one peer |
+
+### RPKI, BMP, and other functions
+
+| Call | Support | Notes |
+|---|---|---|
+| `AddRpki` | limits | No `lifetime` |
+| `DeleteRpki`, `ResetRpki` | full | |
+| `ListRpki`, `ListRpkiTable` | limits | The number of records is the total of all caches |
+| `EnableRpki`, `DisableRpki` | none | Add or remove the cache |
+| `AddBmp` | limits | The policy is `PRE`, `POST`, or `BOTH`. No statistics, `sys_name`, or `sys_descr` |
+| `DeleteBmp`, `ListBmp` | full | |
+| `EnableZebra`, `EnableMrt`, `DisableMrt` | none | |
+| `SetLogLevel` | none | |
+| `AddTcpAoKeychain`, `UpdateTcpAoKeychain`, `DeleteTcpAoKeychain`, `ListTcpAoKeychain` | none | |
+
+> **Caution:** In `ResetPeer`, `ShutdownPeer`, `EnablePeer`, and `DisablePeer`, an empty address means all peers. `DeletePath` without a route, a UUID, or a family removes all local routes. GoBGP does the same.
+
+## Peers
+
+`AddPeer` and `UpdatePeer` accept these settings:
+
+- address, AS number, description, password, and port (default 179)
+- passive mode and timers
+- address families
+- multihop and TTL security
+- route reflector client
+- Graceful Restart
+- ADD-PATH for the unicast families
+- policies
+
+BloodyBGP does not support BFD, TCP-AO, route server clients, a local AS number for each peer, or the removal of private AS numbers. You cannot set a local address, a local port, or a prefix limit through this API.
+
+If the API cannot express a setting of a peer, `UpdatePeer` keeps that setting.
+
+### Passwords
+
+`auth_password` sets the TCP MD5 password. It has 1 to 80 bytes. On macOS, BloodyBGP refuses it with `UNIMPLEMENTED`.
+
+- The API never shows the password. In `ListPeer`, the field is always empty.
+- An empty `auth_password` in `UpdatePeer` keeps the current password.
+- A new password resets the session.
+- To remove a password, use `bldctl neighbor update <ip> --no-password`.
+
+The `gobgp` command does not have an option for a password.
+
+> **Caution:** Without TLS, other persons on the network can read the password.
+
+### Address families of a peer
+
+IPv4 unicast and IPv6 unicast are always enabled. `afi_safis` adds the other families.
+
+| `afi_safis` | Result |
+|---|---|
+| It has a minimum of one other family | BloodyBGP enables that family and the two unicast families |
+| It has only the two unicast families | `UpdatePeer` removes the other families |
+| It has only one unicast family | BloodyBGP refuses the request |
+| It is empty | `UpdatePeer` keeps the families |
+
+## Routes
+
+| Family | Name in `gobgp` | Message |
+|---|---|---|
+| IPv4, IPv6 unicast | `ipv4`, `ipv6` | `IPAddressPrefix` |
+| VPNv4, VPNv6 | `vpnv4`, `vpnv6` | `LabeledVPNIPAddressPrefix` with one label |
+| EVPN | `evpn` | Route types 1 to 5 |
+| IPv4, IPv6 flowspec | `ipv4-flowspec`, `ipv6-flowspec` | `FlowSpecNLRI` |
+| BGP-LS | `ls` | `LsAddrPrefix` with a node, a link, or a prefix |
+
+### Binary fields
+
+You can use binary fields and typed fields. If a request has the two types, BloodyBGP uses `nlri_binary` and `pattrs_binary`.
+
+To receive binary fields, set `enable_nlri_binary`, `enable_attribute_binary`, or `enable_only_binary`. If a typed message cannot describe a route fully, the answer always has the binary field also.
+
+### Attributes
+
+These attributes go through the API only as `UnknownAttribute` with their binary value:
+
+| Attribute | Type |
+|---|---|
+| `TUNNEL_ENCAP` | 23 |
+| IPv6 extended communities | 25 |
+| `BGP-LS` | 29 |
+| `PREFIX_SID` | 40 |
+
+Thus, `gobgp` shows them as bytes. It cannot add a BGP-LS attribute such as `node-name`. For this, use [`bldctl`](address-families.md#bgp-ls).
+
+You cannot add these attributes:
+
+- For unicast routes: confederation segments in the AS path, AGGREGATOR, ATOMIC_AGGREGATE, and unknown attributes.
+- For all families: AIGP, ORIGINATOR_ID, and CLUSTER_LIST.
+
+### Special rules
+
+- **Next hop:** The IPv4 next hop `0.0.0.0` means the router ID. An IPv6 route must have a next hop.
+- **EVPN multicast:** The route must have a `PmsiTunnelAttribute` (RFC 7432).
+- **EVPN Ethernet segment:** For an ESI of type 1, 2, or 3, BloodyBGP adds the ES-Import route target, as GoBGP does.
+- **EVPN MAC mobility:** If a different router advertises the same MAC address, BloodyBGP adds the subsequent sequence number. It refuses a lower number.
+- **Flowspec:** A route has no next hop. BloodyBGP ignores a next hop in the request.
+- **Flowspec validation:** A rule that fails the validation has the mark `filtered`. It is never the best route.
+
+### Filters
+
+| Family | Filter for `ListPath` |
+|---|---|
+| Unicast | Prefix |
+| VPN | Prefix, with an optional `rd` |
+| EVPN | `a-d`, `macadv`, `multicast`, `esi`, or `prefix` |
+| Flowspec, BGP-LS | No filter |
+
+The adj-in table shows only accepted routes, because BloodyBGP does not keep rejected routes. Thus, `received` is equal to `accepted`.
+
+BloodyBGP reads a table in small parts so that BGP can continue. Thus, routes can change while you read the table.
+
+## Policies
+
+- A community set has exact values. Regular expressions are not permitted.
+- An AS path set can have `^N_`, `_N$`, `^N$`, and `_N_`.
+- A neighbor condition has one IPv4 address.
+- A policy of a peer replaces the global policy.
+- You can list, assign, and remove a policy that comes from the configuration file or the HTTP API. You cannot change it through gRPC.
+- If `afi_safi_in` has some families, but not all eight, BloodyBGP makes one statement for each family.
+
+## Events
+
+`WatchEvent` can send these events:
+
+- a change of the state of a peer
+- a new best route
+- a received route, before or after the policy
+- End-of-RIB
+
+`init` operates only for best routes and for routes after the policy.
+
+- BloodyBGP can send the same best route again.
+- A withdrawal has no attributes.
+- When you remove a peer, there is no event.
+- If a client is too slow, BloodyBGP disconnects it with `RESOURCE_EXHAUSTED`.
+
+## Maximum values
+
+| Item | Maximum |
+|---|---|
+| Connections | 64 |
+| Calls for each connection | 32 |
+| Size of a message | 4 MiB |
+| Unfinished requests, total | 32 MiB |
+| Table lists at the same time | 8 |
+| `WatchEvent` calls at the same time | 64 |
+| Data that waits for each `WatchEvent` call | 8 MiB |
+
+> **Note:** For many EVPN MAC routes, put more than one route in each `AddPathStream` message. BloodyBGP examines the EVPN table one time for each message.
+
+## Differences from GoBGP
+
+BloodyBGP obeys the RFCs first, then GoBGP v4.12.0, then RustyBGP.
+
+### Security
+
+| Subject | GoBGP | BloodyBGP | Cause |
+|---|---|---|---|
+| Authentication | TLS client certificates | Token (RFC 6750). Necessary if the API is not local | Security |
+| Password in `ListPeer` | Shown | Not shown | Security |
+| `UpdatePeer` without a password | Removes the password | Keeps the password | The list does not show the password. Thus, a client cannot send it back |
+| TLS | Older versions also permitted | Only TLS 1.3 with ALPN `h2` | RFC 8446, RFC 9113 |
+
+### Requests
+
+| Subject | GoBGP | BloodyBGP | Cause |
+|---|---|---|---|
+| Fields without a function | Frequently ignored | Refused | A client must know that a setting has no effect |
+| Error codes | Frequently `UNKNOWN` | Specific codes, as in RustyBGP | Clients can use them |
+| Peer without `afi_safis` | Only the family of the peer address | The two unicast families | BloodyBGP always uses the two families |
+| Empty `afi_safis` in `UpdatePeer` | Default family | Keeps the families | Prevents an accidental change |
+| TTL of more than 255 | Value is cut | `INVALID_ARGUMENT` | A TTL has one octet |
+| `StartBgp`, `StopBgp` | Start and stop BGP | Not available | BGP operates with the daemon |
+| Soft reset for import | Uses stored routes | Sends Route Refresh (RFC 2918) | BloodyBGP does not keep rejected routes |
+| `enable_filtered` | Shows rejected routes | Refused | Same cause |
+| `communication` | Sent to the peer (RFC 9003) | Refused | Not supported |
+| `peer_address` for best routes and End-of-RIB events | Ignored | Used | Fewer unwanted events |
+| `init` for adj-in and End-of-RIB | Supported | Refused | BloodyBGP does not keep rejected routes |
+| Slow `WatchEvent` client | Events wait without a limit | Disconnected | Memory |
+
+### Routes and policies
+
+| Subject | GoBGP | BloodyBGP | Cause |
+|---|---|---|---|
+| `source_asn`, `source_id`, `neighbor_ip`, `identifier`, `no_implicit_withdraw` | Used or ignored | Refused | A local route always comes from the daemon |
+| Different families in one request | Not always examined | `INVALID_ARGUMENT` | The request is not clear |
+| Route that is too large for one UPDATE message | Accepted | Refused | BGP cannot send it (RFC 4271) |
+| First MAC mobility number | 0 | 1 | RFC 7432: no number is equal to 0 |
+| MAC route on the same Ethernet segment as a different router | Number increases | Number stays the same | RFC 7432: the MAC address did not move |
+| EVPN multicast route without a PMSI Tunnel | Accepted | Refused | RFC 7432 |
+| VPN route with more than one label | Accepted | Refused | RFC 8277: the capability is necessary |
+| Typed messages for the attributes 23, 25, 29, and 40 | Supported | Only binary | Not supported |
+| `local_pref_eq` or `med_eq` with the value 0 | Ignored | Agrees with 0 | The request has the value |
+| `ListPolicyAssignment` | All peers | Peers with their own policy | The other peers use the global policy |
+| `AddBmp` with `LOCAL` or `ALL` | Supported | Refused | Not supported |
+| `statistics_timeout`, `sys_name`, and `sys_descr` in `AddBmp`, `lifetime` in `AddRpki` | Used | Refused | Not supported |
+
+## Source files
+
+The `.proto` files in `src/grpc/proto` come from GoBGP v4.12.0 and keep their license. A program makes the files in `src/grpc/gen` from them. The command is at the start of `src/grpc/service.blood`.

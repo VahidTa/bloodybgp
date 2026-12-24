@@ -1,0 +1,574 @@
+/// JSON views and requests for the non-unicast families, shared by the HTTP API and `bldctl`.
+namespace bloodybgp
+
+/// One flowspec match component, for example `{"component": "destination-port", "value": "=80"}`.
+@derive(std.Json, Eq, Show)
+pub struct FlowMatchDto {
+    pub component: str,
+    pub value: str,
+}
+
+/// A BGP-LS node descriptor.
+@derive(std.Json, Eq, Show)
+pub struct LsNodeDto {
+    pub asn: Option<u32> = .None,
+    pub bgp_ls_id: Option<u32> = .None,
+    pub area_id: Option<u32> = .None,
+    pub router_id: str = "",
+}
+
+/// JSON view of one non-unicast route. Fields a family does not use keep their defaults.
+@derive(std.Json, Eq, Show)
+pub struct FamilyRouteView {
+    pub family: str,
+    /// Readable NLRI, unique per route in its family.
+    pub nlri: str,
+    /// The same NLRI as hex wire octets.
+    pub nlri_hex: str,
+    pub next_hop: str,
+    pub peer_ip: str,
+    pub origin: str,
+    pub as_path: str,
+    pub local_pref: u32,
+    pub med: Option<u32> = .None,
+    pub communities: Vec<str> = [],
+    pub ext_communities: Vec<str> = [],
+    pub large_communities: Vec<str> = [],
+    pub originator_id: Option<str> = .None,
+    pub cluster_list: Vec<str> = [],
+    pub is_ibgp: bool = false,
+    pub is_local: bool = false,
+    pub stale: bool = false,
+    /// False only for a flowspec rule that fails RFC 8955 §6 validation.
+    pub feasible: bool = true,
+    pub received_at_ms: u64 = 0u64,
+    pub route_type: str = "",
+    pub rd: str = "",
+    pub prefix: str = "",
+    /// L3VPN: 20-bit MPLS labels. EVPN: whole 24-bit label fields.
+    pub labels: Vec<u32> = [],
+    pub esi: str = "",
+    pub etag: Option<u32> = .None,
+    pub mac: str = "",
+    pub ip: str = "",
+    pub gateway: str = "",
+    pub matches: Vec<FlowMatchDto> = [],
+    pub ls_attributes: Vec<str> = [],
+    /// Other relayed attributes as `code:0xHEX`.
+    pub other_attributes: Vec<str> = [],
+}
+
+/// Body of `POST /rib?family=...` and `DELETE /rib?family=...`. Only the fields that identify the
+/// route matter when withdrawing. `nlri_hex` can replace all family-specific fields.
+@derive(std.Json, Eq, Show)
+pub struct FamilyRouteRequest {
+    pub next_hop: str = "",
+    pub origin: str = "igp",
+    pub local_pref: u32 = 100u32,
+    pub med: Option<u32> = .None,
+    pub communities: Vec<str> = [],
+    pub ext_communities: Vec<str> = [],
+    pub large_communities: Vec<str> = [],
+    pub nlri_hex: str = "",
+    /// L3VPN and EVPN.
+    pub rd: str = "",
+    /// L3VPN, EVPN type 5, and BGP-LS prefix NLRI.
+    pub prefix: str = "",
+    pub labels: Vec<u32> = [],
+    /// EVPN: `ethernet-ad`, `mac-ip`, `multicast`, `ethernet-segment`, `ip-prefix`.
+    /// BGP-LS: `node`, `link`, `prefix-v4`, `prefix-v6`.
+    pub route_type: str = "",
+    pub esi: str = "",
+    pub etag: u32 = 0u32,
+    pub mac: str = "",
+    pub ip: str = "",
+    pub gateway: str = "",
+    /// EVPN type 3, required there: label field (24 bits) of its ingress-replication PMSI tunnel.
+    pub pmsi_label: Option<u32> = .None,
+    /// Flowspec.
+    pub matches: Vec<FlowMatchDto> = [],
+    /// BGP-LS.
+    pub protocol: str = "",
+    pub identifier: u64 = 0u64,
+    pub local_node: Option<LsNodeDto> = .None,
+    pub remote_node: Option<LsNodeDto> = .None,
+    pub link_local_id: Option<u32> = .None,
+    pub link_remote_id: Option<u32> = .None,
+    pub interface_ip: str = "",
+    pub neighbor_ip: str = "",
+    /// `name=value` or `type=0xHEX`, as listed in `ls_attributes` of a view.
+    pub ls_attributes: Vec<str> = [],
+}
+
+fn format_family_ext_comms(ecs: Vec<ExtCommunity>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in ecs {
+        out.push(format_family_ext_community(c))
+    }
+    out
+}
+
+/// Fill the family-specific fields of a view.
+fn describe_family_nlri(n: FamilyNlri, mut v: FamilyRouteView) {
+    if family_is_vpn(n.family) {
+        if (try VpnNlri.from_nlri(n)) is .Ok(r) {
+            v.rd = r.rd.to_text()
+            v.prefix = r.prefix_text()
+            v.labels = r.labels.clone()
+        }
+    } else if family_is_flowspec(n.family) {
+        if (try FlowspecNlri.from_nlri(n)) is .Ok(r) {
+            for c in r.components {
+                v.matches.push(FlowMatchDto { component: flow_component_name(c.ctype()), value: c.value_text(r.is_v6) })
+            }
+        }
+    } else if n.family == FAM_BGPLS {
+        if (try LsNlri.from_nlri(n)) is .Ok(r) {
+            v.route_type = ls_nlri_type_name(r.nlri_type)
+        }
+    } else if (try EvpnRoute.from_nlri(n)) is .Ok(r) {
+        v.route_type = evpn_route_type_name(r.route_type())
+        match r {
+            .EthernetAd { rd, esi, etag, label } => {
+                v.rd = rd.to_text()
+                v.esi = format_colon_hex(esi.view_of())
+                v.etag = .Some(etag)
+                v.labels = [label]
+            },
+            .MacIp { rd, esi, etag, mac, ip, label1, label2 } => {
+                v.rd = rd.to_text()
+                v.esi = format_colon_hex(esi.view_of())
+                v.etag = .Some(etag)
+                v.mac = format_colon_hex(mac.view_of())
+                v.ip = format_next_hop_octets(ip.view_of())
+                v.labels = [label1]
+                if label2 is .Some(l2) {
+                    v.labels.push(l2)
+                }
+            },
+            .Multicast { rd, etag, ip } => {
+                v.rd = rd.to_text()
+                v.etag = .Some(etag)
+                v.ip = format_next_hop_octets(ip.view_of())
+            },
+            .EthernetSegment { rd, esi, ip } => {
+                v.rd = rd.to_text()
+                v.esi = format_colon_hex(esi.view_of())
+                v.ip = format_next_hop_octets(ip.view_of())
+            },
+            .IpPrefix { rd, esi, etag, prefix, len, gateway, label } => {
+                v.rd = rd.to_text()
+                v.esi = format_colon_hex(esi.view_of())
+                v.etag = .Some(etag)
+                v.prefix = "${format_addr_octets(gateway.len() == 16u64, prefix.view_of())}/$len"
+                v.gateway = format_next_hop_octets(gateway.view_of())
+                v.labels = [label]
+            },
+            .Unknown { .. } => (),
+        }
+    }
+}
+
+/// JSON view of a stored route. `peer` is the text address of the neighbour it came from.
+pub fn family_path_view(p: FamilyPath, peer: str) -> FamilyRouteView {
+    let v: FamilyRouteView = FamilyRouteView {
+        family: family_name(p.nlri.family),
+        nlri: p.nlri.to_text(),
+        nlri_hex: std.enc.hex_str(p.nlri.raw.view_of()),
+        next_hop: format_next_hop_octets(p.next_hop.view_of()),
+        peer_ip: peer.clone(),
+        origin: p.origin.to_name(),
+        as_path: format_as_path(p.as_path),
+        local_pref: p.local_pref,
+        med: p.med,
+        communities: format_comms(p.communities),
+        ext_communities: format_family_ext_comms(p.ext_communities),
+        large_communities: format_large_comms(p.large_communities),
+        originator_id: match p.originator_id {
+            .Some(id) => .Some(format_ipv4(id)),
+            .None => .None,
+        },
+        cluster_list: format_cluster_list(p.cluster_list),
+        is_ibgp: p.is_ibgp,
+        is_local: p.is_local,
+        stale: p.stale,
+        feasible: !p.infeasible,
+        received_at_ms: p.received_at_ms,
+    }
+    describe_family_nlri(p.nlri, mut v)
+    for a in p.other_attrs {
+        if a is .Unknown { code, data, .. } {
+            if code == ATTR_BGP_LS {
+                for t in parse_ls_tlvs(data.view_of()) ?? [] {
+                    v.ls_attributes.push(ls_attr_tlv_text(t))
+                }
+            } else {
+                v.other_attributes.push("$code:0x${std.enc.hex_str(data.view_of())}")
+            }
+        } else if a is .AtomicAggregate {
+            v.other_attributes.push("atomic-aggregate")
+        }
+    }
+    v
+}
+
+fn DaemonState.family_peer_name(d: DaemonState, p: FamilyPath) -> str {
+    if p.is_local {
+        return format_ipv4(d.local.router_id)
+    }
+    match d.find_peer_index(p.peer_ip) {
+        .Some(i) => d.peers[i].config.addr_str(),
+        .None => format_ipv4(p.peer_ip),
+    }
+}
+
+pub fn DaemonState.family_views(d: DaemonState, paths: Vec<FamilyPath>) -> Vec<FamilyRouteView> {
+    let out: Vec<FamilyRouteView> = Vec.with_capacity<FamilyRouteView>(paths.len())
+    for p in paths {
+        out.push(family_path_view(p, d.family_peer_name(p)))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+fn request_esi(s: str) -> Option<Vec<u8>> {
+    if s.is_empty() || s == "0" || s == "single-homed" {
+        return .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    }
+    try parse_colon_hex(s, 10u64)
+}
+
+fn evpn_from_request(req: FamilyRouteRequest) -> Result<EvpnRoute, str> {
+    let rd_opt: Option<RouteDistinguisher> = try parse_rd(req.rd)
+    let .Some(rd) = rd_opt else { return .Err("invalid or missing rd") }
+    let .Some(esi) = request_esi(req.esi) else { return .Err("esi must be 10 colon-separated hex octets") }
+    let label: u32 = if req.labels.is_empty() { 0u32 } else { req.labels[0u64] }
+    let ip: Vec<u8> = []
+    if !req.ip.is_empty() {
+        let parsed: Option<Vec<u8>> = try parse_ip_octets(req.ip)
+        let .Some(x) = parsed else { return .Err("invalid ip") }
+        ip = x
+    }
+    let route: EvpnRoute = if req.route_type == "ethernet-ad" {
+        .EthernetAd { rd, esi, etag: req.etag, label }
+    } else if req.route_type == "mac-ip" {
+        let mac_opt: Option<Vec<u8>> = try parse_colon_hex(req.mac, 6u64)
+        let .Some(mac) = mac_opt else { return .Err("invalid or missing mac") }
+        .MacIp {
+            rd,
+            esi,
+            etag: req.etag,
+            mac,
+            ip,
+            label1: label,
+            label2: if req.labels.len() > 1u64 { .Some(req.labels[1u64]) } else { .None },
+        }
+    } else if req.route_type == "multicast" {
+        .Multicast { rd, etag: req.etag, ip }
+    } else if req.route_type == "ethernet-segment" {
+        .EthernetSegment { rd, esi, ip }
+    } else if req.route_type == "ip-prefix" {
+        let pfx: Option<(Vec<u8>, u8, bool)> = try parse_prefix_octets(req.prefix)
+        let .Some((octets, len, is_v6)) = pfx else { return .Err("invalid or missing prefix") }
+        let gateway: Vec<u8> = []
+        if req.gateway.is_empty() {
+            push_u64_bytes(0u64, if is_v6 { 16u64 } else { 4u64 }, mut gateway)
+        } else {
+            let gw: Option<Vec<u8>> = try parse_ip_octets(req.gateway)
+            let .Some(x) = gw else { return .Err("invalid gateway") }
+            gateway = x
+        }
+        if gateway.len() != (if is_v6 { 16u64 } else { 4u64 }) {
+            return .Err("gateway and prefix must use the same IP version")
+        }
+        if !octets_all_zero(esi.view_of()) && !octets_all_zero(gateway.view_of()) {
+            return .Err("a gateway and an esi exclude each other")
+        }
+        .IpPrefix { rd, esi, etag: req.etag, prefix: octets, len, gateway, label }
+    } else {
+        return .Err("route_type must be ethernet-ad, mac-ip, multicast, ethernet-segment, or ip-prefix")
+    }
+    if !route.is_valid() {
+        return .Err("invalid or missing ip or label for this route type")
+    }
+    .Ok(route)
+}
+
+fn ls_node_from_dto(n: LsNodeDto, typ: u16) -> Result<LsTlv, str> {
+    let id: Vec<u8> = []
+    if !n.router_id.is_empty() {
+        let parsed: Option<Vec<u8>> = try parse_igp_router_id(n.router_id)
+        let .Some(x) = parsed else { return .Err("invalid router_id in node descriptor") }
+        id = x
+    }
+    .Ok(LsNodeDescriptor { asn: n.asn, bgp_ls_id: n.bgp_ls_id, area_id: n.area_id, igp_router_id: id }.to_tlv(typ))
+}
+
+fn ls_address_tlv(s: str, v4: u16, v6: u16) -> Result<LsTlv, str> {
+    let parsed: Option<Vec<u8>> = try parse_ip_octets(s)
+    let .Some(b) = parsed else { return .Err("invalid interface_ip or neighbor_ip") }
+    .Ok(LsTlv { typ: if b.len() == 4u64 { v4 } else { v6 }, value: b })
+}
+
+fn ls_from_request(req: FamilyRouteRequest) -> Result<LsNlri, str> {
+    let t: u16 = if req.route_type == "node" {
+        LS_NODE
+    } else if req.route_type == "link" {
+        LS_LINK
+    } else if req.route_type == "prefix-v4" {
+        LS_PREFIX_V4
+    } else if req.route_type == "prefix-v6" {
+        LS_PREFIX_V6
+    } else {
+        return .Err("route_type must be node, link, prefix-v4, or prefix-v6")
+    }
+    let proto: Option<u8> = try parse_ls_protocol(req.protocol)
+    let .Some(protocol) = proto else { return .Err("invalid or missing protocol") }
+    let tlvs: Vec<LsTlv> = []
+    let .Some(local) = req.local_node else { return .Err("missing local_node") }
+    match ls_node_from_dto(local, LS_TLV_LOCAL_NODE) {
+        .Ok(x) => tlvs.push(x.clone()),
+        .Err(m) => return .Err(m.clone()),
+    }
+    if t == LS_LINK {
+        let .Some(remote) = req.remote_node else { return .Err("missing remote_node") }
+        match ls_node_from_dto(remote, LS_TLV_REMOTE_NODE) {
+            .Ok(x) => tlvs.push(x.clone()),
+            .Err(m) => return .Err(m.clone()),
+        }
+        if req.link_local_id is .Some(lid) {
+            let value: Vec<u8> = []
+            push_u64_bytes(lid.to_u64(), 4u64, mut value)
+            push_u64_bytes((req.link_remote_id ?? 0u32).to_u64(), 4u64, mut value)
+            tlvs.push(LsTlv { typ: LS_TLV_LINK_IDS, value })
+        }
+        if !req.interface_ip.is_empty() {
+            match ls_address_tlv(req.interface_ip, LS_TLV_IPV4_INTERFACE, LS_TLV_IPV6_INTERFACE) {
+                .Ok(x) => tlvs.push(x.clone()),
+                .Err(m) => return .Err(m.clone()),
+            }
+        }
+        if !req.neighbor_ip.is_empty() {
+            match ls_address_tlv(req.neighbor_ip, LS_TLV_IPV4_NEIGHBOR, LS_TLV_IPV6_NEIGHBOR) {
+                .Ok(x) => tlvs.push(x.clone()),
+                .Err(m) => return .Err(m.clone()),
+            }
+        }
+    }
+    if t == LS_PREFIX_V4 || t == LS_PREFIX_V6 {
+        let pfx: Option<(Vec<u8>, u8, bool)> = try parse_prefix_octets(req.prefix)
+        let .Some((octets, len, is_v6)) = pfx else { return .Err("invalid or missing prefix") }
+        if is_v6 != (t == LS_PREFIX_V6) {
+            return .Err("prefix does not match route_type")
+        }
+        let value: Vec<u8> = [len]
+        push_all(octets.view_of(), mut value)
+        tlvs.push(LsTlv { typ: LS_TLV_IP_REACHABILITY, value })
+    }
+    let built: Option<LsNlri> = try LsNlri.new(t, protocol, req.identifier, move tlvs)
+    match built {
+        .Some(n) => .Ok(n.clone()),
+        .None => .Err("invalid BGP-LS descriptors"),
+    }
+}
+
+/// Build the NLRI a request describes. When `withdrawing`, fields outside the route key are optional.
+pub fn family_nlri_from_request(family: u8, req: FamilyRouteRequest, withdrawing: bool) -> Result<FamilyNlri, str> {
+    if !req.nlri_hex.is_empty() {
+        let raw: Option<Vec<u8>> = try parse_hex_bytes(req.nlri_hex)
+        let .Some(b) = raw else { return .Err("nlri_hex is not hexadecimal") }
+        let list: Option<FamilyNlriList> = try decode_family_nlri(family, b.view_of(), withdrawing, false)
+        let .Some(l) = list else { return .Err("nlri_hex is malformed") }
+        if l.routes.len() != 1u64 || l.dropped > 0u64 || !l.withdraw.is_empty() {
+            return .Err("nlri_hex must hold exactly one valid NLRI")
+        }
+        return .Ok(l.routes[0u64].clone())
+    }
+    if family_is_vpn(family) {
+        let rd_opt: Option<RouteDistinguisher> = try parse_rd(req.rd)
+        let .Some(rd) = rd_opt else { return .Err("invalid or missing rd") }
+        let labels: Vec<u32> = if withdrawing && req.labels.is_empty() { [0u32] } else { req.labels.clone() }
+        let built: Option<VpnNlri> = try VpnNlri.new(rd, req.prefix, labels)
+        let .Some(v) = built else { return .Err("invalid prefix or labels (exactly one 20-bit label is required)") }
+        if v.family() != family {
+            return .Err("prefix does not match the family")
+        }
+        return .Ok(v.to_nlri())
+    }
+    if family_is_flowspec(family) {
+        let parts: Vec<(str, str)> = []
+        for m in req.matches {
+            parts.push((m.component.clone(), m.value.clone()))
+        }
+        let built: Option<FlowspecNlri> = try FlowspecNlri.from_text(family == FAM_FLOWSPEC6, parts)
+        let .Some(f) = built else { return .Err("invalid or missing flowspec matches") }
+        return .Ok(f.to_nlri())
+    }
+    if family == FAM_BGPLS {
+        return match ls_from_request(req) {
+            .Ok(n) => .Ok(n.to_nlri()),
+            .Err(m) => .Err(m.clone()),
+        }
+    }
+    match evpn_from_request(req) {
+        .Ok(e) => .Ok(e.to_nlri()),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+/// Build the route a `POST /rib?family=...` request describes.
+pub fn family_path_from_request(family: u8, req: FamilyRouteRequest, now_ms: u64) -> Result<FamilyPath, str> {
+    let nlri: FamilyNlri = match family_nlri_from_request(family, req, false) {
+        .Ok(n) => n.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let origin_opt: Option<Origin> = try parse_origin(req.origin)
+    let .Some(origin) = origin_opt else { return .Err("origin must be igp, egp, or incomplete") }
+    let next_hop: Vec<u8> = []
+    if family_is_flowspec(family) {
+        if !req.next_hop.is_empty() {
+            return .Err("flowspec routes have no next_hop")
+        }
+    } else {
+        let nh: Option<Vec<u8>> = try parse_ip_octets(req.next_hop)
+        let .Some(b) = nh else { return .Err("invalid or missing next_hop") }
+        next_hop = family_next_hop_octets(family, b)
+    }
+    let p: FamilyPath = FamilyPath {
+        nlri,
+        peer_ip: 0u32,
+        peer_bgp_id: 0u32,
+        is_ibgp: false,
+        origin,
+        as_path: [],
+        next_hop,
+        med: req.med,
+        local_pref: req.local_pref,
+        received_at_ms: now_ms,
+        is_local: true,
+    }
+    for s in req.communities {
+        let c: Option<u32> = try parse_community(s)
+        let .Some(x) = c else { return .Err("invalid community: $s") }
+        p.communities.push(x)
+    }
+    for s in req.ext_communities {
+        let c: Option<ExtCommunity> = try parse_family_ext_community(s)
+        let .Some(x) = c else { return .Err("invalid ext_community: $s") }
+        p.ext_communities.push(x)
+    }
+    for s in req.large_communities {
+        let c: Option<LargeCommunity> = try parse_large_community(s)
+        let .Some(x) = c else { return .Err("invalid large_community: $s") }
+        p.large_communities.push(x)
+    }
+    if evpn_route_unusable(p.nlri, p.ext_communities) {
+        return .Err("an ip-prefix route needs a label, gateway, esi, or router-mac community")
+    }
+    if req.pmsi_label is .None && family == FAM_EVPN && p.nlri.key[0u64] == EVPN_MULTICAST {
+        return .Err("an EVPN multicast route needs pmsi_label")
+    }
+    if req.pmsi_label is .Some(l) {
+        if family != FAM_EVPN || req.route_type != "multicast" || l > 0xffffffu32 {
+            return .Err("pmsi_label needs an EVPN multicast route and a 24-bit value")
+        }
+        // Flags 0, tunnel type 6 (ingress replication), label, tunnel endpoint (RFC 6514 §5).
+        let data: Vec<u8> = [0u8, 6u8]
+        push_u64_bytes(l.to_u64(), 3u64, mut data)
+        push_all(p.next_hop.view_of(), mut data)
+        p.other_attrs.push(.Unknown { flags: ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, code: ATTR_PMSI_TUNNEL, data })
+    }
+    if !req.ls_attributes.is_empty() {
+        if family != FAM_BGPLS {
+            return .Err("ls_attributes belong to the ls family")
+        }
+        let tlvs: Vec<LsTlv> = []
+        for s in req.ls_attributes {
+            let t: Option<LsTlv> = try parse_ls_attr_tlv(s)
+            let .Some(x) = t else { return .Err("invalid ls_attribute: $s") }
+            if x.value.len() > 4096u64 {
+                return .Err("ls_attribute is too long")
+            }
+            tlvs.push(x)
+        }
+        tlvs.sort_by { a, b => cmp_ls_tlv(a, b) }
+        p.other_attrs.push(.Unknown { flags: ATTR_FLAG_OPTIONAL, code: ATTR_BGP_LS, data: encode_ls_attribute(tlvs) })
+    }
+    .Ok(p)
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP handlers
+// ---------------------------------------------------------------------------------------------
+
+/// `FAM_NONE` lets the unicast handler run: no `family` in the query, or a unicast name.
+fn family_of_request(req: http.Request) -> u8 {
+    family_from_name(query_param(req, "family") ?? "")
+}
+
+/// A misspelt family must not fall through to the unicast handler.
+fn unknown_request_family(req: http.Request) -> bool {
+    let f: str = query_param(req, "family") ?? ""
+    !f.is_empty() && (try parse_families([f])) is .Err(_)
+}
+
+fn handle_family_rib_get(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, family: u8) -> http.Response {
+    let views: Vec<FamilyRouteView> = std.sync.Shared.with_mutex(store, { d => d.family_views(d.family_routes(family)) })
+    http.Response.json(200u16, views)
+}
+
+fn handle_family_adj(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, peer_ip: u32, family: u8, inbound: bool) -> http.Response {
+    let views: Vec<FamilyRouteView> = std.sync.Shared.with_mutex(store, { d =>
+        d.family_views(if inbound { d.family_adj_in(peer_ip, family) } else { d.family_adj_out(peer_ip, family) })
+    })
+    http.Response.json(200u16, views)
+}
+
+fn handle_family_rib_post(
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    req: http.Request,
+    family: u8,
+    now_ms: u64,
+) -> http.Response {
+    let payload: FamilyRouteRequest = try {
+        req.json<FamilyRouteRequest>()?
+    } catch {
+        http.Answered { answer } => return answer,
+    }
+    let path: FamilyPath = match family_path_from_request(family, payload, now_ms) {
+        .Ok(p) => p.clone(),
+        .Err(m) => return http.Response.error_json(400u16, "invalid_route", m),
+    }
+    let (view, res): (FamilyRouteView, Result<bool, str>) = std.sync.Shared.with_mutex(store, { mut d =>
+        let v: FamilyRouteView = family_path_view(path, d.family_peer_name(path))
+        (v, d.inject_family_route(path.clone()))
+    })
+    match res {
+        .Ok(_) => http.Response.json(201u16, view),
+        .Err(m) => http.Response.error_json(400u16, "invalid_route", m),
+    }
+}
+
+fn handle_family_rib_delete(
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    req: http.Request,
+    family: u8,
+) -> http.Response {
+    let payload: FamilyRouteRequest = try {
+        req.json<FamilyRouteRequest>()?
+    } catch {
+        http.Answered { answer } => return answer,
+    }
+    let nlri: FamilyNlri = match family_nlri_from_request(family, payload, true) {
+        .Ok(n) => n.clone(),
+        .Err(m) => return http.Response.error_json(400u16, "invalid_route", m),
+    }
+    if std.sync.Shared.with_mutex(store, { mut d => d.withdraw_family_route(nlri) }) {
+        http.Response.no_content()
+    } else {
+        http.Response.error_json(404u16, "not_found", "local route not found")
+    }
+}

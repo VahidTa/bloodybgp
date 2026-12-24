@@ -9,6 +9,24 @@ pub struct GlobalConfigDto {
     pub listen_addr: str = "127.0.0.1",
     pub bgp_port: u16 = 1790u16,
     pub http_port: u16 = 8080u16,
+    /// Address of the HTTP API; empty means the same as `listen_addr`.
+    pub http_listen_addr: str = "",
+    /// Address and port of the gRPC API. Port `0` disables it.
+    pub grpc_listen_addr: str = "127.0.0.1",
+    pub grpc_port: u16 = 50051u16,
+    /// PEM certificate chain and private key files; set both to serve gRPC over TLS.
+    pub grpc_tls_cert: str = "",
+    pub grpc_tls_key: str = "",
+    /// Bearer token for the HTTP and gRPC APIs, inline or (better) from a file. Read at startup only.
+    pub api_token: str = "",
+    pub api_token_file: str = "",
+    /// RFC 8212: an external peer without an explicit import (export) policy has no received routes
+    /// accepted (is sent none). `BLOODYBGP_EBGP_REQUIRES_POLICY` wins over this key.
+    pub ebgp_requires_policy: bool = EBGP_REQUIRES_POLICY_DEFAULT,
+    /// Make planned restarts of the daemon graceful (RFC 4724), for peers with `gr_enabled`.
+    pub graceful_restart: bool = false,
+    /// Longest time in seconds to keep our routes back after such a restart.
+    pub gr_deferral_time: u16 = GR_DEFERRAL_DEFAULT_S,
 }
 
 /// JSON request body for `POST /rpki/rtr`.
@@ -80,6 +98,13 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
             max_prefixes: p.config.max_prefixes,
             admin_down: p.config.admin_down,
             max_tx_bytes: p.config.max_tx_bytes,
+            families: family_mask_names(p.config.families),
+            flowspec_validate: p.config.flowspec_validate,
+            prefix_sid: p.config.prefix_sid,
+            next_hop: p.config.next_hop.to_name(),
+            auth_password_set: p.config.auth.is_set(),
+            multihop_ttl: p.config.multihop_ttl,
+            ttl_security: p.config.ttl_security,
         })
     }
     let static_roas: Vec<RoaDto> = []
@@ -99,7 +124,7 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
     }
     let bmp_collectors: Vec<AddBmpRequest> = Vec.with_capacity<AddBmpRequest>(d.bmp_collectors.len())
     for bc in d.bmp_collectors {
-        bmp_collectors.push(AddBmpRequest { address: bc.address.clone(), port: bc.port })
+        bmp_collectors.push(AddBmpRequest { address: bc.address.clone(), port: bc.port, policy: bc.policy.clone() })
     }
     DaemonConfig {
         global: GlobalConfigDto {
@@ -108,6 +133,16 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
             listen_addr: d.local.listen_addr.clone(),
             bgp_port: d.local.bgp_port,
             http_port: d.local.http_port,
+            http_listen_addr: d.api.http_listen_addr.clone(),
+            grpc_listen_addr: d.api.grpc_listen_addr.clone(),
+            grpc_port: d.api.grpc_port,
+            grpc_tls_cert: d.api.grpc_tls_cert.clone(),
+            grpc_tls_key: d.api.grpc_tls_key.clone(),
+            api_token: if d.api.token_set && d.api.token_file.is_empty() { API_TOKEN_REDACTED } else { "" },
+            api_token_file: d.api.token_file.clone(),
+            ebgp_requires_policy: d.ebgp_requires_policy,
+            graceful_restart: d.graceful_restart,
+            gr_deferral_time: d.gr_deferral_s,
         },
         prefix_sets,
         policies,
@@ -173,6 +208,13 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         if pr.remote_as == 0u32 {
             return .Err("peer remote_as must be > 0 for ${pr.peer_ip}")
         }
+        if pr.peer_port == 0u16 || pr.gr_restart_time > GR_RESTART_TIME_MAX {
+            return .Err("peer ${pr.peer_ip}: peer_port must be > 0 and gr_restart_time at most $GR_RESTART_TIME_MAX")
+        }
+        if pr.hold_time == 1u16 || pr.hold_time == 2u16 {
+            // RFC 4271 §4.2.
+            return .Err("peer hold_time must be 0 or at least 3 for ${pr.peer_ip}")
+        }
         for pname in pr.import_policies {
             if !next_engine.has_policy(pname) {
                 return .Err("peer ${pr.peer_ip} references unknown import policy: $pname")
@@ -182,6 +224,14 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
             if !next_engine.has_policy(pname) {
                 return .Err("peer ${pr.peer_ip} references unknown export policy: $pname")
             }
+        }
+        let families: u16 = match (try parse_families(pr.families)) {
+            .Ok(m) => m,
+            .Err(_) => return .Err("peer ${pr.peer_ip} has an unknown address family"),
+        }
+        let next_hop: NextHopMode = match (try parse_next_hop_mode(pr.next_hop)) {
+            .Ok(m) => m,
+            .Err(_) => return .Err("peer ${pr.peer_ip}: next_hop must be unchanged or self"),
         }
         let pcfg: PeerConfig = PeerConfig {
             peer_ip: pip,
@@ -204,6 +254,26 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
             admin_down: pr.admin_down,
             peer_ip_v6: pip_v6,
             max_tx_bytes: pr.max_tx_bytes,
+            families,
+            flowspec_validate: pr.flowspec_validate,
+            prefix_sid: pr.prefix_sid,
+            next_hop,
+            auth: PeerSecret.new(pr.auth_password),
+            multihop_ttl: pr.multihop_ttl,
+            ttl_security: pr.ttl_security,
+        }
+        if tcp_md5_password_error(pr.auth_password) is .Some(why) {
+            return .Err("peer ${pr.peer_ip}: $why")
+        }
+        if ttl_settings_error(pr.multihop_ttl, pr.ttl_security) is .Some(why) {
+            return .Err("peer ${pr.peer_ip}: $why")
+        }
+        if pr.auth_password_set && pr.auth_password.is_empty() {
+            // An exported config does not carry the password: keep the one in use, or refuse.
+            match d.find_peer_index_str(pcfg.addr_str()) {
+                .Some(i) if d.peers[i].config.auth.is_set() => pcfg.auth = d.peers[i].config.auth.clone(),
+                _ => return .Err("peer ${pr.peer_ip}: auth_password_set is true but auth_password is missing"),
+            }
         }
         // Compare neighbors by address, not by internal key: distinct IPv6 peers may share a key.
         let addr: str = pcfg.addr_str()
@@ -240,7 +310,11 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         parsed_rtr.push((rip, rr.address.clone(), rr.port))
     }
 
-    let parsed_bmp: Vec<(u32, str, u16)> = Vec.with_capacity<(u32, str, u16)>(cfg.bmp_collectors.len())
+    if cfg.global.gr_deferral_time == 0u16 {
+        return .Err("gr_deferral_time must be at least 1 second")
+    }
+
+    let parsed_bmp: Vec<(u32, str, u16, str)> = Vec.with_capacity<(u32, str, u16, str)>(cfg.bmp_collectors.len())
     for br in cfg.bmp_collectors {
         let bip: u32 = match (try parse_ipv4(br.address)) {
             .Ok(ip) => ip,
@@ -249,13 +323,17 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         if br.port == 0u16 {
             return .Err("BMP collector port must be > 0 for ${br.address}")
         }
-        parsed_bmp.push((bip, br.address.clone(), br.port))
+        if bmp_policy_error(br.policy) is .Some(why) { return .Err("$why for ${br.address}") }
+        parsed_bmp.push((bip, br.address.clone(), br.port, br.policy.clone()))
     }
 
     // Phase 2: Reconcile live state (all validation succeeded).
     let ps_count: u64 = next_engine.prefix_sets.len()
     let pol_count: u64 = next_engine.policies.len()
     let policies_before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    d.ebgp_requires_policy = d.ebgp_policy_env ?? cfg.global.ebgp_requires_policy
+    d.graceful_restart = d.graceful_restart_set ?? cfg.global.graceful_restart
+    d.gr_deferral_s = cfg.global.gr_deferral_time
     d.policy = move next_engine
     d.global_import = PolicyAssignment {
         default_action: if cfg.default_import_accept { .Accept } else { .Reject },
@@ -295,11 +373,16 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
             .Some(idx) => {
                 let pip: u32 = d.peers[idx].config.peer_ip
                 d.set_peer_remote_as(pip, pcfg.remote_as, now_ms)
+                d.set_peer_auth(pip, pcfg.auth, now_ms)
+                d.set_peer_ttl(pip, pcfg.multihop_ttl, pcfg.ttl_security, now_ms)
                 // Hold time, Graceful Restart and ADD-PATH are negotiated in OPEN, so changes to them
                 // apply from the next session instead of dropping this one.
                 d.peers[idx].config.peer_port = pcfg.peer_port
                 d.peers[idx].config.add_path_send = pcfg.add_path_send
                 d.peers[idx].config.add_path_recv = pcfg.add_path_recv
+                d.peers[idx].config.families = pcfg.families
+                d.flowspec_dirty = d.flowspec_dirty || d.peers[idx].config.flowspec_validate != pcfg.flowspec_validate
+                d.peers[idx].config.flowspec_validate = pcfg.flowspec_validate
                 let was_admin_down: bool = d.peers[idx].config.admin_down
                 d.peers[idx].config.description = pcfg.description.clone()
                 d.peers[idx].config.hold_time = pcfg.hold_time
@@ -319,6 +402,7 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
                 d.peers[idx].config.export_policies = pcfg.export_policies.clone()
                 d.peers[idx].config.default_import_accept = pcfg.default_import_accept
                 d.peers[idx].config.default_export_accept = pcfg.default_export_accept
+                d.set_peer_family_options(idx, pcfg.prefix_sid, pcfg.next_hop)
                 peers_updated += 1u64
             },
             .None => {
@@ -329,6 +413,7 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         }
     }
 
+    d.drop_routes_without_policy()
     d.on_policies_changed(policies_before)
 
     // Reconcile static ROAs and revalidate RIB (preserving RTR-learned VRPs).
@@ -339,32 +424,13 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     d.roas.apply_v6(roas_v6, [])
     d.on_roas_changed(roas_before)
 
-    // Reconcile RTR servers.
-    let next_rtr: Vec<RtrServerEntry> = Vec.with_capacity<RtrServerEntry>(parsed_rtr.len())
-    for (rip, raddr, rport) in parsed_rtr {
-        let kept: Option<RtrServerEntry> = .None
-        for existing in d.rtr_servers {
-            if existing.ip == rip && existing.port == rport {
-                kept = .Some(existing.clone())
-                break
-            }
-        }
-        match kept {
-            .Some(entry) => next_rtr.push(move entry),
-            .None => next_rtr.push(RtrServerEntry {
-                ip: rip,
-                address: raddr.clone(),
-                port: rport,
-                session: RtrSession.new(),
-            }),
-        }
-    }
-    let rtr_count: u64 = next_rtr.len()
-    d.rtr_servers = next_rtr
+    // Reconcile RTR servers. A removed cache takes its VRPs with it.
+    d.reconcile_rtr_servers(parsed_rtr)
+    let rtr_count: u64 = d.rtr_servers.len()
 
     // Reconcile BMP collectors.
     let next_bmp: Vec<BmpCollectorEntry> = Vec.with_capacity<BmpCollectorEntry>(parsed_bmp.len())
-    for (bip, baddr, bport) in parsed_bmp {
+    for (bip, baddr, bport, bpolicy) in parsed_bmp {
         let kept: Option<BmpCollectorEntry> = .None
         for existing in d.bmp_collectors {
             if existing.ip == bip && existing.port == bport {
@@ -373,11 +439,17 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
             }
         }
         match kept {
-            .Some(entry) => next_bmp.push(move entry),
+            .Some(entry) => {
+                // Another view of the routes needs a new snapshot, and so a new connection.
+                entry.overflowed = entry.overflowed || entry.policy != bpolicy
+                entry.policy = bpolicy.clone()
+                next_bmp.push(move entry)
+            },
             .None => next_bmp.push(BmpCollectorEntry {
                 ip: bip,
                 address: baddr.clone(),
                 port: bport,
+                policy: bpolicy.clone(),
             }),
         }
     }

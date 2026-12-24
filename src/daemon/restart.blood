@@ -1,0 +1,81 @@
+/// Graceful Restart (RFC 4724 §4.1) as the restarting speaker: what we claim in OPEN after a planned
+/// restart, and how long we keep our own routes back.
+namespace bloodybgp
+
+/// Default Selection_Deferral_Timer, as in GoBGP.
+pub const GR_DEFERRAL_DEFAULT_S: u16 = 360u16
+
+/// Start as a restarted speaker. Families that a Graceful Restart neighbor is configured for are
+/// deferred; without such a neighbor there is nothing to do. Call after loading the configuration.
+pub fn DaemonState.begin_restart(mut d: DaemonState) {
+    let deferred: u16 = 0u16
+    for i in 0u64..d.peers.len() {
+        deferred = deferred | d.gr_awaited(i)
+    }
+    d.gr_deferred = deferred
+    d.gr_deferral_deadline_ms = 0u64
+}
+
+/// Families whose End-of-RIB is still expected from a neighbor. Neighbors without Graceful Restart
+/// and those that are restarting themselves are not waited for (RFC 4724 §4.1).
+fn DaemonState.gr_awaited(d: DaemonState, idx: u64) -> u16 {
+    let c: PeerConfig = d.peers[idx].config
+    if !c.gr_enabled || c.admin_down {
+        return 0u16
+    }
+    if !(d.peers[idx].fsm.state is .Established) {
+        return GR_UNICAST | c.families
+    }
+    if d.peers[idx].fsm.adv_gr_restart_time is .None || d.peers[idx].fsm.peer_gr_restarting {
+        return 0u16
+    }
+    let usable: u16 = d.peers[idx].fsm.neg_families
+        | (if d.peers[idx].fsm.supports_ipv4 { GR_V4_UNICAST } else { 0u16 })
+        | (if d.peers[idx].fsm.supports_ipv6 { GR_V6_UNICAST } else { 0u16 })
+    d.peers[idx].fsm.peer_gr_families & usable & (ALL_FAMILIES ^ d.peers[idx].eor_seen)
+}
+
+/// The Selection_Deferral_Timer runs from the first session after the restart.
+fn DaemonState.start_deferral_timer(mut d: DaemonState, now_ms: u64) {
+    if d.gr_deferred != 0u16 && d.gr_deferral_deadline_ms == 0u64 {
+        d.gr_deferral_deadline_ms = now_ms + d.gr_deferral_s.to_u64() * 1_000u64
+    }
+}
+
+/// Send the families nobody has to be waited for any more, or all of them once the timer expired:
+/// the routes first, then End-of-RIB.
+fn DaemonState.tick_deferral(mut d: DaemonState, now_ms: u64) {
+    if d.gr_deferred == 0u16 {
+        return
+    }
+    let awaited: u16 = 0u16
+    if d.gr_deferral_deadline_ms == 0u64 || now_ms < d.gr_deferral_deadline_ms {
+        for i in 0u64..d.peers.len() {
+            awaited = awaited | d.gr_awaited(i)
+        }
+    }
+    let ready: u16 = d.gr_deferred & (ALL_FAMILIES ^ awaited)
+    if ready == 0u16 {
+        return
+    }
+    d.gr_deferred = d.gr_deferred & awaited
+    for i in 0u64..d.peers.len() {
+        if !(d.peers[i].fsm.state is .Established) {
+            continue
+        }
+        let out: Vec<BgpMessage> = []
+        d.dump_rib_for_peer(i, (ready & GR_V4_UNICAST) != 0u16, (ready & GR_V6_UNICAST) != 0u16, mut out)
+        d.dump_families_for_peer(i, ready, mut out)
+        for m in move out {
+            d.peers[i].outbox.push(move m)
+        }
+    }
+}
+
+/// What the next OPEN to this neighbor says about our restart. The operator asked for Graceful
+/// Restart, and BloodyBGP does not forward traffic itself, so forwarding was not interrupted
+/// (RFC 4724 §4.1 leaves the Forwarding State bit to configuration).
+fn DaemonState.load_restart_state(d: DaemonState, idx: u64, mut f: PeerFsm) {
+    f.adv_gr_restarting = d.gr_deferred != 0u16
+    f.adv_gr_forwarding = if f.adv_gr_restarting { ALL_FAMILIES } else { d.peers[idx].gr_forwarding }
+}

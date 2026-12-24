@@ -1,0 +1,164 @@
+/// Rules shared by everything that advertises IPv4 or IPv6 unicast routes: what a peer gets to see,
+/// with which next hop, and whether the result fits in a message.
+namespace bloodybgp
+
+const V6_UNSPECIFIED: Ipv6Addr = Ipv6Addr { hi: 0u64, lo: 0u64 }
+
+/// `::ffff:a.b.c.d`. Used as our own next hop for IPv6 routes on an IPv4 session.
+pub fn v4_mapped_v6(ip: u32) -> Ipv6Addr {
+    Ipv6Addr { hi: 0u64, lo: 0xFFFF_0000_0000u64 | ip.to_u64() }
+}
+
+/// `true` when our own address replaces the route's next hop: towards another AS, except for a local
+/// route with an explicit next hop, and wherever a local route leaves it unspecified.
+fn uses_self_next_hop(is_local: bool, unspecified: bool, peer_is_ibgp: bool) -> bool {
+    if is_local { unspecified } else { !peer_is_ibgp }
+}
+
+/// Drop communities that must not cross an AS border (RFC 4360 §6, type bit 0x40).
+fn drop_non_transitive(mut ecs: Vec<ExtCommunity>) {
+    if ecs.is_empty() {
+        return
+    }
+    let kept: Vec<ExtCommunity> = Vec.with_capacity<ExtCommunity>(ecs.len())
+    for c in ecs {
+        if ((c.raw >> 62u64) & 1u64) == 0u64 { kept.push(c) }
+    }
+    ecs = kept
+}
+
+/// Box the attributes a route has to carry along. Returns `false` if one makes the route unusable.
+/// PREFIX_SID on unicast routes stays inside the AS: it is ignored from external peers and not sent
+/// to them (RFC 8669 §4, §8).
+fn keep_other_attrs(attrs: Vec<PathAttr>, is_ibgp: bool, mut out: Option<Box<Vec<PathAttr>>>) -> bool {
+    match relay_attrs(FAM_NONE, attrs, is_ibgp) {
+        .Some(kept) => {
+            if !kept.is_empty() { out = .Some(Box.new(kept.clone())) }
+            true
+        },
+        .None => false,
+    }
+}
+
+fn push_other_attrs(other: Option<Box<Vec<PathAttr>>>, to_ibgp: bool, mut attrs: Vec<PathAttr>) {
+    if other is .Some(b) {
+        for list in b.view_of() {
+            for a in list {
+                if !to_ibgp && a is .Unknown { code, .. } && code == ATTR_PREFIX_SID { continue }
+                attrs.push(a.clone())
+            }
+        }
+    }
+}
+
+/// `path` as `peer_ip` is meant to see it, or `None` if split horizon, reflection rules (RFC 4456), a
+/// well-known community, or export policy keeps it back.
+pub fn export_v4_path(
+    local_as: u32,
+    local_ip: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    peer_is_rr_client: bool,
+    path: Path,
+    export_policy: Option<CompiledPolicyChain>,
+) -> Option<Path> {
+    if path.peer_ip == peer_ip || blocks_advertisement(path.communities, peer_is_ibgp) {
+        return .None
+    }
+    if path.is_ibgp && !path.is_local && peer_is_ibgp && !path.from_rr_client && !peer_is_rr_client {
+        return .None
+    }
+    let w: Path = path.clone()
+    if !peer_is_ibgp && !path.is_local {
+        // RFC 4271 §5.1.4: a MED from one neighboring AS stays out of others. Policy may set a new one.
+        w.med = .None
+    }
+    if uses_self_next_hop(path.is_local, path.next_hop == 0u32, peer_is_ibgp) {
+        w.next_hop = local_ip
+    }
+    if export_policy is .Some(chain) {
+        let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut w, peer_ip)
+        if disp is .Reject {
+            return .None
+        }
+    }
+    if !peer_is_ibgp {
+        w.as_path = prepend_as_path(w.as_path, local_as)
+        drop_non_transitive(mut w.ext_communities)
+    }
+    .Some(w)
+}
+
+/// IPv6 counterpart of [[export_v4_path]]. Without a known `local_v6` the next hop is left alone.
+pub fn export_v6_path(
+    local_as: u32,
+    local_v6: Option<Ipv6Addr>,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    peer_is_rr_client: bool,
+    path: Ipv6Path,
+    export_policy: Option<CompiledPolicyChain>,
+) -> Option<Ipv6Path> {
+    if path.peer_ip == peer_ip || blocks_advertisement(path.communities, peer_is_ibgp) {
+        return .None
+    }
+    if path.is_ibgp && !path.is_local && peer_is_ibgp && !path.from_rr_client && !peer_is_rr_client {
+        return .None
+    }
+    let w: Ipv6Path = path.clone()
+    if !peer_is_ibgp && !path.is_local {
+        w.med = .None
+    }
+    if local_v6 is .Some(own) && uses_self_next_hop(path.is_local, path.next_hop == V6_UNSPECIFIED, peer_is_ibgp) {
+        w.next_hop = own
+    }
+    if export_policy is .Some(chain) {
+        let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut w, peer_ip)
+        if disp is .Reject {
+            return .None
+        }
+    }
+    if !peer_is_ibgp {
+        w.as_path = prepend_as_path(w.as_path, local_as)
+        drop_non_transitive(mut w.ext_communities)
+    }
+    .Some(w)
+}
+
+/// Upper bound on the encoded size of `u`, without encoding it.
+fn update_len_bound(u: UpdateMessage) -> u64 {
+    let n: u64 = 23u64 + 9u64 * (u.nlri.len() + u.withdrawn.len())
+    for a in u.attrs {
+        n += match a {
+            .AsPath(segs) => {
+                // Counted twice: a 2-byte session adds AS4_PATH.
+                let s: u64 = 8u64
+                for seg in segs { s += 2u64 * (2u64 + 4u64 * seg.asns.len()) }
+                s
+            },
+            .Communities(cs) => 4u64 + 4u64 * cs.len(),
+            .ExtCommunities(cs) => 4u64 + 8u64 * cs.len(),
+            .LargeCommunities(cs) => 4u64 + 12u64 * cs.len(),
+            .ClusterList(ids) => 4u64 + 4u64 * ids.len(),
+            .MpReachNlri { next_hop, nlri, .. } => 9u64 + next_hop.len() + 21u64 * nlri.len(),
+            .MpUnreachNlri { withdrawn, .. } => 7u64 + 21u64 * withdrawn.len(),
+            .Unknown { data, .. } => 16u64 + data.len(),
+            .MpReachFamily { .. } | .MpUnreachFamily { .. } => BGP_MAX_MSG_LEN,
+            _ => 8u64,
+        }
+    }
+    n
+}
+
+/// `true` if `u` fits in one BGP message (RFC 4271 §4.1). Only borderline messages are encoded.
+fn unicast_update_fits(u: UpdateMessage, opts: WireOpts) -> bool {
+    update_len_bound(u) <= BGP_MAX_MSG_LEN || update_fits(u, opts)
+}
+
+/// Withdraw everything `u` would have announced.
+fn withdraw_instead(u: UpdateMessage) -> UpdateMessage {
+    convert_to_treat_as_withdraw(
+        u.withdrawn.clone(), u.attrs.clone(), u.nlri.clone(), u.withdrawn_path_ids.clone(),
+        u.nlri_path_ids.clone(), u.mp_reach_path_ids.clone(), u.mp_unreach_path_ids.clone(), 0u8,
+    )
+}

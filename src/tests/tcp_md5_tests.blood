@@ -1,0 +1,176 @@
+/// TCP MD5 passwords: kernel struct layout, secrecy, fail-closed validation, and signed live sessions.
+namespace bloodybgp
+
+fn md5_cfg(ip: str, password: str) -> DaemonConfig {
+    DaemonConfig { peers: [AddPeerRequest { peer_ip: ip.clone(), remote_as: 65002u32, auth_password: password.clone() }] }
+}
+
+/// Peer with a password, bypassing the platform check that guards config and API input.
+fn md5_daemon(ip: str, password: str) -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4(ip)?
+    let _ = d.add_peer(PeerConfig {
+        peer_ip: a, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x",
+        auth: PeerSecret.new(password),
+    })
+    d
+}
+
+test "tcp_md5sig matches the Linux struct layout" {
+    let v4: std.sys.SocketAddr = parse_ip_socket_addr("10.1.2.3", 1790u16)?
+    let raw: Vec<u8> = encode_tcp_md5sig(v4, PeerSecret.new("abc"), false)
+    assert raw.len() == 216u64
+    // sockaddr_in: family AF_INET (2), port 0, address.
+    assert raw[0u64] == 2u8 && raw[1u64] == 0u8 && raw[2u64] == 0u8 && raw[3u64] == 0u8
+    assert raw[4u64] == 10u8 && raw[5u64] == 1u8 && raw[6u64] == 2u8 && raw[7u64] == 3u8
+    // tcpm_flags, tcpm_prefixlen, tcpm_keylen (u16), tcpm_ifindex (i32), then the key at 136.
+    assert raw[128u64] == 0u8 && raw[129u64] == 0u8
+    assert raw[130u64] == 3u8 && raw[131u64] == 0u8
+    assert raw[136u64] == 97u8 && raw[137u64] == 98u8 && raw[138u64] == 99u8 && raw[139u64] == 0u8
+
+    // IPv4 neighbor on an IPv6 socket: AF_INET6 (10) with ::ffff:10.1.2.3 at offset 8.
+    let mapped: Vec<u8> = encode_tcp_md5sig(v4, PeerSecret.new("abc"), true)
+    assert mapped.len() == 216u64 && mapped[0u64] == 10u8
+    assert mapped[17u64] == 0u8 && mapped[18u64] == 0xFFu8 && mapped[19u64] == 0xFFu8
+    assert mapped[20u64] == 10u8 && mapped[23u64] == 3u8
+
+    let v6: std.sys.SocketAddr = parse_ip_socket_addr("2001:db8::5", 1790u16)?
+    let six: Vec<u8> = encode_tcp_md5sig(v6, PeerSecret {}, true)
+    assert six[0u64] == 10u8 && six[8u64] == 0x20u8 && six[9u64] == 0x01u8 && six[23u64] == 5u8
+    // Empty secret means "delete the key".
+    assert six[130u64] == 0u8
+}
+
+test "password length limits and platform support are enforced" {
+    assert tcp_md5_password_error("") is .None
+    let long: str = ""
+    for _ in 0u64..81u64 { long.push("k") }
+    assert tcp_md5_password_error(long) is .Some(_)
+    assert (tcp_md5_password_error("ok") is .None) == tcp_md5_supported()
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut d, md5_cfg("10.0.0.2", long), 1u64) is .Err(_)
+    assert d.peers.is_empty()
+    assert (apply_daemon_config(mut d, md5_cfg("10.0.0.2", "ok"), 1u64) is .Ok(_)) == tcp_md5_supported()
+}
+
+test "password never appears in text, peer listings, or exported config" {
+    let d: DaemonState = md5_daemon("10.0.0.2", "hunter2-secret")?
+    assert !std.text.show(d.peers[0u64].config).contains("hunter2")
+    let summary: PeerSummary = peer_to_summary(d.peers[0u64])
+    assert summary.auth_password_set
+    assert !std.text.show(summary).contains("hunter2")
+    let exported: DaemonConfig = export_daemon_config(d)
+    assert exported.peers[0u64].auth_password.is_empty()
+    assert exported.peers[0u64].auth_password_set
+    // Loading the export back keeps the password instead of silently dropping it.
+    assert apply_daemon_config(mut d, exported, 5u64) is .Ok(_)
+    assert d.peers[0u64].config.auth == PeerSecret.new("hunter2-secret")
+    // On a daemon that does not know the password it is refused.
+    let fresh: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut fresh, exported, 5u64) is .Err(_)
+    assert fresh.peers.is_empty()
+}
+
+test "changing or removing a password resets the session" {
+    let d: DaemonState = md5_daemon("10.0.0.2", "one")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let _ = d.on_peer_connected(a, 1u64)
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 90u16, a)), 2u64)
+    let _ = d.on_peer_message(a, .Keepalive, 3u64)
+    let rev: u64 = d.md5_revision
+    d.set_peer_auth(a, PeerSecret.new("one"), 4u64)
+    assert d.status().established_count == 1u64 && d.md5_revision == rev
+    d.set_peer_auth(a, PeerSecret.new("two"), 5u64)
+    assert d.status().established_count == 0u64 && d.md5_revision > rev
+    assert d.md5_keys().len() == 1u64
+    d.set_peer_auth(a, PeerSecret {}, 6u64)
+    assert d.md5_keys().is_empty()
+}
+
+/// Run two daemons over loopback for up to `ticks` * 20 ms and report whether they reached Established.
+fn md5_pair_establishes(pass_a: str, pass_b: str, ip: str, ticks: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, SockOptBytes } {
+    let bind: std.sys.SocketAddr = parse_ip_socket_addr(ip, 0u16) catch { std.Malformed { .. } => return false }
+    let opened: Option<std.os.Fd> = try std.sys.Net.listen(bind, std.sys.ListenOptions { reuse_addr: true })
+    let .Some(la) = opened else { return false }
+    defer std.sys.Net.close_quiet(move la)
+    let opened_b: Option<std.os.Fd> = try std.sys.Net.listen(bind, std.sys.ListenOptions { reuse_addr: true })
+    let .Some(lb) = opened_b else { return false }
+    defer std.sys.Net.close_quiet(move lb)
+    let port_opt: Option<u16> = try std.sys.Net.local_port(la)
+    let port_a: u16 = port_opt ?? 0u16
+    let v6: Option<Ipv6Addr> = try parse_ipv6(ip)
+    let key: u32 = if v6 is .Some(k) { v6_peer_key(k) } else { 0x7F000001u32 }
+    let da: DaemonState = mk_test_daemon(65001u32, "1.1.1.1") catch { std.Malformed { .. } => return false }
+    let db: DaemonState = mk_test_daemon(65002u32, "2.2.2.2") catch { std.Malformed { .. } => return false }
+    let _ = da.add_peer(PeerConfig {
+        peer_ip: key, peer_port: 1u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "b",
+        peer_ip_v6: v6, auth: PeerSecret.new(pass_a),
+    })
+    let _ = db.add_peer_with_retry(PeerConfig {
+        peer_ip: key, peer_port: port_a, remote_as: 65001u32, hold_time: 90u16, passive: false, description: "a",
+        peer_ip_v6: v6, auth: PeerSecret.new(pass_b),
+    }, 100u64)
+    let sa = std.sync.Shared.new_mutex<DaemonState>(move da)
+    let sb = std.sync.Shared.new_mutex<DaemonState>(move db)
+    let up: bool = false
+    scope {
+        let ea = fork { run_bgp_engine(sa.share(), la, 5i64) }
+        let eb = fork { run_bgp_engine(sb.share(), lb, 5i64) }
+        for _ in 0u64..ticks {
+            let _ = try std.tasks.sleep(std.time.millis(20i64))
+            up = std.sync.Shared.with_mutex(sa, { d => d.status().established_count == 1u64 })
+                && std.sync.Shared.with_mutex(sb, { d => d.status().established_count == 1u64 })
+            if up { break }
+        }
+        std.tasks.Task.cancel(move ea)
+        std.tasks.Task.cancel(move eb)
+    }
+    release_daemon_store(move sa)
+    release_daemon_store(move sb)
+    up
+}
+
+test "live sessions need matching passwords" {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, std.tasks.PoolTasks } {
+        // Control: the harness itself works without passwords.
+        assert md5_pair_establishes("", "", "127.0.0.1", 150u64)
+        assert !md5_pair_establishes("alpha", "", "127.0.0.1", 60u64)
+        assert !md5_pair_establishes("", "alpha", "127.0.0.1", 60u64)
+        assert !md5_pair_establishes("alpha", "beta", "127.0.0.1", 60u64)
+        // Matching passwords work where the kernel supports them, and are never sent unsigned elsewhere.
+        assert md5_pair_establishes("alpha", "alpha", "127.0.0.1", if tcp_md5_supported() { 150u64 } else { 40u64 }) == tcp_md5_supported()
+        assert md5_pair_establishes("alpha", "alpha", "::1", if tcp_md5_supported() { 150u64 } else { 40u64 }) == tcp_md5_supported()
+    }
+}
+
+fn ttl_cfg(remote_as: u32, multihop: u8, gtsm: u8) -> PeerConfig {
+    PeerConfig {
+        peer_ip: 0x0A000002u32, peer_port: 179u16, remote_as, hold_time: 90u16, passive: true, description: "",
+        multihop_ttl: multihop, ttl_security: gtsm,
+    }
+}
+
+test "TTL follows the peer type, multihop, and TTL security" {
+    assert ttl_cfg(65002u32, 0u8, 0u8).socket_policy(65001u32).ttl == 1u8
+    assert ttl_cfg(65002u32, 5u8, 0u8).socket_policy(65001u32).ttl == 5u8
+    // Internal peers may be several hops away.
+    assert ttl_cfg(65001u32, 0u8, 0u8).socket_policy(65001u32).ttl == 0u8
+    let gtsm: PeerSocketPolicy = ttl_cfg(65002u32, 0u8, 254u8).socket_policy(65001u32)
+    assert gtsm.ttl == 255u8 && gtsm.min_ttl == 254u8
+    assert ttl_settings_error(5u8, 255u8) is .Some(_)
+    assert ttl_settings_error(5u8, 0u8) is .None
+    assert (ttl_settings_error(0u8, 255u8) is .None) == tcp_md5_supported()
+}
+
+test "changing TTL settings resets the session" {
+    let d: DaemonState = md5_daemon("10.0.0.2", "")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let _ = d.on_peer_connected(a, 1u64)
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 90u16, a)), 2u64)
+    let _ = d.on_peer_message(a, .Keepalive, 3u64)
+    d.set_peer_ttl(a, 0u8, 0u8, 4u64)
+    assert d.status().established_count == 1u64
+    d.set_peer_ttl(a, 3u8, 0u8, 5u64)
+    assert d.status().established_count == 0u64
+    assert export_daemon_config(d).peers[0u64].multihop_ttl == 3u8
+}

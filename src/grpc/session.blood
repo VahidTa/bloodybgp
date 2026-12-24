@@ -1,0 +1,515 @@
+/// One gRPC connection as a pure state machine: bytes in, bytes out, no sockets.
+///
+/// Authentication happens on the request HEADERS, before the method is looked up and before any
+/// message byte is looked at, so it covers unary, client-streaming and server-streaming calls alike.
+/// Everything a peer can make the daemon store is bounded by the limits below.
+namespace bloodybgp
+
+pub const GRPC_MAX_MESSAGE: u64 = 4_194_304u64
+const GRPC_MAX_STREAMS: u32 = 32u32
+const GRPC_STREAM_WINDOW: u32 = 262_144u32
+const GRPC_CONN_WINDOW: u32 = 1_048_576u32
+/// Unsent bytes above which a stream, or a whole connection, produces nothing more.
+const GRPC_STREAM_HIGH_WATER: u64 = 262_144u64
+const GRPC_CONN_HIGH_WATER: u64 = 1_048_576u64
+/// Partly received request bytes, over all connections.
+const GRPC_MAX_INBOUND: u64 = 33_554_432u64
+/// Table listings and watch streams running at the same time, over all connections.
+const GRPC_MAX_LISTINGS: u64 = 8u64
+const GRPC_MAX_WATCHERS: u64 = 64u64
+const GRPC_MAX_AUTH_FAILURES: u32 = 8u32
+const GRPC_FIRST_CALL_MS: u64 = 10_000u64
+const GRPC_REQUEST_IDLE_MS: u64 = 120_000u64
+const GRPC_STALL_MS: u64 = 60_000u64
+const GRPC_IDLE_MS: u64 = 900_000u64
+
+/// Resource use across all connections of the server.
+@derive(Copy, Eq, Show)
+pub struct GrpcUsage {
+    pub inbound: u64 = 0u64,
+    pub listings: u64 = 0u64,
+    pub watchers: u64 = 0u64,
+}
+
+/// What a call still has to send.
+enum GrpcOutput {
+    Nothing,
+    Items { list: Vec<Vec<u8>>, at: u64 },
+    Paths(PathCursor),
+    Roas(GrpcRoaCursor),
+    Watch(GrpcWatch),
+}
+
+struct GrpcCall {
+    id: u32,
+    rpc: GrpcRpc,
+    deframer: grpc.Deframer,
+    /// The single request message of a non-client-streaming call, held until END_STREAM.
+    request: Option<Vec<u8>> = .None,
+    held: u64 = 0u64,
+    deadline_ms: Option<u64> = .None,
+    last_rx_ms: u64,
+    recv_done: bool = false,
+    headers_sent: bool = false,
+    output: GrpcOutput = .Nothing,
+    /// The status has been sent or queued; only flow control may still hold bytes back.
+    finished: bool = false,
+    queued_seen: u64 = 0u64,
+    queued_since_ms: u64 = 0u64,
+}
+
+pub struct GrpcSession {
+    priv h2: http.H2Conn,
+    priv calls: Vec<GrpcCall>,
+    pub tx: std.bytes.Bytes,
+    pub tx_off: u64 = 0u64,
+    priv authed: bool = false,
+    priv auth_failures: u32 = 0u32,
+    priv born_ms: u64,
+    priv last_active_ms: u64,
+    /// The connection must be closed once `tx` has been written.
+    pub closing: bool = false,
+}
+
+pub fn GrpcSession.new(key: std.crypto.SipKey, now_ms: u64) -> GrpcSession {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let h2: http.H2Conn = http.H2Conn.open_with_key(.Server, http.H2Config {
+        mode: .Streaming,
+        max_streams: GRPC_MAX_STREAMS,
+        max_body: GRPC_MAX_MESSAGE,
+        max_send_body: GRPC_MAX_MESSAGE + 2u64 * GRPC_STREAM_HIGH_WATER,
+        max_send_buffered: 2u64 * GRPC_MAX_MESSAGE,
+        max_header_list: 16_384u64,
+        // Keepalive pings on a quiet watch stream are "idle" frames too.
+        max_idle_frames: 16_384u64,
+        initial_stream_window: GRPC_STREAM_WINDOW,
+        connection_window: GRPC_CONN_WINDOW,
+    }, key, mut tx)
+    GrpcSession { h2, calls: [], tx, born_ms: now_ms, last_active_ms: now_ms }
+}
+
+pub fn GrpcSession.unsent(s: GrpcSession) -> u64 {
+    s.tx.len() - s.tx_off
+}
+
+/// Whether more input may be read: not while the peer leaves our output unread.
+pub fn GrpcSession.wants_input(s: GrpcSession) -> bool {
+    !s.closing && s.unsent() < GRPC_CONN_HIGH_WATER
+}
+
+fn GrpcSession.find(s: GrpcSession, id: u32) -> Option<u64> {
+    for i in 0u64..s.calls.len() {
+        if s.calls[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn grpc_release_output(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut usage: GrpcUsage, mut c: GrpcCall) {
+    match c.output {
+        .Paths(_) | .Roas(_) => usage.listings -= 1u64,
+        .Watch(w) => {
+            usage.watchers -= 1u64
+            grpc_watch_close(store, w)
+        },
+        .Nothing | .Items { .. } => (),
+    }
+    c.output = .Nothing
+    usage.inbound -= c.held
+    c.held = 0u64
+    c.request = .None
+}
+
+/// Send the final status and free what the call holds.
+fn GrpcSession.finish(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut usage: GrpcUsage, i: u64, status: grpc.Status) {
+    if s.calls[i].finished {
+        return
+    }
+    grpc_release_output(store, mut usage, mut s.calls[i])
+    s.calls[i].finished = true
+    let id: u32 = s.calls[i].id
+    let sent: Result<(), http.H2Error> = if s.calls[i].headers_sent {
+        try s.h2.send_trailers(id, grpc.response_trailers(status, grpc.Metadata.new()), mut s.tx)
+    } else {
+        try s.h2.send_headers(id, grpc.trailers_only_headers(status, grpc.Metadata.new()), true, mut s.tx)
+    }
+    if sent is .Err(_) {
+        s.h2.reset(id, .Internal, mut s.tx)
+    }
+}
+
+/// Refuse a stream that never became a call.
+fn GrpcSession.refuse(mut s: GrpcSession, id: u32, end_stream: bool, status: grpc.Status) {
+    if (try s.h2.send_headers(id, grpc.trailers_only_headers(status, grpc.Metadata.new()), true, mut s.tx)) is .Err(_) {
+        s.h2.reset(id, .Internal, mut s.tx)
+    } else if !end_stream {
+        // Tell the client to stop sending a request nobody will read.
+        s.h2.reset(id, .NoError, mut s.tx)
+    }
+}
+
+fn grpc_bearer(m: grpc.Metadata) -> Option<str> {
+    let all: Vec<str> = m.get_all("authorization")
+    if all.len() == 1u64 { .Some(all[0u64].clone()) } else { .None }
+}
+
+fn GrpcSession.on_headers(mut s: GrpcSession, auth: ApiAuth, id: u32, fields: Vec<http.H2Field>, end_stream: bool, now_ms: u64) {
+    let head: grpc.RequestHead = match (try grpc.parse_request_headers(fields)) {
+        .Ok(h) => h,
+        .Err(st) => {
+            s.refuse(id, end_stream, st)
+            return
+        },
+    }
+    if !auth.allows(grpc_bearer(head.metadata)) {
+        s.auth_failures += 1u32
+        s.refuse(id, end_stream, grpc.Status.unauthenticated("missing or invalid API token"))
+        if s.auth_failures >= GRPC_MAX_AUTH_FAILURES {
+            s.h2.drain(mut s.tx)
+            s.closing = true
+        }
+        return
+    }
+    s.authed = true
+    let .Some(rpc) = grpc_rpc_from_path(head.path) else {
+        s.refuse(id, end_stream, grpc.Status.unimplemented("unknown method; this server implements api.GoBgpService (GoBGP v4)"))
+        return
+    }
+    if rpc.unsupported() is .Some(why) {
+        s.refuse(id, end_stream, grpc.Status.unimplemented(why))
+        return
+    }
+    if end_stream {
+        s.refuse(id, true, grpc.Status.invalid_argument("the request message is missing"))
+        return
+    }
+    s.calls.push(GrpcCall {
+        id,
+        rpc,
+        deframer: grpc.Deframer.new(head.encoding, grpc.EnvelopeLimits { max_recv_message_bytes: GRPC_MAX_MESSAGE, max_send_message_bytes: GRPC_MAX_MESSAGE }),
+        deadline_ms: match head.timeout_ns {
+            .Some(ns) => .Some(now_ms + std.num.min(ns / 1_000_000u64, 86_400_000u64)),
+            .None => .None,
+        },
+        last_rx_ms: now_ms,
+    })
+}
+
+/// Start answering: `reply` becomes the output of the call.
+fn GrpcSession.start_output(mut s: GrpcSession, mut usage: GrpcUsage, i: u64, move reply: GrpcReply) {
+    s.calls[i].output = match move reply {
+        .Items(list) => GrpcOutput.Items { list, at: 0u64 },
+        .Paths(c) => {
+            usage.listings += 1u64
+            GrpcOutput.Paths(c)
+        },
+        .Roas(c) => {
+            usage.listings += 1u64
+            GrpcOutput.Roas(c)
+        },
+        .Watch(w) => {
+            usage.watchers += 1u64
+            GrpcOutput.Watch(w)
+        },
+    }
+}
+
+fn grpc_check_room(rpc: GrpcRpc, usage: GrpcUsage) fails { grpc.Status } {
+    match rpc {
+        .ListPath | .ListRpkiTable => if usage.listings >= GRPC_MAX_LISTINGS {
+            fail grpc.Status.resource_exhausted("too many table listings are running; try again later")
+        },
+        .WatchEvent => if usage.watchers >= GRPC_MAX_WATCHERS {
+            fail grpc.Status.resource_exhausted("too many watch streams are open")
+        },
+        _ => (),
+    }
+}
+
+/// Handle request bytes of one call. A failure ends the call with that status.
+fn GrpcSession.on_data(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut usage: GrpcUsage, i: u64, bytes: Vec<u8>, end_stream: bool, now_ms: u64, wall_s: i64) needs { std.sys.Random } fails { grpc.Status } {
+    s.calls[i].last_rx_ms = now_ms
+    let streaming: bool = s.calls[i].rpc is .AddPathStream
+    if usage.inbound + bytes.len() > GRPC_MAX_INBOUND {
+        fail grpc.Status.resource_exhausted("the server is receiving too much request data; try again later")
+    }
+    usage.inbound += bytes.len()
+    s.calls[i].held += bytes.len()
+    let msgs: Vec<Vec<u8>> = []
+    s.calls[i].deframer.feed(bytes.view_of(), mut msgs)?
+    for m in move msgs {
+        if streaming {
+            grpc_add_path_stream(store, m.view_of(), now_ms)?
+        } else {
+            if s.calls[i].request is .Some(_) {
+                fail grpc.Status.invalid_argument("more than one request message")
+            }
+            s.calls[i].request = .Some(m)
+        }
+    }
+    if streaming && !s.calls[i].deframer.is_pending() {
+        usage.inbound -= s.calls[i].held
+        s.calls[i].held = 0u64
+    }
+    if !end_stream {
+        return
+    }
+    s.calls[i].deframer.finish()?
+    if streaming {
+        s.start_output(mut usage, i, GrpcReply.Items([[]]))
+        return
+    }
+    let .Some(payload) = s.calls[i].request.clone() else {
+        fail grpc.Status.invalid_argument("the request message is missing")
+    }
+    s.calls[i].request = .None
+    usage.inbound -= s.calls[i].held
+    s.calls[i].held = 0u64
+    let rpc: GrpcRpc = s.calls[i].rpc
+    grpc_check_room(rpc, usage)?
+    let reply: GrpcReply = grpc_dispatch(store, rpc, payload.view_of(), now_ms, wall_s)?
+    s.start_output(mut usage, i, move reply)
+}
+
+/// Feed received bytes. After a protocol error `closing` is set.
+pub fn GrpcSession.receive(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, auth: ApiAuth, mut usage: GrpcUsage, src: [u8], now_ms: u64, wall_s: i64) needs { std.sys.Random } {
+    let at: u64 = 0u64
+    s.last_active_ms = now_ms
+    loop {
+        if s.closing {
+            return
+        }
+        let step: Result<Option<http.H2StreamEvent>, http.H2Error> = try s.h2.receive_stream(src, mut at, mut s.tx)
+        let ev: Option<http.H2StreamEvent> = match move step {
+            .Ok(e) => e,
+            .Err(e) => {
+                if e.stream == 0u32 {
+                    s.closing = true
+                    return
+                }
+                s.drop_call(store, mut usage, e.stream)
+                continue
+            },
+        }
+        match move ev {
+            .None => {
+                if at >= src.len() { return }
+            },
+            .Some(e) => match move e {
+                .Headers { stream, headers, end_stream } => s.on_headers(auth, stream, headers, end_stream, now_ms),
+                .Data { stream, bytes, end_stream } => {
+                    let n: u64 = bytes.len()
+                    if s.find(stream) is .Some(i) {
+                        if end_stream { s.calls[i].recv_done = true }
+                        if !s.calls[i].finished {
+                            if (try s.on_data(store, mut usage, i, bytes, end_stream, now_ms, wall_s)) is .Err(st) {
+                                s.finish(store, mut usage, i, st)
+                            }
+                        }
+                    }
+                    if (try s.h2.release_stream_capacity_lazy(stream, n, mut s.tx)) is .Err(_) {
+                        s.closing = true
+                        return
+                    }
+                },
+                .Trailers { stream, .. } => {
+                    if s.find(stream) is .Some(i) {
+                        s.calls[i].recv_done = true
+                        s.finish(store, mut usage, i, grpc.Status.invalid_argument("request trailers are not allowed"))
+                    }
+                },
+                .Reset { stream, .. } => s.drop_call(store, mut usage, stream),
+                .Informational { .. } | .GoAway { .. } => (),
+            },
+        }
+    }
+}
+
+/// Forget a call whose stream is gone.
+fn GrpcSession.drop_call(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut usage: GrpcUsage, id: u32) {
+    if s.find(id) is .Some(i) {
+        grpc_release_output(store, mut usage, mut s.calls[i])
+        let _ = try std.Vec.swap_remove(mut s.calls, i)
+    }
+}
+
+/// Send one response message, with the headers before the first.
+fn GrpcSession.send_message(mut s: GrpcSession, i: u64, payload: Vec<u8>) fails { grpc.Status } {
+    let framed: Vec<u8> = grpc.frame_message(payload.view_of(), .Identity, grpc.EnvelopeLimits { max_recv_message_bytes: GRPC_MAX_MESSAGE, max_send_message_bytes: GRPC_MAX_MESSAGE })?
+    s.send_head(i)?
+    if (try s.h2.send_data(s.calls[i].id, framed.view_of(), false, mut s.tx)) is .Err(_) {
+        fail grpc.Status.resource_exhausted("the client is not reading the response")
+    }
+}
+
+fn GrpcSession.send_head(mut s: GrpcSession, i: u64) fails { grpc.Status } {
+    if s.calls[i].headers_sent {
+        return
+    }
+    if (try s.h2.send_headers(s.calls[i].id, grpc.response_headers(.Identity, grpc.Metadata.new()), false, mut s.tx)) is .Err(_) {
+        fail grpc.Status.internal("cannot send response headers")
+    }
+    s.calls[i].headers_sent = true
+}
+
+/// Produce at most one step of output for a call. Returns `true` when the call is complete.
+fn GrpcSession.step(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, i: u64, now_ms: u64, wall_s: i64) -> bool fails { grpc.Status } {
+    let batch: Vec<Vec<u8>> = []
+    let done: bool = false
+    // Take the output out, advance it and put it back.
+    let next: GrpcOutput = match move std.mem.replace<GrpcOutput>(mut s.calls[i].output, .Nothing) {
+        .Nothing => return false,
+        .Items { list, at } => {
+            let items: Vec<Vec<u8>> = move list
+            let pos: u64 = at
+            let bytes: u64 = 0u64
+            while pos < items.len() && bytes < 65_536u64 {
+                bytes += items[pos].len()
+                batch.push(std.mem.replace<Vec<u8>>(mut items[pos], []))
+                pos += 1u64
+            }
+            done = pos >= items.len()
+            GrpcOutput.Items { list: items, at: pos }
+        },
+        .Paths(cur) => {
+            let c: PathCursor = move cur
+            let (groups, ctx): (Vec<Vec<GrpcRoute>>, GrpcRouteCtx) = grpc_next_routes(store, mut c, now_ms, wall_s)
+            for g in groups { batch.push(grpc_encode_destination(g, ctx)) }
+            done = c.is_done()
+            GrpcOutput.Paths(c)
+        },
+        .Roas(cur) => {
+            let c: GrpcRoaCursor = move cur
+            batch = c.next()
+            done = batch.is_empty()
+            GrpcOutput.Roas(c)
+        },
+        .Watch(cur) => {
+            let w: GrpcWatch = move cur
+            if w.queue.is_empty() && w.has_init() { w.pump_init(store, now_ms, wall_s) }
+            let n: u64 = 0u64
+            while n < 64u64 {
+                let .Some(m) = w.pop() else { break }
+                batch.push(m)
+                n += 1u64
+            }
+            GrpcOutput.Watch(w)
+        },
+    }
+    s.calls[i].output = next
+    // A stream shows its headers at once, so a client sees that a quiet watch is open.
+    s.send_head(i)?
+    for m in batch {
+        s.send_message(i, m)?
+    }
+    done
+}
+
+/// Queue a round of events if the call is a watch stream.
+fn grpc_offer(mut c: GrpcCall, r: GrpcWatchRound) fails { grpc.Status } {
+    if !(c.output is .Watch(_)) {
+        return
+    }
+    if (move std.mem.replace<GrpcOutput>(mut c.output, .Nothing)) is .Watch(cur) {
+        let w: GrpcWatch = move cur
+        let done: Result<(), grpc.Status> = try w.offer(r)
+        c.output = GrpcOutput.Watch(w)
+        if done is .Err(st) { fail st }
+    }
+}
+
+fn grpc_has_output(c: GrpcCall) -> bool {
+    match c.output {
+        .Nothing => false,
+        .Items { .. } | .Paths(_) | .Roas(_) => true,
+        .Watch(w) => !c.headers_sent || !w.queue.is_empty() || w.has_init(),
+    }
+}
+
+/// Give a round of events to every watch stream, produce output within the flow-control limits, and
+/// apply timeouts. Returns `true` if more output could be produced right away.
+pub fn GrpcSession.pump(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, auth: ApiAuth, mut usage: GrpcUsage, round: Option<GrpcWatchRound>, now_ms: u64, wall_s: i64) -> bool {
+    let again: bool = false
+    let queued: u64 = 0u64
+    for i in 0u64..s.calls.len() { queued += s.h2.queued_out(s.calls[i].id) }
+    for i in 0u64..s.calls.len() {
+        if s.calls[i].finished { continue }
+        if round is .Some(r) {
+            if (try grpc_offer(mut s.calls[i], r)) is .Err(st) {
+                s.finish(store, mut usage, i, st)
+                continue
+            }
+        }
+        if s.calls[i].deadline_ms is .Some(at) && now_ms >= at {
+            s.finish(store, mut usage, i, grpc.Status.deadline_exceeded("deadline exceeded"))
+            continue
+        }
+        if !s.calls[i].recv_done && now_ms >= s.calls[i].last_rx_ms + GRPC_REQUEST_IDLE_MS {
+            s.finish(store, mut usage, i, grpc.Status.deadline_exceeded("no request data for ${GRPC_REQUEST_IDLE_MS / 1_000u64} seconds"))
+            continue
+        }
+        let rounds: u64 = 0u64
+        while grpc_has_output(s.calls[i]) {
+            if s.unsent() + queued >= GRPC_CONN_HIGH_WATER || s.h2.queued_out(s.calls[i].id) >= GRPC_STREAM_HIGH_WATER {
+                break
+            }
+            if rounds >= 8u64 {
+                again = true
+                break
+            }
+            rounds += 1u64
+            let before: u64 = s.h2.queued_out(s.calls[i].id)
+            match (try s.step(store, i, now_ms, wall_s)) {
+                .Ok(false) => (),
+                .Ok(true) => {
+                    s.finish(store, mut usage, i, grpc.Status.ok())
+                    break
+                },
+                .Err(st) => {
+                    s.finish(store, mut usage, i, st)
+                    break
+                },
+            }
+            queued = queued - before + s.h2.queued_out(s.calls[i].id)
+        }
+    }
+
+    // Retire finished calls, and reset streams whose client stopped reading.
+    let k: u64 = 0u64
+    while k < s.calls.len() {
+        let id: u32 = s.calls[k].id
+        let left: u64 = s.h2.queued_out(id)
+        if left == 0u64 || left != s.calls[k].queued_seen {
+            s.calls[k].queued_seen = left
+            s.calls[k].queued_since_ms = now_ms
+        }
+        let stalled: bool = left > 0u64 && now_ms >= s.calls[k].queued_since_ms + GRPC_STALL_MS
+        if stalled {
+            s.h2.reset(id, .Cancel, mut s.tx)
+            s.drop_call(store, mut usage, id)
+        } else if s.calls[k].finished && left == 0u64 {
+            if !s.calls[k].recv_done { s.h2.reset(id, .NoError, mut s.tx) }
+            s.drop_call(store, mut usage, id)
+        } else {
+            k += 1u64
+        }
+    }
+
+    if !s.calls.is_empty() {
+        s.last_active_ms = now_ms
+    } else if now_ms >= s.last_active_ms + GRPC_IDLE_MS && !s.closing {
+        s.h2.drain(mut s.tx)
+        s.closing = true
+    }
+    if auth.is_required() && !s.authed && now_ms >= s.born_ms + GRPC_FIRST_CALL_MS {
+        s.closing = true
+    }
+    again
+}
+
+/// Release everything the connection holds. Call exactly once, before dropping the session.
+pub fn GrpcSession.shutdown(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut usage: GrpcUsage) {
+    for i in 0u64..s.calls.len() {
+        grpc_release_output(store, mut usage, mut s.calls[i])
+    }
+    s.calls = []
+}

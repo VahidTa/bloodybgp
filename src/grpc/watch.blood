@@ -1,0 +1,596 @@
+/// Route changes collected for gRPC `WatchEvent` streams.
+///
+/// The BGP engine only appends small records here, and only while somebody is watching. The gRPC
+/// task drains them every tick, so a slow client can never hold the daemon lock or grow this queue.
+/// If the queue still fills up, `lost` is set and the affected streams end with an error instead of
+/// silently missing changes.
+namespace bloodybgp
+
+pub const WATCH_MAX_PREFIXES: u64 = 262_144u64
+pub const WATCH_MAX_UPDATES: u64 = 16_384u64
+pub const WATCH_MAX_UPDATE_PREFIXES: u64 = 262_144u64
+
+/// One UPDATE exactly as received, before import policy.
+@derive(Eq, Show)
+pub struct WatchUpdate {
+    pub peer_ip: u32,
+    pub peer_bgp_id: u32,
+    pub is_ibgp: bool,
+    pub at_ms: u64,
+    pub upd: UpdateMessage,
+}
+
+/// Session state of a peer the last time watchers were told about it.
+@derive(Copy, Eq, Show)
+pub struct WatchPeerMark {
+    pub key: u32,
+    pub state: FsmState,
+    pub admin_down: bool,
+    pub session_id: u64,
+}
+
+@derive(Eq, Show)
+pub struct WatchHub {
+    pub peer_subs: u32 = 0u32,
+    pub peer_marks: Vec<WatchPeerMark> = [],
+    pub best_subs: u32 = 0u32,
+    pub update_subs: u32 = 0u32,
+    pub best_v4: Vec<u64> = [],
+    pub best_v6: Vec<Ipv6Prefix> = [],
+    /// Table keys of the other families.
+    pub best_fam: Vec<Vec<u8>> = [],
+    pub updates: Vec<WatchUpdate> = [],
+    pub update_prefixes: u64 = 0u64,
+    pub best_lost: bool = false,
+    pub updates_lost: bool = false,
+}
+
+/// Record that the best path of an IPv4 prefix may have changed.
+pub fn WatchHub.note_best_v4(mut h: WatchHub, prefix: Prefix) {
+    if h.best_subs == 0u32 {
+        return
+    }
+    if h.best_v4.len() + h.best_v6.len() >= WATCH_MAX_PREFIXES {
+        h.best_lost = true
+        return
+    }
+    h.best_v4.push(prefix.to_key())
+}
+
+/// Record that the best path of an IPv6 prefix may have changed.
+pub fn WatchHub.note_best_v6(mut h: WatchHub, prefix: Ipv6Prefix) {
+    if h.best_subs == 0u32 {
+        return
+    }
+    if h.best_v4.len() + h.best_v6.len() >= WATCH_MAX_PREFIXES {
+        h.best_lost = true
+        return
+    }
+    h.best_v6.push(prefix)
+}
+
+/// Record that the best routes of these table keys may have changed.
+pub fn WatchHub.note_best_family(mut h: WatchHub, keys: Vec<Vec<u8>>) {
+    if h.best_subs == 0u32 {
+        return
+    }
+    if h.best_v4.len() + h.best_v6.len() + h.best_fam.len() + keys.len() > WATCH_MAX_PREFIXES {
+        h.best_lost = true
+        return
+    }
+    for k in keys { h.best_fam.push(k.clone()) }
+}
+
+/// Record an UPDATE received from a peer.
+pub fn WatchHub.note_update(mut h: WatchHub, peer_ip: u32, peer_bgp_id: u32, is_ibgp: bool, at_ms: u64, upd: UpdateMessage) {
+    if h.update_subs == 0u32 {
+        return
+    }
+    let count: u64 = upd.nlri.len() + upd.withdrawn.len() + 1u64
+    for attr in upd.attrs {
+        match attr {
+            .MpReachNlri { nlri, .. } => count += nlri.len(),
+            .MpUnreachNlri { withdrawn, .. } => count += withdrawn.len(),
+            .MpReachFamily { nlri, .. } => count += nlri.len(),
+            .MpUnreachFamily { withdrawn, .. } => count += withdrawn.len(),
+            _ => (),
+        }
+    }
+    if h.updates.len() >= WATCH_MAX_UPDATES || h.update_prefixes + count > WATCH_MAX_UPDATE_PREFIXES {
+        h.updates_lost = true
+        return
+    }
+    h.update_prefixes += count
+    h.updates.push(WatchUpdate { peer_ip, peer_bgp_id, is_ibgp, at_ms, upd: upd.clone() })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------------------------
+
+/// Paths per `TableEvent`, whatever `batch_size` asks for.
+const WATCH_MAX_BATCH: u64 = 64u64
+/// Encoded bytes a stream may have waiting for a slow client before it is ended.
+const WATCH_MAX_QUEUED_BYTES: u64 = 8_388_608u64
+/// Changed prefixes and updates turned into events per round.
+const WATCH_BEST_PER_ROUND: u64 = 8_192u64
+const WATCH_UPDATES_PER_ROUND: u64 = 1_024u64
+
+@derive(Copy, Eq, Show)
+pub enum GrpcWatchKind {
+    Best,
+    AdjIn,
+    PostPolicy,
+    Eor,
+}
+
+@derive(Eq, Show)
+pub struct GrpcWatchFilter {
+    pub kind: GrpcWatchKind,
+    /// Canonical neighbor address, or empty for every neighbor.
+    pub peer: str,
+}
+
+/// One `WatchEvent` stream.
+pub struct GrpcWatch {
+    pub filters: Vec<GrpcWatchFilter> = [],
+    pub peers: bool = false,
+    pub batch: u64 = WATCH_MAX_BATCH,
+    /// Stored routes still to be sent, for filters with `init`.
+    pub init_best: Option<PathCursor> = .None,
+    pub init_post: Option<PathCursor> = .None,
+    pub init_filters: Vec<GrpcWatchFilter> = [],
+    pub queue: Vec<Vec<u8>> = [],
+    pub queue_at: u64 = 0u64,
+    pub queued_bytes: u64 = 0u64,
+}
+
+fn GrpcWatch.has(w: GrpcWatch, kind: GrpcWatchKind) -> bool {
+    for f in w.filters {
+        if f.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn GrpcWatch.has_updates(w: GrpcWatch) -> bool {
+    w.has(.AdjIn) || w.has(.PostPolicy) || w.has(.Eor)
+}
+
+fn grpc_peer_event(kind: api.WatchEventResponse_PeerEvent_Type, peer: Option<api.Peer>) -> Vec<u8> {
+    api.WatchEventResponse.encode(api.WatchEventResponse {
+        event: .Some(.Peer(api.WatchEventResponse_PeerEvent { r#type: kind, peer: peer.clone() })),
+    })
+}
+
+fn DaemonState.watch_marks(d: DaemonState) -> Vec<WatchPeerMark> {
+    let out: Vec<WatchPeerMark> = Vec.with_capacity<WatchPeerMark>(d.peers.len())
+    for p in d.peers {
+        out.push(WatchPeerMark { key: p.config.peer_ip, state: p.fsm.state, admin_down: p.config.admin_down, session_id: p.session_id })
+    }
+    out
+}
+
+/// Check a `WatchEvent` request and subscribe. Pair with [[grpc_watch_close]].
+pub fn grpc_watch_open(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.WatchEventRequest, now_ms: u64, wall_s: i64) -> GrpcWatch fails { grpc.Status } {
+    let w: GrpcWatch = GrpcWatch {}
+    if req.batch_size != 0u32 && req.batch_size.to_u64() < WATCH_MAX_BATCH {
+        w.batch = req.batch_size.to_u64()
+    }
+    if req.peer is .Some(p) {
+        if p.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("peer has a field unknown to this API version") }
+        w.peers = true
+    }
+    if req.table is .Some(t) {
+        if t.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("table has a field unknown to this API version") }
+        if t.filters.len() > 64u64 { fail grpc.Status.invalid_argument("at most 64 table.filters are allowed") }
+        for f in t.filters {
+            if f.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("table.filters has a field unknown to this API version") }
+            if !f.peer_group.is_empty() { fail grpc.Status.unimplemented("table.filters.peer_group is not supported: the daemon has no peer groups") }
+            let kind: GrpcWatchKind = match f.r#type {
+                .Best => .Best,
+                .Adjin => .AdjIn,
+                .PostPolicy => .PostPolicy,
+                .Eor => .Eor,
+                .Unspecified => fail grpc.Status.invalid_argument("table.filters.type is required"),
+                .Unknown(v) => fail grpc.Status.invalid_argument("unknown table.filters.type $v"),
+            }
+            let peer: str = ""
+            if !f.peer_address.is_empty() {
+                peer = if f.peer_address.contains(":") {
+                    format_ipv6(grpc_ip6(f.peer_address, "table.filters.peer_address")?)
+                } else {
+                    format_ipv4(grpc_ip4(f.peer_address, "table.filters.peer_address")?)
+                }
+            }
+            let filter: GrpcWatchFilter = GrpcWatchFilter { kind, peer }
+            if f.init {
+                if kind is .AdjIn { fail grpc.Status.unimplemented("init is not supported for ADJIN filters: received routes are not stored before policy; use POST_POLICY or ListPath") }
+                if kind is .Eor { fail grpc.Status.unimplemented("init is not supported for EOR filters") }
+                w.init_filters.push(filter.clone())
+            }
+            w.filters.push(filter)
+        }
+    }
+    if !w.peers && w.filters.is_empty() {
+        fail grpc.Status.invalid_argument("there is nothing to watch: set peer, table.filters or both")
+    }
+    let best: bool = w.has(.Best)
+    let updates: bool = w.has_updates()
+    let peers: bool = w.peers
+    let rows: Vec<GrpcPeerRow> = std.sync.Shared.with_mutex(store, { mut d =>
+        if best { d.watch.best_subs += 1u32 }
+        if updates { d.watch.update_subs += 1u32 }
+        let out: Vec<GrpcPeerRow> = []
+        if peers {
+            if d.watch.peer_subs == 0u32 { d.watch.peer_marks = d.watch_marks() }
+            d.watch.peer_subs += 1u32
+            for i in 0u64..d.peers.len() { out.push(grpc_peer_row(d, i)) }
+        }
+        out
+    })
+    if peers {
+        for r in rows {
+            w.push(grpc_peer_event(.Init, .Some(grpc_peer_to_api(r, now_ms, wall_s))))
+        }
+        w.push(grpc_peer_event(.EndOfInit, .None))
+    }
+    for f in w.init_filters.clone() {
+        if f.kind is .Best && w.init_best is .None {
+            w.init_best = .Some(grpc_open_everything(store, true))
+        }
+        if f.kind is .PostPolicy && w.init_post is .None {
+            w.init_post = .Some(grpc_open_everything(store, false))
+        }
+    }
+    w
+}
+
+/// Unsubscribe; the last watcher frees what was collected.
+pub fn grpc_watch_close(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, w: GrpcWatch) {
+    let best: bool = w.has(.Best)
+    let updates: bool = w.has_updates()
+    let peers: bool = w.peers
+    std.sync.Shared.with_mutex(store, { mut d =>
+        if best { d.watch.best_subs -= 1u32 }
+        if updates { d.watch.update_subs -= 1u32 }
+        if peers { d.watch.peer_subs -= 1u32 }
+        if d.watch.best_subs == 0u32 {
+            d.watch.best_v4 = []
+            d.watch.best_v6 = []
+            d.watch.best_fam = []
+            d.watch.best_lost = false
+        }
+        if d.watch.update_subs == 0u32 {
+            d.watch.updates = []
+            d.watch.update_prefixes = 0u64
+            d.watch.updates_lost = false
+        }
+        if d.watch.peer_subs == 0u32 { d.watch.peer_marks = [] }
+    })
+}
+
+fn GrpcWatch.push(mut w: GrpcWatch, move msg: Vec<u8>) {
+    w.queued_bytes += msg.len()
+    w.queue.push(move msg)
+}
+
+pub fn GrpcWatch.pop(mut w: GrpcWatch) -> Option<Vec<u8>> {
+    if w.queue_at >= w.queue.len() {
+        return .None
+    }
+    let msg: Vec<u8> = std.mem.replace<Vec<u8>>(mut w.queue[w.queue_at], [])
+    w.queue_at += 1u64
+    w.queued_bytes -= msg.len()
+    if w.queue_at == w.queue.len() {
+        w.queue = []
+        w.queue_at = 0u64
+    }
+    .Some(msg)
+}
+
+fn grpc_filter_hit(filters: Vec<GrpcWatchFilter>, kind: GrpcWatchKind, neighbor: str) -> bool {
+    for f in filters {
+        if f.kind == kind && (f.peer.is_empty() || f.peer == neighbor) {
+            return true
+        }
+    }
+    false
+}
+
+fn GrpcWatch.push_paths(mut w: GrpcWatch, move paths: Vec<api.Path>, ctx: GrpcRouteCtx) {
+    let timestamp: Option<google.protobuf.Timestamp> = .Some(grpc_timestamp(ctx.now_ms, ctx.wall_s, ctx.now_ms))
+    w.push(api.WatchEventResponse.encode(api.WatchEventResponse { event: .Some(.Table(api.WatchEventResponse_TableEvent { paths, timestamp })) }))
+}
+
+fn GrpcWatch.push_routes(mut w: GrpcWatch, filters: Vec<GrpcWatchFilter>, kind: GrpcWatchKind, routes: Vec<GrpcRoute>, ctx: GrpcRouteCtx) {
+    let paths: Vec<api.Path> = []
+    for r in routes {
+        let p: api.Path = grpc_route_to_api(r, ctx)
+        if !grpc_filter_hit(filters, kind, p.neighbor_ip) {
+            continue
+        }
+        if kind is .Eor {
+            // An End-of-RIB event names the family and the neighbor, and has no route.
+            p.nlri = .None
+            p.nlri_binary = []
+        }
+        paths.push(p)
+        if paths.len() >= w.batch {
+            w.push_paths(paths.clone(), ctx)
+            paths = []
+        }
+    }
+    if !paths.is_empty() {
+        w.push_paths(paths, ctx)
+    }
+}
+
+pub fn GrpcWatch.has_init(w: GrpcWatch) -> bool {
+    w.init_best is .Some(_) || w.init_post is .Some(_)
+}
+
+/// Queue the next part of the initial routes, if any are left.
+pub fn GrpcWatch.pump_init(mut w: GrpcWatch, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, now_ms: u64, wall_s: i64) {
+    let kind: GrpcWatchKind = if w.init_best is .Some(_) { .Best } else { .PostPolicy }
+    let taken: Option<PathCursor> = if kind is .Best {
+        std.mem.replace<Option<PathCursor>>(mut w.init_best, .None)
+    } else {
+        std.mem.replace<Option<PathCursor>>(mut w.init_post, .None)
+    }
+    let .Some(c) = taken else {
+        return
+    }
+    let (groups, ctx): (Vec<Vec<GrpcRoute>>, GrpcRouteCtx) = grpc_next_routes(store, mut c, now_ms, wall_s)
+    let routes: Vec<GrpcRoute> = []
+    for g in groups {
+        for r in g { routes.push(r.clone()) }
+    }
+    let filters: Vec<GrpcWatchFilter> = w.init_filters.clone()
+    w.push_routes(filters, kind, routes, ctx)
+    if !c.is_done() {
+        if kind is .Best { w.init_best = .Some(c) } else { w.init_post = .Some(c) }
+    }
+}
+
+/// Work taken from the hub and not yet turned into events. Lives in the gRPC task, not in the daemon.
+pub struct GrpcWatchBacklog {
+    pub best_v4: Vec<u64> = [],
+    pub best_v6: Vec<Ipv6Prefix> = [],
+    pub best_fam: Vec<Vec<u8>> = [],
+    pub best_at: u64 = 0u64,
+    pub updates: Vec<WatchUpdate> = [],
+    pub updates_at: u64 = 0u64,
+}
+
+pub fn GrpcWatchBacklog.is_empty(b: GrpcWatchBacklog) -> bool {
+    b.best_at >= b.best_v4.len() + b.best_v6.len() + b.best_fam.len() && b.updates_at >= b.updates.len()
+}
+
+/// Events of one round, shared by all streams.
+pub struct GrpcWatchRound {
+    pub best: Vec<GrpcRoute> = [],
+    pub pre: Vec<GrpcRoute> = [],
+    pub post: Vec<GrpcRoute> = [],
+    /// End-of-RIB markers; only the family of the NLRI counts.
+    pub eor: Vec<GrpcRoute> = [],
+    pub peers: Vec<Vec<u8>> = [],
+    pub best_lost: bool = false,
+    pub updates_lost: bool = false,
+    pub ctx: GrpcRouteCtx = GrpcRouteCtx {},
+}
+
+pub fn GrpcWatchRound.is_empty(r: GrpcWatchRound) -> bool {
+    r.best.is_empty() && r.pre.is_empty() && r.post.is_empty() && r.eor.is_empty() && r.peers.is_empty() && !r.best_lost && !r.updates_lost
+}
+
+/// Routes named by an UPDATE as received, with their path identifiers.
+fn grpc_update_routes(u: WatchUpdate) -> Vec<GrpcRoute> {
+    let out: Vec<GrpcRoute> = []
+    let attrs: GrpcAttrs = grpc_attrs_from_wire(u.upd.attrs)
+    // One UPDATE can announce several families, each with its own next hop.
+    let v4_attrs: GrpcAttrs = attrs.clone()
+    v4_attrs.set_next_hop([])
+    for a in u.upd.attrs {
+        if a is .NextHop(nh) { v4_attrs.next_hop_v4 = .Some(nh) }
+    }
+    let base: GrpcRoute = GrpcRoute {
+        nlri: .V4(Prefix { addr: 0u32, len: 0u8 }),
+        peer_ip: u.peer_ip,
+        peer_bgp_id: u.peer_bgp_id,
+        is_ibgp: u.is_ibgp,
+        received_at_ms: .Some(u.at_ms),
+    }
+    for i in 0u64..u.upd.withdrawn.len() {
+        let r: GrpcRoute = base.clone()
+        r.nlri = .V4(u.upd.withdrawn[i])
+        r.withdrawn = true
+        r.path_id = std.Vec.get(u.upd.withdrawn_path_ids, i) ?? 0u32
+        out.push(r)
+    }
+    for i in 0u64..u.upd.nlri.len() {
+        let r: GrpcRoute = base.clone()
+        r.nlri = .V4(u.upd.nlri[i])
+        r.attrs = v4_attrs.clone()
+        r.path_id = std.Vec.get(u.upd.nlri_path_ids, i) ?? 0u32
+        out.push(r)
+    }
+    for a in u.upd.attrs {
+        match a {
+            .MpUnreachNlri { withdrawn, .. } => for i in 0u64..withdrawn.len() {
+                let r: GrpcRoute = base.clone()
+                r.nlri = .V6(withdrawn[i])
+                r.withdrawn = true
+                r.path_id = std.Vec.get(u.upd.mp_unreach_path_ids, i) ?? 0u32
+                out.push(r)
+            },
+            .MpReachNlri { next_hop, nlri, .. } => for i in 0u64..nlri.len() {
+                let r: GrpcRoute = base.clone()
+                r.nlri = .V6(nlri[i])
+                r.attrs = attrs.clone()
+                r.attrs.set_next_hop(next_hop.view_of())
+                r.path_id = std.Vec.get(u.upd.mp_reach_path_ids, i) ?? 0u32
+                out.push(r)
+            },
+            .MpUnreachFamily { withdrawn, .. } => for n in withdrawn {
+                let r: GrpcRoute = base.clone()
+                r.nlri = .Other(n.clone())
+                r.withdrawn = true
+                out.push(r)
+            },
+            .MpReachFamily { next_hop, nlri, .. } => for n in nlri {
+                let r: GrpcRoute = base.clone()
+                r.nlri = .Other(n.clone())
+                r.attrs = attrs.clone()
+                r.attrs.set_next_hop(next_hop.view_of())
+                out.push(r)
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// The family an UPDATE is the End-of-RIB marker of (RFC 4724 section 2).
+fn grpc_eor_family(u: UpdateMessage) -> Option<GrpcFamily> {
+    let f: u8 = u.eor_family_of()
+    if u.is_eor_v4() { .Some(.V4) } else if u.is_eor_v6() { .Some(.V6) } else if f != FAM_NONE { .Some(.Other(f)) } else { .None }
+}
+
+/// What import policy left of a received route: the stored path, or a withdrawal.
+fn DaemonState.watch_after_policy(d: DaemonState, r: GrpcRoute) -> GrpcRoute {
+    for s in d.grpc_routes_at(.AdjIn(r.peer_ip), false, r.nlri, .None) {
+        if s.path_id == r.path_id {
+            return s.clone()
+        }
+    }
+    let gone: GrpcRoute = r.clone()
+    gone.attrs = GrpcAttrs {}
+    gone.withdrawn = true
+    gone
+}
+
+/// Collect the next round of events. Takes the lock briefly, several times.
+pub fn grpc_watch_round(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut b: GrpcWatchBacklog, now_ms: u64, wall_s: i64) -> GrpcWatchRound {
+    let round: GrpcWatchRound = GrpcWatchRound {}
+    let refill: bool = b.is_empty()
+    if refill {
+        b.best_v4 = []
+        b.best_v6 = []
+        b.best_fam = []
+        b.best_at = 0u64
+        b.updates = []
+        b.updates_at = 0u64
+    }
+    let rows: Vec<GrpcPeerRow> = std.sync.Shared.with_mutex(store, { mut d =>
+        let changed: Vec<GrpcPeerRow> = []
+        if refill {
+            b.best_v4 = std.mem.replace<Vec<u64>>(mut d.watch.best_v4, [])
+            b.best_v6 = std.mem.replace<Vec<Ipv6Prefix>>(mut d.watch.best_v6, [])
+            b.best_fam = std.mem.replace<Vec<Vec<u8>>>(mut d.watch.best_fam, [])
+            b.updates = std.mem.replace<Vec<WatchUpdate>>(mut d.watch.updates, [])
+            d.watch.update_prefixes = 0u64
+        }
+        round.best_lost = d.watch.best_lost
+        round.updates_lost = d.watch.updates_lost
+        d.watch.best_lost = false
+        d.watch.updates_lost = false
+        if d.watch.peer_subs > 0u32 {
+            let marks: Vec<WatchPeerMark> = d.watch_marks()
+            if marks != d.watch.peer_marks {
+                for i in 0u64..marks.len() {
+                    if !d.watch.peer_marks.contains(marks[i]) { changed.push(grpc_peer_row(d, i)) }
+                }
+                d.watch.peer_marks = marks
+            }
+        }
+        round.ctx = d.grpc_route_ctx(now_ms, wall_s)
+        changed
+    })
+    for r in rows {
+        round.peers.push(grpc_peer_event(.State, .Some(grpc_peer_to_api(r, now_ms, wall_s))))
+    }
+    if refill {
+        std.Vec.sort<u64>(mut b.best_v4)
+        std.Vec.dedup<u64>(mut b.best_v4)
+        std.Vec.sort_by<Ipv6Prefix>(mut b.best_v6, { x, y => grpc_compare_v6(x, y) })
+        std.Vec.dedup<Ipv6Prefix>(mut b.best_v6)
+        b.best_fam.sort_by { x, y => std.bytes.cmp(x.view_of(), y.view_of()) }
+        std.Vec.dedup<Vec<u8>>(mut b.best_fam)
+    }
+
+    let v6_at: u64 = b.best_v4.len()
+    let fam_at: u64 = v6_at + b.best_v6.len()
+    let total: u64 = fam_at + b.best_fam.len()
+    let stop: u64 = std.num.min(total, b.best_at + WATCH_BEST_PER_ROUND)
+    while b.best_at < stop {
+        let chunk: Vec<GrpcNlri> = []
+        while b.best_at < stop && chunk.len() < GRPC_PATH_CHUNK {
+            if b.best_at < v6_at {
+                chunk.push(.V4(key_to_v4_prefix(b.best_v4[b.best_at])))
+            } else if b.best_at < fam_at {
+                chunk.push(.V6(b.best_v6[b.best_at - v6_at]))
+            } else {
+                chunk.push(.Other(grpc_nlri_from_key(b.best_fam[b.best_at - fam_at])))
+            }
+            b.best_at += 1u64
+        }
+        std.sync.Shared.with_mutex(store, { d =>
+            for n in chunk {
+                let found: Vec<GrpcRoute> = d.grpc_routes_at(.Global, true, n, .None)
+                if found.is_empty() {
+                    round.best.push(GrpcRoute { nlri: n.clone(), is_local: true, withdrawn: true })
+                } else {
+                    round.best.push(found[0u64].clone())
+                }
+            }
+        })
+    }
+
+    let until: u64 = std.num.min(b.updates.len(), b.updates_at + WATCH_UPDATES_PER_ROUND)
+    while b.updates_at < until {
+        let u: WatchUpdate = b.updates[b.updates_at]
+        if grpc_eor_family(u.upd) is .Some(f) {
+            let nlri: GrpcNlri = match f {
+                .V4 => .V4(Prefix { addr: 0u32, len: 0u8 }),
+                .V6 => .V6(Ipv6Prefix { addr: Ipv6Addr { hi: 0u64, lo: 0u64 }, len: 0u8 }),
+                .Other(x) => .Other(FamilyNlri { family: x, key: [], raw: [] }),
+            }
+            round.eor.push(GrpcRoute { nlri, peer_ip: u.peer_ip, peer_bgp_id: u.peer_bgp_id, is_ibgp: u.is_ibgp, received_at_ms: .Some(u.at_ms) })
+        }
+        for r in grpc_update_routes(u) {
+            round.pre.push(r.clone())
+        }
+        b.updates_at += 1u64
+    }
+    let at: u64 = 0u64
+    while at < round.pre.len() {
+        let end: u64 = std.num.min(at + GRPC_PATH_CHUNK, round.pre.len())
+        std.sync.Shared.with_mutex(store, { d =>
+            for i in at..end {
+                round.post.push(d.watch_after_policy(round.pre[i]))
+            }
+        })
+        at = end
+    }
+    round
+}
+
+/// Queue a round on one stream. Fails when events were lost or the client is too slow.
+pub fn GrpcWatch.offer(mut w: GrpcWatch, r: GrpcWatchRound) fails { grpc.Status } {
+    if (r.best_lost && w.has(.Best)) || (r.updates_lost && w.has_updates()) {
+        fail grpc.Status.resource_exhausted("routes changed faster than they could be reported; open the stream again")
+    }
+    if w.peers {
+        for m in r.peers { w.push(m.clone()) }
+    }
+    let filters: Vec<GrpcWatchFilter> = w.filters.clone()
+    if w.has(.Best) { w.push_routes(filters, .Best, r.best, r.ctx) }
+    if w.has(.AdjIn) { w.push_routes(filters, .AdjIn, r.pre, r.ctx) }
+    if w.has(.PostPolicy) { w.push_routes(filters, .PostPolicy, r.post, r.ctx) }
+    if w.has(.Eor) { w.push_routes(filters, .Eor, r.eor, r.ctx) }
+    if w.queued_bytes > WATCH_MAX_QUEUED_BYTES {
+        fail grpc.Status.resource_exhausted("the client is too slow for the number of route changes; open the stream again")
+    }
+}

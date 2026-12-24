@@ -1,0 +1,117 @@
+/// EVPN (AFI 25, SAFI 70) wire tests. The frame was produced by GoBGP v3.12.
+namespace bloodybgp
+
+const VEC_EVPN: str = "ffffffffffffffffffffffffffffffff011c02000001054001010040020602010000fdeac010180002fde900000064030c0000000000080603aaaaaaaaaaaa800eda00194604c00002010001190000fde90000000101aabbccddeeff0064000000000500012c02280000fde900000001000000000000000000000000000730aabbccddee01200a0000010003e80007d003110000fde90000000100000000200a00000904170000fde90000000101aabbccddeeff006400200a00000905220000fde9000000010000000000000000000000000000100a05000000000000000bb8053a0000fde90000000100000000000000000000000000003020010db800050000000000000000000020010db8000000000000000000000099000000"
+
+test "EVPN: decode every route type from a GoBGP frame" {
+    let u: UpdateMessage = fam_decode(VEC_EVPN)?
+    let (nh, n): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+    assert nh == [192u8, 0u8, 2u8, 1u8]
+    let texts: Vec<str> = []
+    for r in n {
+        texts.push(r.to_text())
+        // Typed form and back gives the octets GoBGP sent.
+        assert EvpnRoute.from_nlri(r)?.to_nlri() == r
+    }
+    assert texts == [
+        "[type:ethernet-ad][rd:65001:1][esi:01:aa:bb:cc:dd:ee:ff:00:64:00][etag:5]",
+        "[type:mac-ip][rd:65001:1][etag:7][mac:aa:bb:cc:dd:ee:01][ip:10.0.0.1]",
+        "[type:multicast][rd:65001:1][etag:0][ip:10.0.0.9]",
+        "[type:ethernet-segment][rd:65001:1][esi:01:aa:bb:cc:dd:ee:ff:00:64:00][ip:10.0.0.9]",
+        "[type:ip-prefix][rd:65001:1][etag:0][prefix:10.5.0.0/16]",
+        "[type:ip-prefix][rd:65001:1][etag:0][prefix:2001:db8:5::/48]",
+    ]
+    match EvpnRoute.from_nlri(n[1u64])? {
+        .MacIp { label1, label2, .. } => {
+            assert label1 == 1000u32
+            assert label2 == .Some(2000u32)
+        },
+        _ => assert false,
+    }
+    let (_, n2): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(fam_round_trip(u)?)
+    assert n2 == n
+}
+
+test "EVPN route keys leave out ESI, labels and gateway" {
+    let rd: RouteDistinguisher = parse_rd("65001:1")?
+    let zero: Vec<u8> = parse_hex_bytes("00000000000000000000")?
+    let esi: Vec<u8> = parse_hex_bytes("01aabbccddeeff006400")?
+    let mac: Vec<u8> = parse_hex_bytes("001122334455")?
+    let ip: Vec<u8> = [10u8, 0u8, 0u8, 1u8]
+    let m1: FamilyNlri = EvpnRoute.MacIp { rd, esi: zero.clone(), etag: 0u32, mac: mac.clone(), ip: ip.clone(), label1: 1u32, label2: .None }.to_nlri()
+    let m2: FamilyNlri = EvpnRoute.MacIp { rd, esi: esi.clone(), etag: 0u32, mac: mac.clone(), ip: ip.clone(), label1: 2u32, label2: .Some(3u32) }.to_nlri()
+    let m3: FamilyNlri = EvpnRoute.MacIp { rd, esi: zero.clone(), etag: 1u32, mac: mac.clone(), ip: ip.clone(), label1: 1u32, label2: .None }.to_nlri()
+    let m4: FamilyNlri = EvpnRoute.MacIp { rd, esi: zero.clone(), etag: 0u32, mac: mac.clone(), ip: [], label1: 1u32, label2: .None }.to_nlri()
+    assert m1.table_key() == m2.table_key()
+    assert m1.table_key() != m3.table_key()
+    assert m1.table_key() != m4.table_key()
+    // For type 1 the ESI is part of the key, the label is not.
+    let e1: FamilyNlri = EvpnRoute.EthernetAd { rd, esi: esi.clone(), etag: 0u32, label: 1u32 }.to_nlri()
+    let e2: FamilyNlri = EvpnRoute.EthernetAd { rd, esi: esi.clone(), etag: 0u32, label: 2u32 }.to_nlri()
+    let e3: FamilyNlri = EvpnRoute.EthernetAd { rd, esi: zero.clone(), etag: 0u32, label: 1u32 }.to_nlri()
+    assert e1.table_key() == e2.table_key()
+    assert e1.table_key() != e3.table_key()
+}
+
+test "EVPN: unknown route types and bad known ones are dropped alone (RFC 7606 section 5.4)" {
+    // Type 6 (not implemented), then a type 3 with a bad IP length, then a good type 3.
+    let raw: Vec<u8> = parse_hex_bytes("0603aabbcc03110000fde90000000100000000210a00000903110000fde90000000100000000200a000009")?
+    let l: FamilyNlriList = decode_family_nlri(FAM_EVPN, raw.view_of(), false, false)?
+    assert l.dropped == 2u64
+    assert l.routes.len() == 1u64
+    assert l.routes[0u64].to_text() == "[type:multicast][rd:65001:1][etag:0][ip:10.0.0.9]"
+    // A length that runs past the end cannot be resynchronised.
+    let cut: Vec<u8> = parse_hex_bytes("0311aabb")?
+    assert (try decode_family_nlri(FAM_EVPN, cut.view_of(), false, false)) is .Err(_)
+}
+
+test "EVPN type 5 without anywhere to forward to is treated as withdrawn (RFC 9136)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let good: UpdateMessage = fam_decode(VEC_EVPN)?
+    let _ = d.on_peer_message(a, .Update(good), 2u64)
+    assert d.family_routes(FAM_EVPN).len() == 6u64
+    let rd: RouteDistinguisher = parse_rd("65001:1")?
+    let bad: FamilyNlri = EvpnRoute.IpPrefix {
+        rd, esi: parse_hex_bytes("00000000000000000000")?, etag: 0u32, prefix: [10u8, 5u8], len: 16u8,
+        gateway: [0u8, 0u8, 0u8, 0u8], label: 0u32,
+    }.to_nlri()
+    let _ = d.on_peer_message(a, .Update(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .MpReachFamily { family: FAM_EVPN, next_hop: [192u8, 0u8, 2u8, 1u8], nlri: [bad] },
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+    ] }), 3u64)
+    assert d.family_routes(FAM_EVPN).len() == 5u64
+}
+
+test "EVPN: an UPDATE with only an unknown route type changes nothing and keeps the session" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    assert d.add_peer(fam_peer_cfg(b, 65003u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 5u64)
+    // Selective multicast route (type 6), announced and withdrawn.
+    let smet: Vec<u8> = parse_hex_bytes("06180000fde900000001000000000020ef010101200a00000902")?
+    let n: FamilyNlri = FamilyNlri { family: FAM_EVPN, key: [], raw: smet }
+    let up: UpdateMessage = fam_round_trip(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .MpReachFamily { family: FAM_EVPN, next_hop: [192u8, 0u8, 2u8, 1u8], nlri: [n.clone()] },
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+    ] })?
+    let down: UpdateMessage = fam_round_trip(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .MpUnreachFamily { family: FAM_EVPN, withdrawn: [n] },
+    ] })?
+    assert down.eor_family_of() == FAM_NONE
+    let _ = d.on_peer_message(a, .Update(up), 10u64)
+    let _ = d.on_peer_message(a, .Update(down), 11u64)
+    let (s, w): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert s.is_empty() && w.is_empty()
+    assert d.fam_rib.is_empty()
+    assert d.status().established_count == 2u64
+}
+
+test "EVPN: truncated and corrupted updates never trap" {
+    fam_abuse(VEC_EVPN)?
+}

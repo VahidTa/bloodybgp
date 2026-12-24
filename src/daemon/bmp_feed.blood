@@ -1,0 +1,213 @@
+/// What BMP stations are told (RFC 7854): every received UPDATE before policy (L flag clear), the
+/// resulting routes after policy (L flag set), and a snapshot of each peer when a station connects.
+namespace bloodybgp
+
+/// UNIX time in ms for a monotonic time, or `0` ("not available", RFC 7854 §4.2) if unknown.
+fn DaemonState.bmp_time(d: DaemonState, mono_ms: u64) -> u64 {
+    if d.wall_offset_ms == 0u64 { 0u64 } else { d.wall_offset_ms + mono_ms }
+}
+
+fn DaemonState.bmp_meta(d: DaemonState, idx: u64) -> BmpPeerMeta {
+    BmpPeerMeta {
+        peer_ip: d.peers[idx].config.peer_ip,
+        peer_as: d.peers[idx].config.remote_as,
+        peer_bgp_id: d.peers[idx].fsm.remote_bgp_id,
+        peer_ip_v6: d.peers[idx].config.peer_ip_v6,
+        local_ip_v6: match d.peers[idx].local_addr {
+            .Some(.V6(ip)) => .Some(ip),
+            _ => .None,
+        },
+    }
+}
+
+/// Encoding of mirrored routes: always 4-byte AS numbers, so the A flag stays clear (§4.2).
+fn DaemonState.bmp_opts(d: DaemonState, idx: u64) -> WireOpts {
+    let opts: WireOpts = d.peers[idx].fsm.decode_opts()
+    opts.four_byte_as = true
+    opts
+}
+
+fn DaemonState.bmp_monitor_frame(d: DaemonState, idx: u64, post_policy: bool, upd: UpdateMessage, at_ms: u64) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(180u64)
+    encode_bmp_route_monitoring(d.bmp_meta(idx), post_policy, upd, d.bmp_opts(idx), d.bmp_time(at_ms), mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn stored_v4_update(p: Path) -> UpdateMessage {
+    let attrs: Vec<PathAttr> = [.Origin(p.origin), .AsPath(p.as_path.clone()), .NextHop(p.next_hop)]
+    push_stored_attrs(mut attrs, p.med, p.local_pref, p.is_ibgp, p.communities, p.ext_communities, p.large_communities, p.originator_id, p.cluster_list, p.other_attrs)
+    UpdateMessage { withdrawn: [], attrs, nlri: [p.prefix], nlri_path_ids: [p.path_id] }
+}
+
+fn stored_v6_update(p: Ipv6Path) -> UpdateMessage {
+    let attrs: Vec<PathAttr> = [
+        .Origin(p.origin), .AsPath(p.as_path.clone()),
+        .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: p.next_hop.to_bytes(), nlri: [p.prefix] },
+    ]
+    push_stored_attrs(mut attrs, p.med, p.local_pref, p.is_ibgp, p.communities, p.ext_communities, p.large_communities, p.originator_id, p.cluster_list, p.other_attrs)
+    UpdateMessage { withdrawn: [], attrs, nlri: [], mp_reach_path_ids: [p.path_id] }
+}
+
+fn push_stored_attrs(
+    mut attrs: Vec<PathAttr>, med: Option<u32>, local_pref: u32, is_ibgp: bool, communities: Vec<u32>,
+    ext: Vec<ExtCommunity>, large: Vec<LargeCommunity>, originator: Option<u32>, clusters: Vec<u32>, other: Option<Box<Vec<PathAttr>>>,
+) {
+    if med is .Some(m) { attrs.push(.Med(m)) }
+    if is_ibgp || local_pref != DEFAULT_LOCAL_PREF { attrs.push(.LocalPref(local_pref)) }
+    if !communities.is_empty() { attrs.push(.Communities(communities.clone())) }
+    if !ext.is_empty() { attrs.push(.ExtCommunities(ext.clone())) }
+    if !large.is_empty() { attrs.push(.LargeCommunities(large.clone())) }
+    if originator is .Some(id) { attrs.push(.OriginatorId(id)) }
+    if !clusters.is_empty() { attrs.push(.ClusterList(clusters.clone())) }
+    push_other_attrs(other, true, mut attrs)
+}
+
+fn DaemonState.stored_v4(d: DaemonState, p: Prefix, ip: u32, pid: u32) -> Option<Path> {
+    if d.rib.entries.get_view(p.to_key()) is .Some(ps) {
+        for i in 0u64..ps.len() {
+            if ps[i].peer_ip == ip && ps[i].path_id == pid { return .Some(ps[i].clone()) }
+        }
+    }
+    .None
+}
+
+fn DaemonState.stored_v6(d: DaemonState, p: Ipv6Prefix, ip: u32, pid: u32) -> Option<Ipv6Path> {
+    if d.rib.v6_entries.get_view(p) is .Some(ps) {
+        for i in 0u64..ps.len() {
+            if ps[i].peer_ip == ip && ps[i].path_id == pid { return .Some(ps[i].clone()) }
+        }
+    }
+    .None
+}
+
+/// Mirror one received UPDATE, already applied to the RIB, to every station.
+fn DaemonState.bmp_note_update(mut d: DaemonState, idx: u64, received: UpdateMessage, now_ms: u64) {
+    d.enqueue_bmp_for(d.bmp_monitor_frame(idx, false, received, now_ms), .Some(false))
+    let post_wanted: bool = false
+    for c in d.bmp_collectors { post_wanted = post_wanted || bmp_wants(c.policy, true) }
+    if !post_wanted { return }
+    let ip: u32 = d.peers[idx].config.peer_ip
+    let gone: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [], nlri: [] }
+    let gone6: Vec<Ipv6Prefix> = []
+    let posts: Vec<UpdateMessage> = []
+    for i in 0u64..received.withdrawn.len() + received.nlri.len() {
+        let w: u64 = received.withdrawn.len()
+        let (p, pid): (Prefix, u32) = if i < w {
+            (received.withdrawn[i], path_id_at(received.withdrawn_path_ids, i))
+        } else {
+            (received.nlri[i - w], path_id_at(received.nlri_path_ids, i - w))
+        }
+        match d.stored_v4(p, ip, pid) {
+            .Some(path) => posts.push(stored_v4_update(path)),
+            .None => {
+                gone.withdrawn.push(p)
+                gone.withdrawn_path_ids.push(pid)
+            },
+        }
+    }
+    for a in received.attrs {
+        let list: Vec<Ipv6Prefix> = []
+        let ids: Vec<u32> = []
+        match a {
+            .MpReachNlri { afi, safi, nlri, .. } if afi == AFI_IPV6 && safi == SAFI_UNICAST => {
+                list = nlri.clone()
+                ids = received.mp_reach_path_ids.clone()
+            },
+            .MpUnreachNlri { afi, safi, withdrawn } if afi == AFI_IPV6 && safi == SAFI_UNICAST => {
+                list = withdrawn.clone()
+                ids = received.mp_unreach_path_ids.clone()
+            },
+            _ => (),
+        }
+        for i in 0u64..list.len() {
+            let pid: u32 = path_id_at(ids, i)
+            match d.stored_v6(list[i], ip, pid) {
+                .Some(path) => posts.push(stored_v6_update(path)),
+                .None => {
+                    gone6.push(list[i])
+                    gone.mp_unreach_path_ids.push(pid)
+                },
+            }
+        }
+    }
+    if !gone6.is_empty() {
+        gone.attrs.push(.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: gone6 })
+    }
+    if !gone.withdrawn.is_empty() || !gone.attrs.is_empty() {
+        d.enqueue_bmp_for(d.bmp_monitor_frame(idx, true, gone, now_ms), .Some(true))
+    }
+    for u in posts {
+        d.enqueue_bmp_for(d.bmp_monitor_frame(idx, true, u, now_ms), .Some(true))
+    }
+}
+
+/// Report the end of an established session (RFC 7854 §4.9): `sent` or `received` is the NOTIFICATION
+/// that ended it, if there was one.
+fn DaemonState.bmp_note_down(mut d: DaemonState, idx: u64, sent: Option<NotificationMessage>, received: Option<NotificationMessage>, now_ms: u64) {
+    let (reason, pdu): (u8, Option<NotificationMessage>) = if sent is .Some(_) {
+        (BMP_PEER_DOWN_LOCAL_NOTIF, sent.clone())
+    } else if received is .Some(_) {
+        (BMP_PEER_DOWN_REMOTE_NOTIF, received.clone())
+    } else {
+        (BMP_PEER_DOWN_REMOTE_CLOSE, .None)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    encode_bmp_peer_down(d.bmp_meta(idx), reason, pdu, d.bmp_time(now_ms), mut buf)
+    d.enqueue_bmp_frame(std.bytes.Bytes.into_vec(move buf))
+}
+
+/// What a snapshot of one peer needs, copied out so that it can be encoded without the state lock.
+pub struct BmpPeerSnapshot {
+    meta: BmpPeerMeta,
+    opts: WireOpts,
+    /// Refused routes are not stored, so a peer with an import policy has no pre-policy view.
+    pre_policy: bool,
+    post_policy: bool,
+    has_v4: bool,
+    has_v6: bool,
+    v4: Vec<Path>,
+    v6: Vec<Ipv6Path>,
+    offset_ms: u64,
+    now_ms: u64,
+}
+
+/// Copy the unicast routes of peer `idx` for [[BmpPeerSnapshot.frame]], in the views `policy` asks for.
+pub fn DaemonState.bmp_snapshot(d: DaemonState, idx: u64, now_ms: u64, policy: str) -> BmpPeerSnapshot {
+    let ip: u32 = d.peers[idx].config.peer_ip
+    let has_v4: bool = d.peers[idx].fsm.supports_ipv4
+    let has_v6: bool = d.peers[idx].fsm.supports_ipv6
+    BmpPeerSnapshot {
+        meta: d.bmp_meta(idx),
+        opts: d.bmp_opts(idx),
+        pre_policy: bmp_wants(policy, false) && d.compile_peer_import(idx) is .None,
+        post_policy: bmp_wants(policy, true),
+        has_v4,
+        has_v6,
+        v4: if has_v4 { d.rib.adj_rib_in_v4(ip) } else { [] },
+        v6: if has_v6 { d.rib.adj_rib_in_v6(ip) } else { [] },
+        offset_ms: d.wall_offset_ms,
+        now_ms,
+    }
+}
+
+/// Route Monitoring frame `n` (from 0), or `None` after the last: the pre-policy view if there is one,
+/// then the post-policy view, each family closed by End-of-RIB (RFC 7854 §5).
+pub fn BmpPeerSnapshot.frame(s: BmpPeerSnapshot, n: u64) -> Option<Vec<u8>> {
+    let v4_n: u64 = if s.has_v4 { s.v4.len() + 1u64 } else { 0u64 }
+    let view_n: u64 = v4_n + (if s.has_v6 { s.v6.len() + 1u64 } else { 0u64 })
+    let views: u64 = (if s.pre_policy { 1u64 } else { 0u64 }) + (if s.post_policy { 1u64 } else { 0u64 })
+    if n >= view_n * views {
+        return .None
+    }
+    let post: bool = !s.pre_policy || n >= view_n
+    let k: u64 = n % view_n
+    let (upd, at_ms): (UpdateMessage, u64) = if k < v4_n {
+        if k < s.v4.len() { (stored_v4_update(s.v4[k]), s.v4[k].received_at_ms) } else { (UpdateMessage.eor_v4(), s.now_ms) }
+    } else {
+        let j: u64 = k - v4_n
+        if j < s.v6.len() { (stored_v6_update(s.v6[j]), s.v6[j].received_at_ms) } else { (UpdateMessage.eor_v6(), s.now_ms) }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(180u64)
+    encode_bmp_route_monitoring(s.meta, post, upd, s.opts, if s.offset_ms == 0u64 { 0u64 } else { s.offset_ms + at_ms }, mut buf)
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}

@@ -1,0 +1,318 @@
+/// Session-level rules used by `server.blood`: connection collisions, messages for connections whose
+/// peer is gone, next hop self and next hop checks, message size, and RFC 8212.
+namespace bloodybgp
+
+/// RFC 8212: whether eBGP peers need explicit import and export policies, unless configured.
+pub const EBGP_REQUIRES_POLICY_DEFAULT: bool = false
+
+/// Hold Timer until the peer's OPEN arrives (RFC 4271 §8.2.2 suggests 4 minutes).
+pub const OPEN_HOLD_MS: u64 = 240_000u64
+/// How long our own connection may still deliver an OPEN before a rival inbound one replaces it.
+const COLLISION_GRACE_MS: u64 = 5_000u64
+
+/// Print queued log lines to standard error.
+pub fn run_log_printer(move store: std.sync.Shared<std.sync.Mutex<DaemonState>>) needs { std.sys.Stdio, std.tasks.Tasks } {
+    defer release_daemon_store(move store)
+    loop {
+        let lines: Vec<str> = std.sync.Shared.with_mutex(store, { mut d =>
+            if d.log_lines.is_empty() { [] } else { std.mem.take(mut d.log_lines) }
+        })
+        for line in lines { std.sys.Stdio.eprintln("bloodybgp: $line") }
+        if (try std.tasks.sleep(std.time.millis(500i64))) is .Err(_) {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RFC 8212
+// ---------------------------------------------------------------------------------------------
+
+/// `true` when RFC 8212 keeps routes back: the option is on, the peer is external, and no named
+/// policy applies in that direction, neither its own nor a global one. A default action alone is not
+/// an explicit policy, because "accept" is also what an untouched configuration says.
+fn DaemonState.lacks_required_policy(d: DaemonState, idx: u64, own: Vec<str>, own_default_accept: bool, global: Vec<str>) -> bool {
+    if !d.ebgp_requires_policy || d.peers[idx].fsm.is_ibgp() || !own.is_empty() {
+        return false
+    }
+    // Global policies apply only to peers without settings of their own.
+    !own_default_accept || global.is_empty()
+}
+
+fn DaemonState.import_blocked_by_rfc8212(d: DaemonState, idx: u64) -> bool {
+    d.lacks_required_policy(idx, d.peers[idx].config.import_policies, d.peers[idx].config.default_import_accept, d.global_import.policy_names)
+}
+
+fn DaemonState.export_blocked_by_rfc8212(d: DaemonState, idx: u64) -> bool {
+    d.lacks_required_policy(idx, d.peers[idx].config.export_policies, d.peers[idx].config.default_export_accept, d.global_export.policy_names)
+}
+
+/// Drop what external peers without an import policy have announced so far. Route refresh would do the
+/// same, but not every peer supports it.
+fn DaemonState.drop_routes_without_policy(mut d: DaemonState) {
+    for i in 0u64..d.peers.len() {
+        if d.import_blocked_by_rfc8212(i) {
+            let ip: u32 = d.peers[i].config.peer_ip
+            d.broadcast_v4_delta(d.rib.withdraw_peer_delta(ip))
+            d.broadcast_v6_delta(d.rib.withdraw_v6_peer_delta(ip))
+            d.drop_family_routes(ip)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Last messages for a connection its peer no longer owns
+// ---------------------------------------------------------------------------------------------
+
+/// Messages to send on connection `session_id` before closing it.
+pub struct Farewell {
+    pub session_id: u64,
+    pub msgs: Vec<BgpMessage>,
+    pub at_ms: u64,
+}
+
+pub fn DaemonState.take_farewell(mut d: DaemonState, session_id: u64) -> Vec<BgpMessage> {
+    if d.farewells.is_empty() || session_id == 0u64 {
+        return []
+    }
+    let out: Vec<BgpMessage> = []
+    let rest: Vec<Farewell> = []
+    for f in std.mem.take(mut d.farewells) {
+        if f.session_id == session_id {
+            for m in f.msgs { out.push(m.clone()) }
+        } else if d.last_tick_ms < f.at_ms + 10_000u64 {
+            rest.push(f.clone())
+        }
+    }
+    d.farewells = rest
+    out
+}
+
+/// Keep a queued NOTIFICATION that would be lost when a new connection takes over the peer.
+fn DaemonState.rescue_notifications(mut d: DaemonState, idx: u64) {
+    if d.peers[idx].outbox.is_empty() {
+        return
+    }
+    let msgs: Vec<BgpMessage> = []
+    for m in d.peers[idx].outbox {
+        if m is .Notification(_) { msgs.push(m.clone()) }
+    }
+    if !msgs.is_empty() {
+        d.farewells.push(Farewell { session_id: d.peers[idx].session_id, msgs, at_ms: d.last_tick_ms })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connection collision (RFC 4271 §6.8, RFC 6286 §2.3, RFC 4724 §4.2)
+// ---------------------------------------------------------------------------------------------
+
+/// What to do with a second connection whose OPEN is valid.
+@derive(Copy, Eq, Show)
+pub enum CandidateVerdict {
+    Promote,
+    Reject,
+    Wait,
+}
+
+/// Graceful Restart is in force on the current session, for at least one address family (RFC 4724 §5).
+fn DaemonState.gr_negotiated(d: DaemonState, idx: u64) -> bool {
+    d.peers[idx].fsm.adv_gr_restart_time is .Some(_) && d.peers[idx].fsm.peer_gr_families != 0u16
+}
+
+/// Session the candidate may replace although it is Established, because the peer has restarted
+/// (RFC 4724 §4.2). `0` if there is none.
+pub fn DaemonState.restartable_session(d: DaemonState, peer_ip: u32) -> u64 {
+    match d.find_peer_index(peer_ip) {
+        .Some(i) if d.peers[i].fsm.state is .Established && d.gr_negotiated(i) => d.peers[i].session_id,
+        _ => 0u64,
+    }
+}
+
+/// Decide between the current connection and a second, inbound one that has sent a valid OPEN with
+/// `remote_id`. `restart_of` comes from [[DaemonState.restartable_session]] when it was accepted.
+pub fn DaemonState.judge_candidate(d: DaemonState, peer_ip: u32, remote_id: u32, restart_of: u64, waited_ms: u64) -> CandidateVerdict {
+    let .Some(i) = d.find_peer_index(peer_ip) else { return .Reject }
+    if d.peers[i].config.admin_down {
+        return .Reject
+    }
+    if !d.peers[i].connected {
+        return .Promote
+    }
+    let ours_wins: bool = outbound_wins_collision(d.local.router_id, d.local.local_as, remote_id, d.peers[i].config.remote_as)
+    match d.peers[i].fsm.state {
+        .Established => if restart_of != 0u64 && restart_of == d.peers[i].session_id { .Promote } else { .Reject },
+        // Two connections opened by the peer: IDs cannot tell them apart, so the one further along stays.
+        .OpenConfirm => if d.peers[i].inbound || ours_wins { .Reject } else { .Promote },
+        // No OPEN on the current connection yet. If it is ours and would win, give it a moment.
+        .OpenSent => if d.peers[i].inbound || !ours_wins || waited_ms >= COLLISION_GRACE_MS { .Promote } else { .Wait },
+        _ => .Promote,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session addresses and next hops
+// ---------------------------------------------------------------------------------------------
+
+/// Address and port of one end of a TCP socket, with IPv4-mapped IPv6 unwrapped.
+fn socket_endpoint(fd: std.os.Fd, remote: bool) -> Option<(RemotePeerAddr, u16)> needs { std.os.Libc } {
+    let raw: i32 = fd.borrow().raw_fd()
+    let sin: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
+    let slen: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    loop {
+        let r: Result<i32, std.os.Errno> = if remote {
+            try std.os.Libc.getpeername(raw, mut sin, mut slen)
+        } else {
+            try std.os.Libc.getsockname(raw, mut sin, mut slen)
+        }
+        match r {
+            .Ok(_) => break,
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue,
+            .Err(_) => return .None,
+        }
+    }
+    match (try std.os.sockaddr_decode(sin, slen.len)) {
+        .Ok(.V4 { ip, port }) => .Some((.V4(ip.bits()), port)),
+        .Ok(.V6 { ip, port, .. }) => {
+            let v6: Ipv6Addr = octets_to_v6(ip.octets())
+            if v6.hi == 0u64 && (v6.lo >> 32u64) == 0xFFFFu64 {
+                .Some((.V4((v6.lo & 0xFFFF_FFFFu64).to_u32()), port))
+            } else {
+                .Some((.V6(v6), port))
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Remember which addresses a peer's connection uses.
+pub fn DaemonState.set_session_endpoints(mut d: DaemonState, peer_ip: u32, local: Option<(RemotePeerAddr, u16)>, remote: Option<(RemotePeerAddr, u16)>) {
+    let .Some(i) = d.find_peer_index(peer_ip) else { return }
+    if local is .Some((addr, port)) {
+        d.peers[i].local_addr = .Some(addr)
+        d.peers[i].local_port = port
+    }
+    if remote is .Some((_, port)) {
+        d.peers[i].remote_port = port
+    }
+}
+
+/// Our IPv4 next hop towards a peer: the session's own address. An IPv6 session has none, so the
+/// router ID stands in.
+pub fn DaemonState.session_self_v4(d: DaemonState, idx: u64) -> u32 {
+    match d.peers[idx].local_addr {
+        .Some(.V4(ip)) => ip,
+        _ => d.local.router_id,
+    }
+}
+
+/// Our IPv6 next hop towards a peer: the session's own address, IPv4-mapped on an IPv4 session as
+/// GoBGP and RustyBGP send it.
+pub fn DaemonState.session_self_v6(d: DaemonState, idx: u64) -> Option<Ipv6Addr> {
+    match d.peers[idx].local_addr {
+        .Some(.V6(ip)) => .Some(ip),
+        .Some(.V4(ip)) => .Some(v4_mapped_v6(ip)),
+        .None => .None,
+    }
+}
+
+/// `true` if `nh` cannot be a neighbor's address: 0.0.0.0, loopback, multicast, class E, or us
+/// (RFC 4271 §6.3). Loopback is fine when the session itself runs over it.
+fn v4_next_hop_unusable(nh: u32, own: Option<u32>, router_id: u32, peer: u32) -> bool {
+    if peer >> 24u32 == 127u32 && nh >> 24u32 == 127u32 {
+        return false
+    }
+    nh == 0u32 || nh >> 24u32 == 127u32 || nh >= 0xE000_0000u32 || own == .Some(nh) || nh == router_id
+}
+
+fn v6_next_hop_unusable(nh: Ipv6Addr, own: Option<Ipv6Addr>, peer_loopback: bool) -> bool {
+    let loopback: bool = nh.hi == 0u64 && nh.lo == 1u64
+    if loopback && peer_loopback {
+        return false
+    }
+    nh == V6_UNSPECIFIED || loopback || nh.hi >> 56u64 == 0xFFu64 || own == .Some(nh)
+}
+
+/// Apply the session's rules to a received UPDATE: drop families that were not negotiated, and turn
+/// routes with an unusable next hop into withdrawals. `None` when nothing has to change.
+fn DaemonState.screen_update(d: DaemonState, idx: u64, u: UpdateMessage) -> Option<UpdateMessage> {
+    let no_v4: bool = !d.peers[idx].fsm.supports_ipv4 && !(u.nlri.is_empty() && u.withdrawn.is_empty())
+    let own4: Option<u32> = if d.peers[idx].local_addr is .Some(.V4(ip)) { .Some(ip) } else { .None }
+    let own6: Option<Ipv6Addr> = if d.peers[idx].local_addr is .Some(.V6(ip)) { .Some(ip) } else { .None }
+    let peer4: u32 = if d.peers[idx].config.peer_ip_v6 is .None { d.peers[idx].config.peer_ip } else { 0u32 }
+    let peer_loopback: bool = peer4 >> 24u32 == 127u32 || d.peers[idx].config.peer_ip_v6 == .Some(Ipv6Addr { hi: 0u64, lo: 1u64 })
+    let bad4: bool = false
+    let bad6: bool = false
+    let no_v6: bool = false
+    for a in u.attrs {
+        match a {
+            .NextHop(nh) => bad4 = !u.nlri.is_empty() && v4_next_hop_unusable(nh, own4, d.local.router_id, peer4),
+            .MpReachNlri { afi, safi, next_hop, nlri } if afi == AFI_IPV6 && safi == SAFI_UNICAST && !nlri.is_empty() => {
+                no_v6 = !d.peers[idx].fsm.supports_ipv6
+                if (try Ipv6Addr.from_bytes(next_hop.view_of()[0u64..16u64])) is .Ok(nh) {
+                    bad6 = v6_next_hop_unusable(nh, own6, peer_loopback)
+                }
+            },
+            .MpUnreachNlri { afi, safi, withdrawn } if afi == AFI_IPV6 && safi == SAFI_UNICAST && !withdrawn.is_empty() =>
+                no_v6 = !d.peers[idx].fsm.supports_ipv6,
+            _ => (),
+        }
+    }
+    if !no_v4 && !no_v6 && !bad4 && !bad6 {
+        return .None
+    }
+    let out: UpdateMessage = u.clone()
+    if no_v4 {
+        out.nlri = []
+        out.withdrawn = []
+        out.nlri_path_ids = []
+        out.withdrawn_path_ids = []
+    } else if bad4 {
+        for p in u.nlri { out.withdrawn.push(p) }
+        for id in u.nlri_path_ids { out.withdrawn_path_ids.push(id) }
+        out.nlri = []
+        out.nlri_path_ids = []
+    }
+    if no_v6 || bad6 {
+        let attrs: Vec<PathAttr> = []
+        let gone: Vec<Ipv6Prefix> = []
+        for a in u.attrs {
+            match a {
+                .MpUnreachNlri { afi, safi, withdrawn } if afi == AFI_IPV6 && safi == SAFI_UNICAST => {
+                    for p in withdrawn { gone.push(p) }
+                },
+                .MpReachNlri { afi, safi, .. } if afi == AFI_IPV6 && safi == SAFI_UNICAST => (),
+                _ => attrs.push(a.clone()),
+            }
+        }
+        if !no_v6 {
+            // Withdrawals first, so that their path IDs stay in step.
+            for a in u.attrs {
+                if a is .MpReachNlri { afi, safi, nlri, .. } && afi == AFI_IPV6 && safi == SAFI_UNICAST {
+                    for p in nlri { gone.push(p) }
+                }
+            }
+            for id in u.mp_reach_path_ids { out.mp_unreach_path_ids.push(id) }
+            attrs.push(.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: gone })
+        }
+        out.mp_reach_path_ids = []
+        out.attrs = attrs
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Message size (RFC 4271 §4.1)
+// ---------------------------------------------------------------------------------------------
+
+/// Count and log a route that was kept back because its UPDATE would exceed 4096 bytes.
+fn DaemonState.note_oversize(mut d: DaemonState, idx: u64, what: str) {
+    d.tx_oversize_drops += 1u64
+    d.log("route $what is not sent to ${d.peers[idx].config.addr_str()}: its UPDATE would exceed 4096 bytes")
+}
+
+/// Queue a line for the daemon's log, printed by [[run_log_printer]]; a burst is cut short.
+pub fn DaemonState.log(mut d: DaemonState, line: str) {
+    if d.log_lines.len() < 64u64 {
+        d.log_lines.push(line.clone())
+    }
+}

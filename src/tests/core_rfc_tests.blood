@@ -1,0 +1,426 @@
+/// RFC conformance of the BGP core: attributes, errors, message size, timers, RPKI and BMP.
+namespace bloodybgp
+
+/// Feed raw message bytes the way the engine does. Returns what the daemon answers.
+fn core_feed(mut d: DaemonState, ip: u32, raw: [u8], now: u64) -> Vec<BgpMessage> {
+    let .Some(i) = d.find_peer_index(ip) else { return [] }
+    let opts: WireOpts = d.peers[i].fsm.decode_opts()
+    let got: Result<(BgpMessage, u64), DecodeError> = try decode_message_with_opts(raw, opts)
+    match move got {
+        .Ok((msg, _)) => d.on_peer_message(ip, move msg, now),
+        .Err(e) => d.on_peer_decode_error(ip, move e, now),
+    }
+}
+
+fn core_raw_msg(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { out.push_byte(0xffu8) }
+    out.push_u16_be((19u64 + body.len()).to_u16())
+    out.push_byte(kind)
+    out.push_bytes(body)
+    out
+}
+
+/// ORIGIN, AS_PATH and NEXT_HOP 10.0.0.2 with 4-byte ASNs, then `extra`, announcing 203.0.113.0/24.
+fn core_raw_update(asn: u32, extra: [u8]) -> std.bytes.Bytes {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    a.push_bytes([0x40u8, 1u8, 1u8, 0u8, 0x40u8, 2u8, 6u8, 2u8, 1u8])
+    a.push_u32_be(asn)
+    a.push_bytes([0x40u8, 3u8, 4u8, 10u8, 0u8, 0u8, 2u8])
+    a.push_bytes(extra)
+    wrap_raw_update(a.view_of(), [24u8, 203u8, 0u8, 113u8])
+}
+
+/// The one NOTIFICATION in `msgs` as (code, subcode, data).
+fn core_notif(msgs: Vec<BgpMessage>) -> (u8, u8, Vec<u8>) {
+    for m in msgs {
+        if m is .Notification(n) { return (n.code, n.subcode, n.data.clone()) }
+    }
+    (0u8, 0u8, [])
+}
+
+fn core_updates(mut d: DaemonState, ip: u32) -> Vec<UpdateMessage> {
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(ip)
+    let ups: Vec<UpdateMessage> = []
+    for m in out {
+        if m is .Update(u) { ups.push(u.clone()) }
+    }
+    ups
+}
+
+/// Value of unknown attribute `code` with its flags, if present.
+fn core_unknown(u: UpdateMessage, want: u8) -> Option<(u8, Vec<u8>)> {
+    for a in u.attrs {
+        if a is .Unknown { flags, code, data } && code == want { return .Some((flags, data.clone())) }
+    }
+    .None
+}
+
+fn core_path(u: UpdateMessage) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in u.attrs {
+        if a is .AsPath(segs) {
+            for s in segs { for n in s.asns { out.push(n) } }
+        }
+    }
+    out
+}
+
+/// External peer up without the 4-octet AS capability.
+fn core_old_peer(mut d: DaemonState, ip: u32, asn: u32, now: u64) {
+    assert d.add_peer(PeerConfig {
+        peer_ip: ip, peer_port: 179u16, remote_as: asn, hold_time: 90u16, passive: true, description: "old",
+    })
+    let _ = d.on_peer_connected(ip, now)
+    let _ = d.on_peer_message(ip, .Open(OpenMessage {
+        version: 4u8, my_as: asn.to_u16(), hold_time: 90u16, bgp_id: ip, capabilities: [.MultiProtocol { afi: 1u16, safi: 1u8 }],
+    }), now)
+    let _ = d.on_peer_message(ip, .Keepalive, now)
+    let _ = d.drain_peer_outbox(ip)
+}
+
+test "core: received MED is not sent to another AS (RFC 4271 section 5.1.4)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let c: u32 = parse_ipv4("10.0.0.4")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    mk_established_peer(mut d, b, 65003u32, false, 1u64)
+    mk_established_peer(mut d, c, 65001u32, false, 1u64)
+    let _ = core_feed(mut d, a, core_raw_update(65002u32, [0x80u8, 4u8, 4u8, 0u8, 0u8, 0u8, 77u8]).view_of(), 2u64)
+    let ext: Vec<UpdateMessage> = core_updates(mut d, b)
+    assert ext.len() == 1u64
+    for x in ext[0u64].attrs { assert !(x is .Med(_)) }
+    let int: Vec<UpdateMessage> = core_updates(mut d, c)
+    let kept: bool = false
+    for x in int[0u64].attrs { kept = kept || x == .Med(77u32) }
+    assert kept
+}
+
+test "core: unknown transitive attributes, ATOMIC_AGGREGATE and AGGREGATOR are passed on (RFC 4271 section 5)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    mk_established_peer(mut d, b, 65003u32, false, 1u64)
+    let extra: Vec<u8> = [
+        0x40u8, 6u8, 0u8,
+        0xc0u8, 7u8, 8u8, 0u8, 0u8, 0xfdu8, 0xeau8, 10u8, 9u8, 9u8, 9u8,
+        0xc0u8, 99u8, 2u8, 0xabu8, 0xcdu8,
+        0x80u8, 98u8, 1u8, 1u8,
+    ]
+    let _ = core_feed(mut d, a, core_raw_update(65002u32, extra.view_of()).view_of(), 2u64)
+    let ups: Vec<UpdateMessage> = core_updates(mut d, b)
+    assert ups.len() == 1u64
+    let u: UpdateMessage = ups[0u64].clone()
+    // Partial bit set on what we do not know; the unknown non-transitive one is gone.
+    assert core_unknown(u, 99u8) == .Some((0xe0u8, [0xabu8, 0xcdu8]))
+    assert core_unknown(u, 98u8) is .None
+    assert core_unknown(u, 7u8) == .Some((0xc0u8, [0u8, 0u8, 0xfdu8, 0xeau8, 10u8, 9u8, 9u8, 9u8]))
+    let atomic: bool = false
+    for x in u.attrs { atomic = atomic || x is .AtomicAggregate }
+    assert atomic
+}
+
+test "core: AS4_PATH restores 4-byte AS numbers from an old speaker (RFC 6793 section 4.2.3)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    core_old_peer(mut d, a, 65002u32, 1u64)
+    mk_established_peer(mut d, b, 65003u32, false, 1u64)
+    let attrs: Vec<u8> = [
+        0x40u8, 1u8, 1u8, 0u8,
+        0x40u8, 2u8, 6u8, 2u8, 2u8, 0xfdu8, 0xeau8, 0x5bu8, 0xa0u8,
+        0x40u8, 3u8, 4u8, 10u8, 0u8, 0u8, 2u8,
+        0xc0u8, 17u8, 6u8, 2u8, 1u8, 0xfau8, 0x56u8, 0xeau8, 1u8,
+    ]
+    let _ = core_feed(mut d, a, wrap_raw_update(attrs.view_of(), [24u8, 203u8, 0u8, 113u8]).view_of(), 2u64)
+    let ups: Vec<UpdateMessage> = core_updates(mut d, b)
+    assert ups.len() == 1u64
+    assert core_path(ups[0u64]) == [65001u32, 65002u32, 4_200_000_001u32]
+}
+
+test "core: AS4_PATH is sent to an old speaker (RFC 6793 section 4.2.2)" {
+    let d: DaemonState = mk_test_daemon(4_200_000_001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    core_old_peer(mut d, b, 65003u32, 1u64)
+    let _ = core_feed(mut d, a, core_raw_update(65002u32, []).view_of(), 2u64)
+    let ups: Vec<UpdateMessage> = core_updates(mut d, b)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message(.Update(ups[0u64].clone()), false, mut raw)
+    // 0xc0, 17, len 10: one sequence of 4200000001 and 65002.
+    let want: Vec<u8> = [0xc0u8, 17u8, 10u8, 2u8, 2u8, 0xfau8, 0x56u8, 0xeau8, 1u8, 0u8, 0u8, 0xfdu8, 0xeau8]
+    let seen: bool = false
+    let v: [u8] = raw.view_of()
+    for i in 0u64..v.len() - want.len() + 1u64 {
+        seen = seen || v[i..i + want.len()].to_vec() == want
+    }
+    assert seen
+}
+
+test "core: a malformed UPDATE is an error, not End-of-RIB (RFC 7606 section 5.2)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    mk_established_peer(mut d, a, 65002u32, true, 1u64)
+    // One ORIGIN attribute that claims two bytes with only one there, and no routes.
+    let out: Vec<BgpMessage> = core_feed(mut d, a, core_raw_msg(2u8, [0u8, 0u8, 0u8, 5u8, 0x40u8, 1u8, 2u8, 0u8, 0u8]).view_of(), 2u64)
+    assert core_notif(out).0 == ERR_UPDATE
+    assert d.status().established_count == 0u64
+}
+
+test "core: IPv4 routes are not sent to an IPv6-only peer (RFC 4760 section 8)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    assert d.add_peer(PeerConfig { peer_ip: b, peer_port: 179u16, remote_as: 65003u32, hold_time: 90u16, passive: true, description: "v6" })
+    let _ = d.on_peer_connected(b, 1u64)
+    let _ = d.on_peer_message(b, .Open(OpenMessage {
+        version: 4u8, my_as: 65003u16, hold_time: 90u16, bgp_id: b,
+        capabilities: [.MultiProtocol { afi: 2u16, safi: 1u8 }, .FourOctetAs { asn: 65003u32 }],
+    }), 1u64)
+    let _ = d.on_peer_message(b, .Keepalive, 1u64)
+    let _ = d.drain_peer_outbox(b)
+    let _ = core_feed(mut d, a, core_raw_update(65002u32, []).view_of(), 2u64)
+    assert core_updates(mut d, b).is_empty()
+}
+
+test "core: a peer without Multiprotocol capability gets IPv4 routes" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    assert d.add_peer(PeerConfig { peer_ip: b, peer_port: 179u16, remote_as: 65003u32, hold_time: 90u16, passive: true, description: "plain" })
+    let _ = d.on_peer_connected(b, 1u64)
+    let _ = d.on_peer_message(b, .Open(OpenMessage { version: 4u8, my_as: 65003u16, hold_time: 90u16, bgp_id: b, capabilities: [] }), 1u64)
+    let _ = d.on_peer_message(b, .Keepalive, 1u64)
+    let _ = d.drain_peer_outbox(b)
+    let _ = core_feed(mut d, a, core_raw_update(65002u32, []).view_of(), 2u64)
+    assert core_updates(mut d, b).len() == 1u64
+}
+
+test "core: an external peer may have our router ID, an internal one may not (RFC 6286 section 2.2)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let id: u32 = parse_ipv4("1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    for (ip, asn) in [(a, 65002u32), (b, 65001u32)] {
+        assert d.add_peer(PeerConfig { peer_ip: ip, peer_port: 179u16, remote_as: asn, hold_time: 90u16, passive: true, description: "id" })
+        let _ = d.on_peer_connected(ip, 1u64)
+        let out: Vec<BgpMessage> = d.on_peer_message(ip, .Open(OpenMessage.new(asn, 90u16, id)), 1u64)
+        if asn == 65002u32 {
+            assert core_notif(out).0 == 0u8
+        } else {
+            assert core_notif(out).0 == ERR_OPEN && core_notif(out).1 == OPEN_SUB_BAD_BGP_ID
+        }
+    }
+}
+
+test "core: unknown well-known attribute, AS 0 and empty AS_PATH segment (RFC 4271 6.3, RFC 7607, RFC 7606)" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    let out: Vec<BgpMessage> = core_feed(mut d, a, core_raw_update(65002u32, [0x40u8, 99u8, 1u8, 7u8]).view_of(), 2u64)
+    assert core_notif(out) == (3u8, 2u8, [0x40u8, 99u8, 1u8, 7u8])
+
+    let e: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    mk_established_peer(mut e, a, 65002u32, false, 1u64)
+    let _ = core_feed(mut e, a, core_raw_update(0u32, []).view_of(), 2u64)
+    assert e.rib.prefix_count() == 0u64
+    let empty_seg: Vec<u8> = [0x40u8, 1u8, 1u8, 0u8, 0x40u8, 2u8, 8u8, 2u8, 1u8, 0u8, 0u8, 0xfdu8, 0xeau8, 2u8, 0u8, 0x40u8, 3u8, 4u8, 10u8, 0u8, 0u8, 2u8]
+    let _ = core_feed(mut e, a, wrap_raw_update(empty_seg.view_of(), [24u8, 203u8, 0u8, 113u8]).view_of(), 3u64)
+    assert e.rib.prefix_count() == 0u64
+    assert e.status().established_count == 1u64
+}
+
+test "core: a route whose UPDATE exceeds 4096 bytes is withdrawn, not sent (RFC 4271 section 4.1)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    for ip in [a, b] {
+        assert d.add_peer(PeerConfig { peer_ip: ip, peer_port: 179u16, remote_as: 65001u32, hold_time: 90u16, passive: true, description: "rr", rr_client: true })
+        let _ = d.on_peer_connected(ip, 1u64)
+        let _ = d.on_peer_message(ip, .Open(OpenMessage.new(65001u32, 90u16, ip)), 1u64)
+        let _ = d.on_peer_message(ip, .Keepalive, 1u64)
+        let _ = d.drain_peer_outbox(ip)
+    }
+    let small: BgpMessage = regr_upd(pfx, [65009u32], a)
+    let _ = d.on_peer_message(a, small, 2u64)
+    assert core_updates(mut d, b).len() == 1u64
+
+    // Fits as received; ORIGINATOR_ID and CLUSTER_LIST push the reflected copy over the limit.
+    let comms: Vec<u32> = []
+    for i in 0u32..1010u32 { comms.push(i) }
+    let _ = d.on_peer_message(a, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65009u32] }]), .NextHop(a), .Communities(comms)],
+        nlri: [pfx],
+    }), 3u64)
+    let ups: Vec<UpdateMessage> = core_updates(mut d, b)
+    assert ups.len() == 1u64 && ups[0u64].nlri.is_empty() && ups[0u64].withdrawn == [pfx]
+    for u in ups {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_message(.Update(u.clone()), true, mut raw)
+        assert raw.len() <= 4096u64
+    }
+}
+
+test "core: removing an RTR server removes its VRPs (RFC 8210 section 10)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_rtr_server(AddRtrRequest { address: "127.0.0.1", port: 3323u16 }) is .Ok(_)
+    let _ = d.rtr_servers[0u64].session.query()
+    core_rtr(mut d, 0u64, .CacheResponse { session_id: 1u16 }, 1u64)
+    core_rtr(mut d, 0u64, .Ipv4Prefix { announce: true, prefix_len: 24u8, max_len: 24u8, addr: parse_ipv4("203.0.113.0")?, asn: 65002u32 }, 1u64)
+    core_rtr(mut d, 0u64, .EndOfData { session_id: 1u16, serial: 1u32, refresh: 60u32, retry: 15u32, expire: 600u32 }, 1u64)
+    assert d.roas.v4.len() == 1u64
+    assert d.remove_rtr_server("127.0.0.1")
+    assert d.roas.v4.is_empty()
+}
+
+fn core_rtr(mut d: DaemonState, i: u64, pdu: RtrPdu, now: u64) {
+    let acts: Vec<RtrAction> = d.rtr_servers[i].session.on_pdu(pdu, now)
+    let _ = apply_rtr_actions(mut d, i, now, acts)
+}
+
+test "core: VRPs still expire after a Cache Reset (RFC 8210 section 6)" {
+    let s: RtrSession = RtrSession.new()
+    let _ = s.query()
+    let _ = s.on_pdu(.CacheResponse { session_id: 1u16 }, 1u64)
+    let _ = s.on_pdu(.EndOfData { session_id: 1u16, serial: 1u32, refresh: 60u32, retry: 15u32, expire: 600u32 }, 1u64)
+    let _ = s.on_pdu(.CacheReset, 2u64)
+    s.on_disconnected()
+    assert s.is_expired(700_000u64)
+}
+
+/// What a fresh established session answers to `raw`.
+fn core_error_reply(raw: [u8]) -> (u8, u8, Vec<u8>) fails { std.Malformed } {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    core_notif(core_feed(mut d, a, raw, 2u64))
+}
+
+test "core: NOTIFICATION codes and data for header and FSM errors (RFC 4271 section 6.1, RFC 6608)" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    // Unknown type 9: the type is the data.
+    assert core_error_reply(core_raw_msg(9u8, []).view_of())? == (1u8, 3u8, [9u8])
+    // KEEPALIVE of 20 bytes and UPDATE of 22 bytes: the length field is the data.
+    assert core_error_reply(core_raw_msg(4u8, [0u8]).view_of())? == (1u8, 2u8, [0u8, 20u8])
+    assert core_error_reply(core_raw_msg(2u8, [0u8, 0u8, 0u8]).view_of())? == (1u8, 2u8, [0u8, 22u8])
+    // UPDATE in OpenSent: FSM error 5/1 with the message type.
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_peer(PeerConfig { peer_ip: a, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x" })
+    let _ = d.on_peer_connected(a, 1u64)
+    assert core_notif(core_feed(mut d, a, core_raw_update(65002u32, []).view_of(), 2u64)) == (5u8, 1u8, [2u8])
+}
+
+test "core: a peer that sends no OPEN is dropped after four minutes (RFC 4271 section 8.2.2)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig { peer_ip: a, peer_port: 179u16, remote_as: 65002u32, hold_time: 0u16, passive: true, description: "x" })
+    let _ = d.on_peer_connected(a, 0u64)
+    let (m0, c0, _) = d.on_peer_timer_tick(a, 239_999u64, 0u64, 0u64)
+    assert m0.is_empty() && !c0
+    let (m1, c1, _) = d.on_peer_timer_tick(a, 240_000u64, 0u64, 0u64)
+    assert c1 && core_notif(m1).0 == ERR_HOLD_TIMER
+}
+
+test "core: KEEPALIVE is repeated in OpenConfirm (RFC 4271 section 8.2.2)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig { peer_ip: a, peer_port: 179u16, remote_as: 65002u32, hold_time: 9u16, passive: true, description: "x" })
+    let _ = d.on_peer_connected(a, 0u64)
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 9u16, a)), 0u64)
+    let (m, closed, _) = d.on_peer_timer_tick(a, 3_000u64, 0u64, 0u64)
+    assert !closed && m.len() == 1u64 && m[0u64] == .Keepalive
+}
+
+test "core: non-transitive extended communities stop at the AS border (RFC 4360 section 6)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let c: u32 = parse_ipv4("10.0.0.4")?
+    mk_established_peer(mut d, a, 65001u32, false, 1u64)
+    mk_established_peer(mut d, b, 65003u32, false, 1u64)
+    let ec: Vec<u8> = [
+        0xc0u8, 16u8, 16u8,
+        0x43u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x00u8, 2u8, 0xfdu8, 0xe9u8, 0u8, 0u8, 0u8, 1u8,
+        0x40u8, 5u8, 4u8, 0u8, 0u8, 0u8, 100u8,
+    ]
+    let _ = core_feed(mut d, a, core_raw_update(65009u32, ec.view_of()).view_of(), 2u64)
+    let ups: Vec<UpdateMessage> = core_updates(mut d, b)
+    assert ups.len() == 1u64
+    let got: Vec<ExtCommunity> = []
+    for x in ups[0u64].attrs {
+        if x is .ExtCommunities(v) { got = v.clone() }
+    }
+    assert got == [ExtCommunity { raw: 0x0002fde900000001u64 }]
+    let _ = c
+}
+
+test "core: BMP reports the received UPDATE as pre-policy (RFC 7854 section 4.2)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    regr_reject_all(mut d, a)
+    let _ = d.drain_peer_outbox(a)
+    assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port: 11019u16 }) is .Ok(_)
+    d.bmp_collectors[0u64].outbox.clear()
+    let _ = core_feed(mut d, a, core_raw_update(65002u32, []).view_of(), 2u64)
+    let pre: u64 = 0u64
+    let post: u64 = 0u64
+    for f in d.bmp_collectors[0u64].outbox {
+        if f[5u64] == BMP_TYPE_ROUTE_MONITORING {
+            if f[7u64] & 0x40u8 == 0u8 { pre += 1u64 } else { post += 1u64 }
+        }
+    }
+    assert pre == 1u64
+    // The policy refused the route, so the post-policy view must not announce it.
+    for f in d.bmp_collectors[0u64].outbox {
+        if f[5u64] == BMP_TYPE_ROUTE_MONITORING && f[7u64] & 0x40u8 != 0u8 {
+            let got: Option<(BgpMessage, u64)> = try decode_message(f.view_of()[48u64..f.len()], true)
+            assert got is .Some((m, _)) && m is .Update(u) && u.nlri.is_empty()
+        }
+    }
+    let _ = post
+}
+
+test "core: next hops that cannot be a neighbor are refused (RFC 4271 section 6.3)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    for nh in ["0.0.0.0", "127.0.0.1", "224.0.0.5", "255.255.255.255", "1.1.1.1"] {
+        let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 2u64)
+        assert d.rib.prefix_count() == 1u64
+        let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], parse_ipv4(nh)?), 3u64)
+        assert d.rib.prefix_count() == 0u64
+    }
+    assert d.status().established_count == 1u64
+}
+
+test "core: LOCAL_PREF, ORIGINATOR_ID and CLUSTER_LIST from an external peer are ignored (RFC 7606 section 7)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    mk_established_peer(mut d, a, 65002u32, false, 1u64)
+    let extra: Vec<u8> = [
+        0x40u8, 5u8, 4u8, 0u8, 0u8, 3u8, 0xe7u8,
+        0x80u8, 9u8, 4u8, 9u8, 9u8, 9u8, 9u8,
+        0x80u8, 10u8, 4u8, 1u8, 1u8, 1u8, 1u8,
+    ]
+    let _ = core_feed(mut d, a, core_raw_update(65002u32, extra.view_of()).view_of(), 2u64)
+    let best: Option<Path> = d.rib.best_path(parse_prefix("203.0.113.0/24")?)
+    assert best is .Some(p) && p.local_pref == 100u32 && p.originator_id is .None && p.cluster_list.is_empty()
+}
+
+test "core: hold time 1 and 2 are refused in the config file (RFC 4271 section 4.2)" {
+    for (hold, ok) in [(0u16, true), (1u16, false), (2u16, false), (3u16, true)] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        let cfg: DaemonConfig = DaemonConfig { peers: [AddPeerRequest { peer_ip: "10.0.0.2", remote_as: 65002u32, hold_time: hold }] }
+        assert (apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)) == ok
+    }
+}

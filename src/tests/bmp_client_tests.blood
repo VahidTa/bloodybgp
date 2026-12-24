@@ -1,0 +1,134 @@
+/// Several BMP stations at once.
+namespace bloodybgp
+
+/// Read BMP frames from a non-blocking socket and count Initiation and Peer Up.
+fn bmpc_read(fd: std.os.Fd, mut rx: std.bytes.Bytes, mut seen: (u64, u64)) needs { std.sys.Net } {
+    let _ = try std.sys.Net.recv_upto(fd, mut rx, 65_536u64)
+    loop {
+        let .Ok((_, len, kind)) = decode_bmp_header(rx.view_of()) else { return }
+        if rx.len() < len.to_u64() { return }
+        if kind == BMP_TYPE_INITIATION { seen.0 += 1u64 }
+        if kind == BMP_TYPE_PEER_UP { seen.1 += 1u64 }
+        rx.consume(len.to_u64())
+    }
+}
+
+test "BMP: every station is served, also behind an unreachable one, and reconnected after a loss" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move one)
+        let two: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move two)
+
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        let ip: u32 = parse_ipv4("10.0.0.2")?
+        assert d.add_peer(PeerConfig { peer_ip: ip, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x" })
+        let _ = d.on_peer_connected(ip, 10u64)
+        let _ = d.on_peer_message(ip, .Open(OpenMessage.new(65002u32, 90u16, ip)), 20u64)
+        let _ = d.on_peer_message(ip, .Keepalive, 30u64)
+        // Nothing listens on port 1.
+        for port in [1u16, std.sys.Net.local_port(one)?, std.sys.Net.local_port(two)?] {
+            assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port }) is .Ok(_)
+        }
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+        defer release_daemon_store(move store)
+        let cancel_src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+        scope {
+            let task = fork { run_bmp_worker(store.share(), cancel_src.share(), 5i64) }
+            defer std.tasks.Task.cancel(move task)
+            defer cancel_src.cancel()
+            let b: std.os.Fd = std.sys.Net.accept(two)?
+            defer std.sys.Net.close_quiet(move b)
+            let a: std.os.Fd = std.sys.Net.accept(one)?
+            let _ = try std.sys.Net.set_nonblocking(a, true)
+            let _ = try std.sys.Net.set_nonblocking(b, true)
+            let (rx_a, rx_b): (std.bytes.Bytes, std.bytes.Bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            let (sa, sb): ((u64, u64), (u64, u64)) = ((0u64, 0u64), (0u64, 0u64))
+            for _ in 0u64..300u64 {
+                bmpc_read(a, mut rx_a, mut sa)
+                bmpc_read(b, mut rx_b, mut sb)
+                if sa == (1u64, 1u64) && sb == (1u64, 1u64) { break }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+            assert sa == (1u64, 1u64)
+            assert sb == (1u64, 1u64)
+            let up: Vec<bool> = std.sync.Shared.with_mutex(store, { s =>
+                let l: Vec<bool> = []
+                for e in s.bmp_collectors { l.push(e.connected) }
+                l
+            })
+            assert up == [false, true, true]
+
+            // The first station goes away and is called again with a new Initiation.
+            std.sys.Net.close_quiet(move a)
+            let again: std.os.Fd = std.sys.Net.accept(one)?
+            defer std.sys.Net.close_quiet(move again)
+            let _ = try std.sys.Net.set_nonblocking(again, true)
+            let (rx, s2): (std.bytes.Bytes, (u64, u64)) = (std.bytes.Bytes.new(), (0u64, 0u64))
+            for _ in 0u64..300u64 {
+                bmpc_read(again, mut rx, mut s2)
+                if s2 == (1u64, 1u64) { break }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+            assert s2 == (1u64, 1u64)
+            cancel_src.cancel()
+        }
+    }
+}
+
+test "BMP: a failing station is retried after 1 s, then less and less often" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_bmp_collector(AddBmpRequest { address: "192.0.2.1", port: 11019u16 }) is .Ok(_)
+    let ip: u32 = parse_ipv4("192.0.2.1")?
+    let now: u64 = 100u64
+    for wait in [1_000u64, 2_000u64, 4_000u64, 8_000u64, 16_000u64, 32_000u64, 32_000u64] {
+        assert d.bmp_due(now) is .Some(_)
+        d.bmp_lost(ip, 11019u16, "x", now)
+        assert d.bmp_due(now + wait - 1u64) is .None
+        now += wait
+    }
+}
+
+test "BMP: each station gets the views of its policy, live and in the snapshot" {
+    let d: DaemonState = upd_daemon(true)?
+    let ip: u32 = parse_ipv4("10.0.0.2")?
+    for (port, policy) in [(1u16, "pre"), (2u16, "post"), (3u16, "both")] {
+        assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port, policy: policy.clone() }) is .Ok(_)
+    }
+    assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port: 4u16, policy: "local" }) is .Err(_)
+    let _ = d.on_peer_message(ip, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip)],
+        nlri: [parse_prefix("203.0.113.0/24")?],
+    }), 50u64)
+    // Per-peer flags follow the 6-octet header and the peer type; bit 0x40 marks post-policy.
+    let live: Vec<Vec<bool>> = []
+    let snap: Vec<Vec<bool>> = []
+    for c in d.bmp_collectors {
+        let l: Vec<bool> = []
+        for f in c.outbox { l.push(f[7u64] & 0x40u8 != 0u8) }
+        live.push(l)
+        let s: Vec<bool> = []
+        let tables: BmpPeerSnapshot = d.bmp_snapshot(0u64, 60u64, c.policy)
+        while tables.frame(s.len()) is .Some(f) { s.push(f[7u64] & 0x40u8 != 0u8) }
+        snap.push(s)
+    }
+    assert live == [[false], [true], [false, true]]
+    // One route and End-of-RIB per view and family.
+    assert snap[0u64].len() > 0u64 && !snap[0u64].contains(true)
+    assert snap[1u64].len() == snap[0u64].len() && !snap[1u64].contains(false)
+    assert snap[2u64].len() == 2u64 * snap[0u64].len()
+
+    // Refused routes are not stored, so with an import policy there is no table from before it.
+    d.peers[0u64].config.default_import_accept = false
+    assert d.bmp_snapshot(0u64, 60u64, "pre").frame(0u64) is .None
+
+    // A reload that changes the policy keeps the station and asks for a new snapshot.
+    let cfg: DaemonConfig = export_daemon_config(d)
+    assert cfg.bmp_collectors[0u64].policy == "pre"
+    cfg.bmp_collectors[0u64].policy = "post"
+    assert apply_daemon_config(mut d, cfg, 70u64) is .Ok(_)
+    assert d.bmp_collectors[0u64].policy == "post" && d.bmp_collectors[0u64].overflowed
+    assert !d.bmp_collectors[1u64].overflowed
+}

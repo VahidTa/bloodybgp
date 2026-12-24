@@ -2,8 +2,10 @@ Package {
     name: "bloodybgp"
     src: "src"
     entry: "bloodybgp.main"
-    ffi: Ffi { symbols: ["getpeername"] }
+    ffi: Ffi { symbols: ["getpeername", "getsockname", "setsockopt", "socket", "connect"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood }
     ]
 }

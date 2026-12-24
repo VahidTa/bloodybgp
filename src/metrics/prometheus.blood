@@ -129,6 +129,9 @@ pub fn render_prometheus_metrics(d: DaemonState) -> str {
     prom_line(mut out, "# HELP bloodybgp_peer_tx_overflow_drops_total Total peer sessions reset due to TX buffer overflow.")
     prom_line(mut out, "# TYPE bloodybgp_peer_tx_overflow_drops_total counter")
     prom_line(mut out, "bloodybgp_peer_tx_overflow_drops_total ${d.tx_overflow_drops}")
+    prom_line(mut out, "# HELP bloodybgp_tx_oversize_routes_total Total advertisements withheld because the UPDATE would exceed 4096 bytes.")
+    prom_line(mut out, "# TYPE bloodybgp_tx_oversize_routes_total counter")
+    prom_line(mut out, "bloodybgp_tx_oversize_routes_total ${d.tx_oversize_drops}")
 
     out
 }

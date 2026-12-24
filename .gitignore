@@ -1,3 +1,8 @@
+# Blood build cache and local builds
 .blood/
-.DS_Store
 /bloodybgp
+/bldctl
+/book
+
+# System files
+.DS_Store

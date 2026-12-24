@@ -1,0 +1,622 @@
+/// The 59 RPCs of `api.GoBgpService`: routing, and one function per supported RPC.
+///
+/// The message types in `gen/` are generated from the vendored `.proto` files. To regenerate them,
+/// empty `src/grpc/gen` and run, with `bproto` built from the Blood v0.0.22 sources (`apps/bproto`):
+///
+///     cd src/grpc/proto
+///     bproto generate --grpc --proto-path . --out ../gen *.proto google/protobuf/timestamp.proto
+///
+/// Requests are authenticated in `session.blood` before anything in this file runs.
+namespace bloodybgp
+
+/// Every RPC of the service. The dispatcher matches on it exhaustively, so none can be forgotten.
+@derive(Copy, Eq, Show)
+pub enum GrpcRpc {
+    StartBgp,
+    StopBgp,
+    GetBgp,
+    WatchEvent,
+    AddPeer,
+    DeletePeer,
+    ListPeer,
+    UpdatePeer,
+    ResetPeer,
+    ShutdownPeer,
+    EnablePeer,
+    DisablePeer,
+    AddPeerGroup,
+    DeletePeerGroup,
+    ListPeerGroup,
+    UpdatePeerGroup,
+    AddDynamicNeighbor,
+    ListDynamicNeighbor,
+    DeleteDynamicNeighbor,
+    AddPath,
+    DeletePath,
+    ListPath,
+    AddPathStream,
+    GetTable,
+    AddVrf,
+    DeleteVrf,
+    ListVrf,
+    AddPolicy,
+    DeletePolicy,
+    ListPolicy,
+    SetPolicies,
+    AddDefinedSet,
+    DeleteDefinedSet,
+    ListDefinedSet,
+    AddStatement,
+    DeleteStatement,
+    ListStatement,
+    AddPolicyAssignment,
+    DeletePolicyAssignment,
+    ListPolicyAssignment,
+    SetPolicyAssignment,
+    AddRpki,
+    DeleteRpki,
+    ListRpki,
+    EnableRpki,
+    DisableRpki,
+    ResetRpki,
+    ListRpkiTable,
+    EnableZebra,
+    EnableMrt,
+    DisableMrt,
+    AddBmp,
+    DeleteBmp,
+    ListBmp,
+    SetLogLevel,
+    AddTcpAoKeychain,
+    UpdateTcpAoKeychain,
+    DeleteTcpAoKeychain,
+    ListTcpAoKeychain,
+}
+
+/// All RPCs, for tests and documentation checks.
+pub fn grpc_all_rpcs() -> Vec<GrpcRpc> {
+    [
+        GrpcRpc.StartBgp,
+        GrpcRpc.StopBgp,
+        GrpcRpc.GetBgp,
+        GrpcRpc.WatchEvent,
+        GrpcRpc.AddPeer,
+        GrpcRpc.DeletePeer,
+        GrpcRpc.ListPeer,
+        GrpcRpc.UpdatePeer,
+        GrpcRpc.ResetPeer,
+        GrpcRpc.ShutdownPeer,
+        GrpcRpc.EnablePeer,
+        GrpcRpc.DisablePeer,
+        GrpcRpc.AddPeerGroup,
+        GrpcRpc.DeletePeerGroup,
+        GrpcRpc.ListPeerGroup,
+        GrpcRpc.UpdatePeerGroup,
+        GrpcRpc.AddDynamicNeighbor,
+        GrpcRpc.ListDynamicNeighbor,
+        GrpcRpc.DeleteDynamicNeighbor,
+        GrpcRpc.AddPath,
+        GrpcRpc.DeletePath,
+        GrpcRpc.ListPath,
+        GrpcRpc.AddPathStream,
+        GrpcRpc.GetTable,
+        GrpcRpc.AddVrf,
+        GrpcRpc.DeleteVrf,
+        GrpcRpc.ListVrf,
+        GrpcRpc.AddPolicy,
+        GrpcRpc.DeletePolicy,
+        GrpcRpc.ListPolicy,
+        GrpcRpc.SetPolicies,
+        GrpcRpc.AddDefinedSet,
+        GrpcRpc.DeleteDefinedSet,
+        GrpcRpc.ListDefinedSet,
+        GrpcRpc.AddStatement,
+        GrpcRpc.DeleteStatement,
+        GrpcRpc.ListStatement,
+        GrpcRpc.AddPolicyAssignment,
+        GrpcRpc.DeletePolicyAssignment,
+        GrpcRpc.ListPolicyAssignment,
+        GrpcRpc.SetPolicyAssignment,
+        GrpcRpc.AddRpki,
+        GrpcRpc.DeleteRpki,
+        GrpcRpc.ListRpki,
+        GrpcRpc.EnableRpki,
+        GrpcRpc.DisableRpki,
+        GrpcRpc.ResetRpki,
+        GrpcRpc.ListRpkiTable,
+        GrpcRpc.EnableZebra,
+        GrpcRpc.EnableMrt,
+        GrpcRpc.DisableMrt,
+        GrpcRpc.AddBmp,
+        GrpcRpc.DeleteBmp,
+        GrpcRpc.ListBmp,
+        GrpcRpc.SetLogLevel,
+        GrpcRpc.AddTcpAoKeychain,
+        GrpcRpc.UpdateTcpAoKeychain,
+        GrpcRpc.DeleteTcpAoKeychain,
+        GrpcRpc.ListTcpAoKeychain,
+    ]
+}
+
+/// HTTP/2 path of an RPC.
+pub fn GrpcRpc.path(r: GrpcRpc) -> str {
+    match r {
+        .StartBgp => api.GO_BGP_SERVICE_START_BGP.path,
+        .StopBgp => api.GO_BGP_SERVICE_STOP_BGP.path,
+        .GetBgp => api.GO_BGP_SERVICE_GET_BGP.path,
+        .WatchEvent => api.GO_BGP_SERVICE_WATCH_EVENT.path,
+        .AddPeer => api.GO_BGP_SERVICE_ADD_PEER.path,
+        .DeletePeer => api.GO_BGP_SERVICE_DELETE_PEER.path,
+        .ListPeer => api.GO_BGP_SERVICE_LIST_PEER.path,
+        .UpdatePeer => api.GO_BGP_SERVICE_UPDATE_PEER.path,
+        .ResetPeer => api.GO_BGP_SERVICE_RESET_PEER.path,
+        .ShutdownPeer => api.GO_BGP_SERVICE_SHUTDOWN_PEER.path,
+        .EnablePeer => api.GO_BGP_SERVICE_ENABLE_PEER.path,
+        .DisablePeer => api.GO_BGP_SERVICE_DISABLE_PEER.path,
+        .AddPeerGroup => api.GO_BGP_SERVICE_ADD_PEER_GROUP.path,
+        .DeletePeerGroup => api.GO_BGP_SERVICE_DELETE_PEER_GROUP.path,
+        .ListPeerGroup => api.GO_BGP_SERVICE_LIST_PEER_GROUP.path,
+        .UpdatePeerGroup => api.GO_BGP_SERVICE_UPDATE_PEER_GROUP.path,
+        .AddDynamicNeighbor => api.GO_BGP_SERVICE_ADD_DYNAMIC_NEIGHBOR.path,
+        .ListDynamicNeighbor => api.GO_BGP_SERVICE_LIST_DYNAMIC_NEIGHBOR.path,
+        .DeleteDynamicNeighbor => api.GO_BGP_SERVICE_DELETE_DYNAMIC_NEIGHBOR.path,
+        .AddPath => api.GO_BGP_SERVICE_ADD_PATH.path,
+        .DeletePath => api.GO_BGP_SERVICE_DELETE_PATH.path,
+        .ListPath => api.GO_BGP_SERVICE_LIST_PATH.path,
+        .AddPathStream => api.GO_BGP_SERVICE_ADD_PATH_STREAM.path,
+        .GetTable => api.GO_BGP_SERVICE_GET_TABLE.path,
+        .AddVrf => api.GO_BGP_SERVICE_ADD_VRF.path,
+        .DeleteVrf => api.GO_BGP_SERVICE_DELETE_VRF.path,
+        .ListVrf => api.GO_BGP_SERVICE_LIST_VRF.path,
+        .AddPolicy => api.GO_BGP_SERVICE_ADD_POLICY.path,
+        .DeletePolicy => api.GO_BGP_SERVICE_DELETE_POLICY.path,
+        .ListPolicy => api.GO_BGP_SERVICE_LIST_POLICY.path,
+        .SetPolicies => api.GO_BGP_SERVICE_SET_POLICIES.path,
+        .AddDefinedSet => api.GO_BGP_SERVICE_ADD_DEFINED_SET.path,
+        .DeleteDefinedSet => api.GO_BGP_SERVICE_DELETE_DEFINED_SET.path,
+        .ListDefinedSet => api.GO_BGP_SERVICE_LIST_DEFINED_SET.path,
+        .AddStatement => api.GO_BGP_SERVICE_ADD_STATEMENT.path,
+        .DeleteStatement => api.GO_BGP_SERVICE_DELETE_STATEMENT.path,
+        .ListStatement => api.GO_BGP_SERVICE_LIST_STATEMENT.path,
+        .AddPolicyAssignment => api.GO_BGP_SERVICE_ADD_POLICY_ASSIGNMENT.path,
+        .DeletePolicyAssignment => api.GO_BGP_SERVICE_DELETE_POLICY_ASSIGNMENT.path,
+        .ListPolicyAssignment => api.GO_BGP_SERVICE_LIST_POLICY_ASSIGNMENT.path,
+        .SetPolicyAssignment => api.GO_BGP_SERVICE_SET_POLICY_ASSIGNMENT.path,
+        .AddRpki => api.GO_BGP_SERVICE_ADD_RPKI.path,
+        .DeleteRpki => api.GO_BGP_SERVICE_DELETE_RPKI.path,
+        .ListRpki => api.GO_BGP_SERVICE_LIST_RPKI.path,
+        .EnableRpki => api.GO_BGP_SERVICE_ENABLE_RPKI.path,
+        .DisableRpki => api.GO_BGP_SERVICE_DISABLE_RPKI.path,
+        .ResetRpki => api.GO_BGP_SERVICE_RESET_RPKI.path,
+        .ListRpkiTable => api.GO_BGP_SERVICE_LIST_RPKI_TABLE.path,
+        .EnableZebra => api.GO_BGP_SERVICE_ENABLE_ZEBRA.path,
+        .EnableMrt => api.GO_BGP_SERVICE_ENABLE_MRT.path,
+        .DisableMrt => api.GO_BGP_SERVICE_DISABLE_MRT.path,
+        .AddBmp => api.GO_BGP_SERVICE_ADD_BMP.path,
+        .DeleteBmp => api.GO_BGP_SERVICE_DELETE_BMP.path,
+        .ListBmp => api.GO_BGP_SERVICE_LIST_BMP.path,
+        .SetLogLevel => api.GO_BGP_SERVICE_SET_LOG_LEVEL.path,
+        .AddTcpAoKeychain => api.GO_BGP_SERVICE_ADD_TCP_AO_KEYCHAIN.path,
+        .UpdateTcpAoKeychain => api.GO_BGP_SERVICE_UPDATE_TCP_AO_KEYCHAIN.path,
+        .DeleteTcpAoKeychain => api.GO_BGP_SERVICE_DELETE_TCP_AO_KEYCHAIN.path,
+        .ListTcpAoKeychain => api.GO_BGP_SERVICE_LIST_TCP_AO_KEYCHAIN.path,
+    }
+}
+
+pub fn grpc_rpc_from_path(path: str) -> Option<GrpcRpc> {
+    for r in grpc_all_rpcs() {
+        if r.path() == path {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// Why an RPC is not supported, or `None` if it is.
+pub fn GrpcRpc.unsupported(r: GrpcRpc) -> Option<str> {
+    match r {
+        .StopBgp => .Some("StopBgp: stop the daemon with SIGTERM instead"),
+        .AddPeerGroup => .Some("AddPeerGroup: peer groups are not supported"),
+        .DeletePeerGroup => .Some("DeletePeerGroup: peer groups are not supported"),
+        .ListPeerGroup => .Some("ListPeerGroup: peer groups are not supported"),
+        .UpdatePeerGroup => .Some("UpdatePeerGroup: peer groups are not supported"),
+        .AddDynamicNeighbor => .Some("AddDynamicNeighbor: dynamic neighbors are not supported"),
+        .ListDynamicNeighbor => .Some("ListDynamicNeighbor: dynamic neighbors are not supported"),
+        .DeleteDynamicNeighbor => .Some("DeleteDynamicNeighbor: dynamic neighbors are not supported"),
+        .AddVrf => .Some("AddVrf: VRFs are not supported"),
+        .DeleteVrf => .Some("DeleteVrf: VRFs are not supported"),
+        .ListVrf => .Some("ListVrf: VRFs are not supported"),
+        .EnableRpki => .Some("EnableRpki: enabling and disabling an RPKI server is not supported; add or delete it instead"),
+        .DisableRpki => .Some("DisableRpki: enabling and disabling an RPKI server is not supported; add or delete it instead"),
+        .EnableZebra => .Some("EnableZebra: Zebra integration is not supported"),
+        .EnableMrt => .Some("EnableMrt: MRT dumps are not supported"),
+        .DisableMrt => .Some("DisableMrt: MRT dumps are not supported"),
+        .SetLogLevel => .Some("SetLogLevel: the daemon has no log levels"),
+        .AddTcpAoKeychain | .UpdateTcpAoKeychain | .DeleteTcpAoKeychain | .ListTcpAoKeychain => .Some("${std.text.show(r)}: TCP-AO is not supported; use conf.auth_password (TCP MD5)"),
+        _ => .None,
+    }
+}
+
+/// Answer to a request. Streams other than `Items` are produced piece by piece by the server.
+pub enum GrpcReply {
+    /// Encoded messages: exactly one for a unary RPC, any number for a server stream.
+    Items(Vec<Vec<u8>>),
+    Paths(PathCursor),
+    Roas(GrpcRoaCursor),
+    Watch(GrpcWatch),
+}
+
+@derive(Eq, Show)
+pub struct GrpcRoaCursor {
+    pub v4: Vec<RoaV4>,
+    pub v6: Vec<RoaV6>,
+    pub at: u64 = 0u64,
+    /// The cache behind each source number.
+    pub caches: Map<u8, api.RPKIConf>,
+}
+
+fn grpc_decode_failed(rpc: GrpcRpc) -> grpc.Status {
+    grpc.Status.invalid_argument("the ${std.text.show(rpc)} request is not a valid protobuf message")
+}
+
+const GRPC_DECODE_OPTIONS: proto.Options = proto.Options { max_message_bytes: 4_194_304u64, max_unknown_bytes: 65_536u64 }
+
+/// Run one RPC. Every implemented handler decodes strictly: unknown fields are refused, because they
+/// come from a newer API and may ask for behaviour this daemon does not have.
+pub fn grpc_dispatch(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, rpc: GrpcRpc, payload: [u8], now_ms: u64, wall_s: i64) -> GrpcReply needs { std.sys.Random } fails { grpc.Status } {
+    match rpc {
+        .StartBgp => {
+            let req: api.StartBgpRequest = match (try api.StartBgpRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_start_bgp(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .GetBgp => {
+            let req: api.GetBgpRequest = match (try api.GetBgpRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            GrpcReply.Items([api.GetBgpResponse.encode(grpc_do_get_bgp(store, req, now_ms, wall_s)?)])
+        },
+        .WatchEvent => {
+            let req: api.WatchEventRequest = match (try api.WatchEventRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            GrpcReply.Watch(grpc_watch_open(store, req, now_ms, wall_s)?)
+        },
+        .AddPeer => {
+            let req: api.AddPeerRequest = match (try api.AddPeerRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_peer(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .DeletePeer => {
+            let req: api.DeletePeerRequest = match (try api.DeletePeerRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_peer(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListPeer => {
+            let req: api.ListPeerRequest = match (try api.ListPeerRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_peer(store, req, now_ms, wall_s)? {
+                out.push(api.ListPeerResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
+        .UpdatePeer => {
+            let req: api.UpdatePeerRequest = match (try api.UpdatePeerRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            GrpcReply.Items([api.UpdatePeerResponse.encode(grpc_do_update_peer(store, req, now_ms, wall_s)?)])
+        },
+        .ResetPeer => {
+            let req: api.ResetPeerRequest = match (try api.ResetPeerRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_reset_peer(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ShutdownPeer => {
+            let req: api.ShutdownPeerRequest = match (try api.ShutdownPeerRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_shutdown_peer(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .EnablePeer => {
+            let req: api.EnablePeerRequest = match (try api.EnablePeerRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_enable_peer(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .DisablePeer => {
+            let req: api.DisablePeerRequest = match (try api.DisablePeerRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_disable_peer(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .AddPath => {
+            let req: api.AddPathRequest = match (try api.AddPathRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            GrpcReply.Items([api.AddPathResponse.encode(grpc_do_add_path(store, req, now_ms, wall_s)?)])
+        },
+        .DeletePath => {
+            let req: api.DeletePathRequest = match (try api.DeletePathRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_path(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListPath => {
+            let req: api.ListPathRequest = match (try api.ListPathRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            GrpcReply.Paths(grpc_list_path(store, req)?)
+        },
+        .AddPathStream => {
+            grpc_add_path_stream(store, payload, now_ms)?
+            GrpcReply.Items([])
+        },
+        .GetTable => {
+            let req: api.GetTableRequest = match (try api.GetTableRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            GrpcReply.Items([api.GetTableResponse.encode(grpc_get_table(store, req)?)])
+        },
+        .AddPolicy => {
+            let req: api.AddPolicyRequest = match (try api.AddPolicyRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_policy(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .DeletePolicy => {
+            let req: api.DeletePolicyRequest = match (try api.DeletePolicyRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_policy(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListPolicy => {
+            let req: api.ListPolicyRequest = match (try api.ListPolicyRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_policy(store, req, now_ms, wall_s)? {
+                out.push(api.ListPolicyResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
+        .SetPolicies => {
+            let req: api.SetPoliciesRequest = match (try api.SetPoliciesRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_set_policies(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .AddDefinedSet => {
+            let req: api.AddDefinedSetRequest = match (try api.AddDefinedSetRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_defined_set(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .DeleteDefinedSet => {
+            let req: api.DeleteDefinedSetRequest = match (try api.DeleteDefinedSetRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_defined_set(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListDefinedSet => {
+            let req: api.ListDefinedSetRequest = match (try api.ListDefinedSetRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_defined_set(store, req, now_ms, wall_s)? {
+                out.push(api.ListDefinedSetResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
+        .AddStatement => {
+            let req: api.AddStatementRequest = match (try api.AddStatementRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_statement(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .DeleteStatement => {
+            let req: api.DeleteStatementRequest = match (try api.DeleteStatementRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_statement(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListStatement => {
+            let req: api.ListStatementRequest = match (try api.ListStatementRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_statement(store, req, now_ms, wall_s)? {
+                out.push(api.ListStatementResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
+        .AddPolicyAssignment => {
+            let req: api.AddPolicyAssignmentRequest = match (try api.AddPolicyAssignmentRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_policy_assignment(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .DeletePolicyAssignment => {
+            let req: api.DeletePolicyAssignmentRequest = match (try api.DeletePolicyAssignmentRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_policy_assignment(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListPolicyAssignment => {
+            let req: api.ListPolicyAssignmentRequest = match (try api.ListPolicyAssignmentRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_policy_assignment(store, req, now_ms, wall_s)? {
+                out.push(api.ListPolicyAssignmentResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
+        .SetPolicyAssignment => {
+            let req: api.SetPolicyAssignmentRequest = match (try api.SetPolicyAssignmentRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_set_policy_assignment(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .AddRpki => {
+            let req: api.AddRpkiRequest = match (try api.AddRpkiRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_rpki(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .DeleteRpki => {
+            let req: api.DeleteRpkiRequest = match (try api.DeleteRpkiRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_rpki(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListRpki => {
+            let req: api.ListRpkiRequest = match (try api.ListRpkiRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_rpki(store, req, now_ms, wall_s)? {
+                out.push(api.ListRpkiResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
+        .ResetRpki => {
+            let req: api.ResetRpkiRequest = match (try api.ResetRpkiRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_reset_rpki(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListRpkiTable => {
+            let req: api.ListRpkiTableRequest = match (try api.ListRpkiTableRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            GrpcReply.Roas(grpc_open_roas(store, req)?)
+        },
+        .AddBmp => {
+            let req: api.AddBmpRequest = match (try api.AddBmpRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_bmp(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .DeleteBmp => {
+            let req: api.DeleteBmpRequest = match (try api.DeleteBmpRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_bmp(store, req, now_ms, wall_s)?
+            GrpcReply.Items([[]])
+        },
+        .ListBmp => {
+            let req: api.ListBmpRequest = match (try api.ListBmpRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_bmp(store, req, now_ms, wall_s)? {
+                out.push(api.ListBmpResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
+        .StopBgp | .AddPeerGroup | .DeletePeerGroup | .ListPeerGroup | .UpdatePeerGroup | .AddDynamicNeighbor | .ListDynamicNeighbor | .DeleteDynamicNeighbor | .AddVrf | .DeleteVrf | .ListVrf | .EnableRpki | .DisableRpki | .EnableZebra | .EnableMrt | .DisableMrt | .SetLogLevel
+        | .AddTcpAoKeychain | .UpdateTcpAoKeychain | .DeleteTcpAoKeychain | .ListTcpAoKeychain => fail grpc.Status.unimplemented(rpc.unsupported() ?? "not supported"),
+    }
+}

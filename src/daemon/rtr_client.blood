@@ -1,0 +1,289 @@
+/// RPKI-to-Router client (RFC 8210): one lasting connection per cache, Serial Notify, refresh and
+/// expiry, and VRPs that are kept apart per cache (§10).
+namespace bloodybgp
+
+/// Give up on a query when the cache sends nothing for this long.
+const RTR_IDLE_TIMEOUT_MS: u64 = 30_000u64
+/// Wait before reconnecting when a cache closed an idle connection.
+const RTR_RECONNECT_MS: u64 = 5_000u64
+/// Wait after a failed connection attempt, as in GoBGP. The Retry Interval is for failed queries only.
+const RTR_CONNECT_RETRY_MS: u64 = 30_000u64
+
+/// Lowest VRP source number no configured cache uses, or `None` when all 255 are taken.
+fn DaemonState.free_rtr_source(d: DaemonState) -> Option<u8> {
+    for n in 1u8..=255u8 {
+        let used: bool = false
+        for e in d.rtr_servers {
+            used = used || e.session.source == n
+        }
+        if !used {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// Add a cache with its own VRP source number. Returns `false` when there are too many.
+fn DaemonState.push_rtr_entry(mut d: DaemonState, ip: u32, address: str, port: u16) -> bool {
+    let .Some(source) = d.free_rtr_source() else { return false }
+    let session: RtrSession = RtrSession.new()
+    session.source = source
+    d.rtr_servers.push(RtrServerEntry { ip, address: address.clone(), port, session })
+    true
+}
+
+/// Remove cache number `idx` together with the VRPs learned from it.
+fn DaemonState.drop_rtr_entry(mut d: DaemonState, idx: u64) {
+    let source: u8 = d.rtr_servers[idx].session.source
+    let kept: Vec<RtrServerEntry> = Vec.with_capacity<RtrServerEntry>(d.rtr_servers.len())
+    for i in 0u64..d.rtr_servers.len() {
+        if i != idx { kept.push(d.rtr_servers[i].clone()) }
+    }
+    d.rtr_servers = kept
+    d.drop_rtr_vrps(source)
+}
+
+fn DaemonState.drop_rtr_vrps(mut d: DaemonState, source: u8) {
+    let before: RoaTable = d.roas.clone()
+    d.roas.clear_source(source)
+    d.on_roas_changed(before)
+}
+
+/// Make the configured caches match `want` (`(ip, address, port)`), keeping those already there.
+fn DaemonState.reconcile_rtr_servers(mut d: DaemonState, want: Vec<(u32, str, u16)>) {
+    let i: u64 = 0u64
+    while i < d.rtr_servers.len() {
+        let keep: bool = false
+        for (ip, _, port) in want {
+            keep = keep || (d.rtr_servers[i].ip == ip && d.rtr_servers[i].port == port)
+        }
+        if keep { i += 1u64 } else { d.drop_rtr_entry(i) }
+    }
+    for (ip, address, port) in want {
+        let known: bool = false
+        for e in d.rtr_servers {
+            known = known || (e.ip == ip && e.port == port)
+        }
+        if !known { let _ = d.push_rtr_entry(ip, address, port) }
+    }
+}
+
+/// Drop the VRPs of every cache whose Expire Interval has passed (RFC 8210 §6).
+pub fn DaemonState.expire_rtr_data(mut d: DaemonState, now_ms: u64) {
+    for i in 0u64..d.rtr_servers.len() {
+        if d.rtr_servers[i].session.is_expired(now_ms) {
+            d.rtr_servers[i].session.has_data = false
+            d.rtr_servers[i].session.data_loaded = false
+            d.drop_rtr_vrps(d.rtr_servers[i].session.source)
+        }
+    }
+}
+
+/// Open connection to one cache.
+linear struct RtrConn {
+    link: u64,
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    last_rx_ms: u64,
+}
+
+fn close_rtr_conn(move c: RtrConn) needs { std.sys.Net } {
+    let RtrConn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn DaemonState.rtr_index(d: DaemonState, link: u64) -> Option<u64> {
+    for i in 0u64..d.rtr_servers.len() {
+        if d.rtr_servers[i].link == link { return .Some(i) }
+    }
+    .None
+}
+
+/// Next cache that is due for a connection attempt.
+fn DaemonState.take_due_rtr(mut d: DaemonState, now_ms: u64, link: u64) -> Option<(u32, u16)> {
+    for i in 0u64..d.rtr_servers.len() {
+        if d.rtr_servers[i].link == 0u64 && now_ms >= d.rtr_servers[i].next_connect_ms {
+            d.rtr_servers[i].link = link
+            d.rtr_servers[i].state = "connecting"
+            return .Some((d.rtr_servers[i].ip, d.rtr_servers[i].port))
+        }
+    }
+    .None
+}
+
+/// Record the end of a connection and when to try again.
+fn DaemonState.rtr_link_down(mut d: DaemonState, link: u64, reason: str, now_ms: u64, wait_ms: u64) {
+    let .Some(i) = d.rtr_index(link) else { return }
+    let retry_at: u64 = if d.rtr_servers[i].session.awaiting {
+        // RFC 8210 §6: a failed query is not retried before the Retry Interval.
+        now_ms + d.rtr_servers[i].session.retry_s.to_u64() * 1_000u64
+    } else {
+        now_ms + wait_ms
+    }
+    d.rtr_servers[i].session.on_disconnected()
+    d.rtr_servers[i].link = 0u64
+    d.rtr_servers[i].state = "error"
+    d.rtr_servers[i].last_error = reason.clone()
+    d.rtr_servers[i].next_connect_ms = retry_at
+}
+
+/// Feed one PDU to the session on `link`. Returns the bytes to send and why to close, if at all.
+fn DaemonState.on_rtr_pdu(mut d: DaemonState, link: u64, pdu: RtrPdu, now_ms: u64) -> (Vec<Vec<u8>>, Option<str>) {
+    let .Some(i) = d.rtr_index(link) else { return ([], .Some("removed")) }
+    let is_eod: bool = pdu is .EndOfData { .. }
+    let acts: Vec<RtrAction> = d.rtr_servers[i].session.on_pdu(pdu, now_ms)
+    let out: (Vec<Vec<u8>>, Option<str>) = apply_rtr_actions(mut d, i, now_ms, acts)
+    if is_eod {
+        d.rtr_servers[i].next_connect_ms = now_ms + d.rtr_servers[i].session.refresh_s.to_u64() * 1_000u64
+    }
+    out
+}
+
+/// Query to send on an open connection: once the Refresh Interval has passed and none is pending.
+fn DaemonState.rtr_poll_due(mut d: DaemonState, link: u64, now_ms: u64) -> Option<Vec<u8>> {
+    let .Some(i) = d.rtr_index(link) else { return .None }
+    if d.rtr_servers[i].session.awaiting || now_ms < d.rtr_servers[i].next_connect_ms {
+        return .None
+    }
+    .Some(d.rtr_servers[i].session.query())
+}
+
+fn rtr_error_pdu(version: u8, code: u16, text: str) -> Vec<u8> {
+    rtr_bytes(version, .ErrorReport { code, text: text.clone() })
+}
+
+/// Read, answer and poll on one connection. Returns the reason to close it, if any.
+fn service_rtr_conn(
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    mut c: RtrConn,
+    now_ms: u64,
+    cancel_src: std.tasks.CancelSource,
+) -> Option<str> needs { std.sys.Net, std.tasks.Tasks } {
+    let link: u64 = c.link
+    let (known, version, awaiting): (bool, u8, bool) = std.sync.Shared.with_mutex(store, { d =>
+        match d.rtr_index(link) {
+            .Some(i) => (true, d.rtr_servers[i].session.version, d.rtr_servers[i].session.awaiting),
+            .None => (false, 1u8, false),
+        }
+    })
+    if !known {
+        return .Some("removed")
+    }
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(c.fd, mut c.rx, 65536u64)? }
+        match got {
+            .Ok(0u64) => return .Some("closed by the cache"),
+            .Ok(_) => c.last_rx_ms = now_ms,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+            .Err(e) => return .Some("read failed: ${std.text.show(e)}"),
+        }
+        loop {
+            match decode_rtr_pdu(c.rx.view_of()) {
+                .Incomplete => break,
+                .Error { reason } => {
+                    let _ = try send_all_nonblocking(c.fd, rtr_error_pdu(version, 0u16, reason).view_of(), cancel_src)
+                    return .Some(reason.clone())
+                },
+                .Pdu { pdu, consumed, .. } => {
+                    c.rx.consume(consumed)
+                    let (sends, close): (Vec<Vec<u8>>, Option<str>) = std.sync.Shared.with_mutex(store, { mut d =>
+                        d.on_rtr_pdu(link, pdu, now_ms)
+                    })
+                    for s in sends {
+                        if (try send_all_nonblocking(c.fd, s.view_of(), cancel_src)) is .Err(_) {
+                            return .Some("write failed")
+                        }
+                    }
+                    if close is .Some(why) {
+                        return .Some(why.clone())
+                    }
+                },
+            }
+        }
+    }
+    if awaiting && now_ms >= c.last_rx_ms + RTR_IDLE_TIMEOUT_MS {
+        return .Some("sync timed out")
+    }
+    let poll: Option<Vec<u8>> = std.sync.Shared.with_mutex(store, { mut d => d.rtr_poll_due(link, now_ms) })
+    if poll is .Some(q) {
+        c.last_rx_ms = now_ms
+        if (try send_all_nonblocking(c.fd, q.view_of(), cancel_src)) is .Err(_) {
+            return .Some("write failed")
+        }
+    }
+    .None
+}
+
+/// Background RPKI/RTR (RFC 8210) client worker.
+pub fn run_rtr_worker(
+    move store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move cancel_src: std.tasks.CancelSource,
+    poll_ms: i64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer release_daemon_store(move store)
+    defer std.tasks.CancelSource.close(move cancel_src)
+    let conns: Vec<RtrConn> = std.Vec.new_linear<RtrConn>()
+    let last_link: u64 = 0u64
+    loop {
+        if cancel_src.token().is_cancelled() {
+            break
+        }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let link: u64 = last_link + 1u64
+        let due: Option<(u32, u16)> = std.sync.Shared.with_mutex(store, { mut d =>
+            d.expire_rtr_data(now_ms)
+            d.take_due_rtr(now_ms, link)
+        })
+        if due is .Some((ip, port)) {
+            last_link = link
+            let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port)
+            let dialed: Result<std.os.Fd, std.sys.IoError> = try {
+                std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+            }
+            match move dialed {
+                .Ok(fd) => {
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    let query: Vec<u8> = std.sync.Shared.with_mutex(store, { mut d =>
+                        match d.rtr_index(link) {
+                            .Some(i) => d.rtr_servers[i].session.query(),
+                            .None => [],
+                        }
+                    })
+                    if query.is_empty() || (try send_all_nonblocking(fd, query.view_of(), cancel_src)) is .Err(_) {
+                        std.sys.Net.close_quiet(move fd)
+                        std.sync.Shared.with_mutex(store, { mut d => d.rtr_link_down(link, "write failed", now_ms, RTR_RECONNECT_MS) })
+                    } else {
+                        std.Vec.push_linear<RtrConn>(mut conns, RtrConn {
+                            link, fd, rx: std.bytes.Bytes.with_capacity(4096u64), last_rx_ms: now_ms,
+                        })
+                    }
+                },
+                .Err(err) => std.sync.Shared.with_mutex(store, { mut d =>
+                    d.rtr_link_down(link, "connect failed: ${std.text.show(err)}", now_ms, RTR_CONNECT_RETRY_MS)
+                }),
+            }
+        }
+
+        let next: Vec<RtrConn> = std.Vec.new_linear<RtrConn>()
+        while !std.Vec.is_empty_linear<RtrConn>(conns) {
+            let c: RtrConn = std.Vec.pop_linear<RtrConn>(mut conns) catch {
+                std.NotFound => break,
+            }
+            let cur_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            match service_rtr_conn(store, mut c, cur_ms, cancel_src) {
+                .Some(why) => {
+                    let down: u64 = c.link
+                    close_rtr_conn(move c)
+                    std.sync.Shared.with_mutex(store, { mut d => d.rtr_link_down(down, why, cur_ms, RTR_RECONNECT_MS) })
+                },
+                .None => std.Vec.push_linear<RtrConn>(mut next, move c),
+            }
+        }
+        std.Vec.drain_with<RtrConn>(move conns) { move c => close_rtr_conn(move c) }
+        conns = move next
+        if (try std.tasks.sleep(std.time.millis(poll_ms))) is .Err(_) {
+            break
+        }
+    }
+    std.Vec.drain_with<RtrConn>(move conns) { move c => close_rtr_conn(move c) }
+}

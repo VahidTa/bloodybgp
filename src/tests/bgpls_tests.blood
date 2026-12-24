@@ -1,0 +1,117 @@
+/// BGP-LS (AFI 16388, SAFI 71) tests. The frame was serialised by the packet library of GoBGP v3.12.
+namespace bloodybgp
+
+const VEC_LS: str = "ffffffffffffffffffffffffffffffff0135020000011e4001010040020602010000fdea801d1500010002723100010004070707070001000300001e800ef640044704c000020100000100270200000000000000030100001a020000040000fde9020100040000000902030006000000000001000200550200000000000000030100001a020000040000fde90201000400000009020300060000000000010101001a020000040000fde9020100040000000902030006000000000002010300040a030001010400040a0300020003002f0200000000000000030100001a020000040000fde902010004000000090203000600000000000101090004180a0303000400320200000000000000030100001a020000040000fde9020100040000000902030006000000000001010900073020010db80003"
+
+fn ls_attr_of(u: UpdateMessage) -> Vec<u8> {
+    for a in u.attrs {
+        if a is .Unknown { code, data, .. } && code == 29u8 {
+            return data.clone()
+        }
+    }
+    []
+}
+
+test "BGP-LS: decode every NLRI type and the attribute from a GoBGP frame" {
+    let u: UpdateMessage = fam_decode(VEC_LS)?
+    let (nh, n): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+    assert nh == [192u8, 0u8, 2u8, 1u8]
+    let texts: Vec<str> = []
+    for r in n {
+        texts.push(r.to_text())
+        assert LsNlri.from_nlri(r)?.to_nlri() == r
+    }
+    assert texts == [
+        "[node][protocol:isis-l2][id:3][local:as=65001 ls-id=9 router=0000.0000.0001]",
+        "[link][protocol:isis-l2][id:3][local:as=65001 ls-id=9 router=0000.0000.0001][remote:as=65001 ls-id=9 router=0000.0000.0002][interface:10.3.0.1][neighbor:10.3.0.2]",
+        "[prefix-v4][protocol:isis-l2][id:3][local:as=65001 ls-id=9 router=0000.0000.0001][prefix:10.3.3.0/24]",
+        "[prefix-v6][protocol:isis-l2][id:3][local:as=65001 ls-id=9 router=0000.0000.0001][prefix:2001:db8:3::/48]",
+    ]
+    let attr: Vec<u8> = ls_attr_of(u)
+    assert ls_attribute_ok(attr.view_of())
+    let back: UpdateMessage = fam_round_trip(u)?
+    let (_, n2): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(back)
+    assert n2 == n
+    assert ls_attr_of(back) == attr
+}
+
+test "BGP-LS: relayed with its attribute, unknown TLVs kept octet for octet" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    assert d.add_peer(fam_peer_cfg(b, 65003u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 5u64)
+    // Node NLRI with an extra, unknown descriptor TLV 0x7001; attribute with unknown TLV 0x7002.
+    let nlri: str = "0001002102000000000000000001000008020000040000fde970010004deadbeef0000"
+    let raw: Vec<u8> = parse_hex_bytes(nlri)?
+    assert (try decode_family_nlri(FAM_BGPLS, raw.view_of(), false, false)) is .Err(_)
+    let nlri: str = "0001001d02000000000000000001000008020000040000fde970010004deadbeef"
+    let raw: Vec<u8> = parse_hex_bytes(nlri)?
+    let l: FamilyNlriList = decode_family_nlri(FAM_BGPLS, raw.view_of(), false, false)?
+    assert l.routes.len() == 1u64
+    let attr: Vec<u8> = parse_hex_bytes("70020003010203")?
+    let _ = d.on_peer_message(a, .Update(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .MpReachFamily { family: FAM_BGPLS, next_hop: [192u8, 0u8, 2u8, 1u8], nlri: l.routes.clone() },
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+        .Unknown { flags: 0x80u8, code: 29u8, data: attr.clone() },
+    ] }), 10u64)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    let seen: bool = false
+    for m in out {
+        if m is .Update(u) {
+            let (_, n): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+            if n == l.routes {
+                seen = ls_attr_of(u) == attr
+            }
+        }
+    }
+    assert seen
+}
+
+test "BGP-LS: malformed attribute is discarded, the route is kept (RFC 9552 section 8.2.2)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let u: UpdateMessage = fam_decode(VEC_LS)?
+    for i in 0u64..u.attrs.len() {
+        if u.attrs[i] is .Unknown { code, .. } && code == 29u8 {
+            u.attrs[i] = .Unknown { flags: 0x80u8, code: 29u8, data: [4u8, 2u8, 0u8, 9u8, 1u8] }
+        }
+    }
+    let _ = d.on_peer_message(a, .Update(u), 10u64)
+    assert d.family_routes(FAM_BGPLS).len() == 4u64
+    for p in d.family_routes(FAM_BGPLS) {
+        assert p.other_attrs.is_empty()
+    }
+}
+
+test "BGP-LS: NLRI with TLVs out of order is discarded, its neighbours kept" {
+    // Node descriptor sub-TLVs 512, 515, 513 as GoBGP's own API builder emits them.
+    let bad: str = "000100270200000000000000030100001a020000040000fde9020300060000000000070201000400000000"
+    let good: str = "000100270200000000000000030100001a020000040000fde9020100040000000002030006000000000007"
+    let raw: Vec<u8> = parse_hex_bytes("$bad$good")?
+    let l: FamilyNlriList = decode_family_nlri(FAM_BGPLS, raw.view_of(), false, false)?
+    assert l.routes.len() == 1u64
+    assert l.dropped == 1u64
+    // Unknown NLRI types are opaque.
+    let other: Vec<u8> = parse_hex_bytes("00630003010203")?
+    let o: FamilyNlriList = decode_family_nlri(FAM_BGPLS, other.view_of(), false, false)?
+    assert o.routes.len() == 1u64
+    assert o.routes[0u64].raw == other
+}
+
+test "BGP-LS attribute text forms" {
+    for s in ["node-name=r1", "igp-metric=10", "te-metric=20", "ipv4-router-id=1.1.1.1", "28674=0x010203"] {
+        assert ls_attr_tlv_text(parse_ls_attr_tlv(s)?) == s
+    }
+    for s in ["", "=", "igp-metric=", "bogus=1", "ipv4-router-id=1.1"] {
+        assert (try parse_ls_attr_tlv(s)) is .Err(_)
+    }
+}
+
+test "BGP-LS: truncated and corrupted updates never trap" {
+    fam_abuse(VEC_LS)?
+}

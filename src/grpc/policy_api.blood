@@ -1,0 +1,1470 @@
+/// GoBGP policy objects (defined sets, statements, policies, assignments) on top of [[PolicyEngine]].
+///
+/// The engine stores compiled values: a community condition holds the communities themselves, not the
+/// name of a set. [[ApiPolicyCatalog]] keeps the named objects a client created and recompiles the
+/// policies that use them. The engine stays the source of truth: a policy that the HTTP API or the
+/// configuration file replaced or removed leaves the catalog on the next call. Policies that were not
+/// created here can be listed, assigned and deleted as a whole, but not edited piecemeal.
+namespace bloodybgp
+
+/// Name of the global table in policy assignments.
+pub const GRPC_GLOBAL_NAME: str = "global"
+
+/// Sizes that keep one authenticated client from growing the catalog without bound.
+const GRPC_MAX_SETS: u64 = 4096u64
+const GRPC_MAX_SET_ENTRIES: u64 = 65_536u64
+const GRPC_MAX_STATEMENTS: u64 = 16_384u64
+
+/// A policy created through the gRPC API.
+@derive(Eq, Show)
+pub struct ApiPolicyDef {
+    pub name: str,
+    pub statements: Vec<str>,
+    pub compiled: RoutePolicy,
+}
+
+@derive(Eq, Show)
+pub struct ApiPolicyCatalog {
+    /// Every defined set except prefix sets, which live in the engine.
+    pub sets: Vec<api.DefinedSet> = [],
+    pub statements: Vec<api.Statement> = [],
+    pub policies: Vec<ApiPolicyDef> = [],
+}
+
+/// Working copy of the policy state: changed freely, then stored in one step or dropped on error.
+pub struct GrpcPolicyTxn {
+    pub cat: ApiPolicyCatalog,
+    pub eng: PolicyEngine,
+}
+
+pub fn DaemonState.grpc_policy_begin(d: DaemonState) -> GrpcPolicyTxn {
+    let cat: ApiPolicyCatalog = d.api_policy.clone()
+    let kept: Vec<ApiPolicyDef> = []
+    for p in cat.policies {
+        if d.policy.get_policy(p.name) == .Some(p.compiled.clone()) {
+            kept.push(p.clone())
+        }
+    }
+    cat.policies = kept
+    GrpcPolicyTxn { cat, eng: d.policy.clone() }
+}
+
+/// Recompile the catalog and make the result live, re-applying policy to the peers it affects.
+pub fn DaemonState.grpc_policy_commit(mut d: DaemonState, mut t: GrpcPolicyTxn) fails { grpc.Status } {
+    t.compile()?
+    let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    d.policy = t.eng.clone()
+    d.api_policy = t.cat.clone()
+    d.on_policies_changed(before)
+}
+
+fn grpc_no_unknown(n: u64, what: str) fails { grpc.Status } {
+    if n != 0u64 {
+        fail grpc.Status.invalid_argument("$what has a field unknown to this API version")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Defined sets
+// ---------------------------------------------------------------------------------------------
+
+/// Drop the optional `^` and `$` anchors GoBGP puts around exact community values.
+fn grpc_unanchor(s: str) -> str {
+    let a: u64 = if s.starts_with("^") { 1u64 } else { 0u64 }
+    let b: u64 = if s.ends_with("$") && s.len() > a { s.len() - 1u64 } else { s.len() }
+    s[a..b].clone()
+}
+
+fn grpc_community_value(raw: str) -> u32 fails { grpc.Status } {
+    let s: str = grpc_unanchor(raw)
+    if (try parse_community(s)) is .Ok(v) {
+        return v
+    }
+    let num: Option<u32> = try std.num.parse_u32(s)
+    if num is .Some(v) {
+        return v
+    }
+    let name: str = s
+    if name == "no-export" { return COMMUNITY_NO_EXPORT }
+    if name == "no-advertise" { return COMMUNITY_NO_ADVERTISE }
+    if name == "no-export-subconfed" { return COMMUNITY_NO_EXPORT_SUBCONFED }
+    if name == "internet" { return 0u32 }
+    if name == "planned-shut" || name == "graceful-shutdown" { return 0xFFFF_0000u32 }
+    if name == "accept-own" { return 0xFFFF_0001u32 }
+    if name == "llgr-stale" { return 0xFFFF_0006u32 }
+    if name == "no-llgr" { return 0xFFFF_0007u32 }
+    if name == "blackhole" { return 0xFFFF_029Au32 }
+    if name == "no-peer" { return 0xFFFF_FF04u32 }
+    fail grpc.Status.unimplemented("community \"$raw\" is not supported: only exact values such as 65000:100 are, not regular expressions")
+}
+
+fn grpc_ext_value(raw: str) -> ExtCommunity fails { grpc.Status } {
+    match (try parse_ext_community(grpc_unanchor(raw))) {
+        .Ok(v) => v,
+        .Err(_) => fail grpc.Status.unimplemented("extended community \"$raw\" is not supported: only exact values such as rt:65000:100 are, not regular expressions"),
+    }
+}
+
+fn grpc_large_value(raw: str) -> LargeCommunity fails { grpc.Status } {
+    match (try parse_large_community(grpc_unanchor(raw))) {
+        .Ok(v) => v,
+        .Err(_) => fail grpc.Status.unimplemented("large community \"$raw\" is not supported: only exact values such as 65000:1:2 are, not regular expressions"),
+    }
+}
+
+/// `^65000_` (first AS), `_65000$` (origin AS), `^65000$` (only AS) and `_65000_` (any position).
+fn grpc_as_path_value(raw: str) -> AsPathMatch fails { grpc.Status } {
+    let n: u64 = raw.len()
+    if n >= 3u64 {
+        let first: u8 = raw.byte(0u64)
+        let last: u8 = raw.byte(n - 1u64)
+        if (first == '^' || first == '_') && (last == '$' || last == '_') {
+            let num: Option<u32> = try std.num.parse_u32(raw[1u64..n - 1u64])
+            if num is .Some(asn) {
+                return if first == '^' && last == '$' {
+                    AsPathMatch.Only(asn)
+                } else if first == '^' {
+                    AsPathMatch.LeftMost(asn)
+                } else if last == '$' {
+                    AsPathMatch.Origin(asn)
+                } else {
+                    AsPathMatch.Contains(asn)
+                }
+            }
+        }
+    }
+    fail grpc.Status.unimplemented("AS path expression \"$raw\" is not supported: only ^N_, _N$, ^N$ and _N_ are")
+}
+
+fn grpc_as_path_text(m: AsPathMatch) -> Option<str> {
+    match m {
+        .Contains(n) => .Some("_${n}_"),
+        .LeftMost(n) => .Some("^${n}_"),
+        .Origin(n) => .Some("_${n}$"),
+        .Only(n) => .Some("^${n}$"),
+        .MinLen(_) | .MaxLen(_) => .None,
+    }
+}
+
+/// Neighbor set entries are kept as CIDR prefixes.
+fn grpc_neighbor_value(raw: str) -> str fails { grpc.Status } {
+    let v6: bool = raw.contains(":")
+    let text: str = if raw.contains("/") { raw.clone() } else if v6 { "$raw/128" } else { "$raw/32" }
+    if v6 {
+        match (try parse_ipv6_prefix(text)) {
+            .Ok(p) => p.to_cidr(),
+            .Err(_) => fail grpc.Status.invalid_argument("invalid neighbor address $raw"),
+        }
+    } else {
+        match (try parse_prefix(text)) {
+            .Ok(p) => p.to_cidr(),
+            .Err(_) => fail grpc.Status.invalid_argument("invalid neighbor address $raw"),
+        }
+    }
+}
+
+/// Check one entry of a non-prefix set and bring it to its canonical spelling.
+fn grpc_canonical_entry(kind: api.DefinedType, raw: str) -> str fails { grpc.Status } {
+    match kind {
+        .Neighbor => grpc_neighbor_value(raw)?,
+        .Community => format_community(grpc_community_value(raw)?),
+        .ExtCommunity => format_ext_community(grpc_ext_value(raw)?),
+        .LargeCommunity => format_large_community(grpc_large_value(raw)?),
+        .AsPath => grpc_as_path_text(grpc_as_path_value(raw)?) ?? raw,
+        _ => raw.clone(),
+    }
+}
+
+fn grpc_rules_from_api(prefixes: Vec<api.Prefix>, name: str) -> PrefixSet fails { grpc.Status } {
+    let set: PrefixSet = PrefixSet { name: name.clone(), v4: [], v6: [] }
+    for p in prefixes {
+        grpc_no_unknown(p.unknown.len(), "defined_set.prefixes")?
+        let bad: str = "invalid prefix ${p.ip_prefix} ${p.mask_length_min}..${p.mask_length_max}"
+        if p.mask_length_min > 128u32 || p.mask_length_max > 128u32 {
+            fail grpc.Status.invalid_argument(bad)
+        }
+        let v6: bool = p.ip_prefix.contains(":")
+        if v6 {
+            let pfx: Ipv6Prefix = match (try parse_ipv6_prefix(p.ip_prefix)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc.Status.invalid_argument(bad),
+            }
+            let lo: u8 = if p.mask_length_min == 0u32 { pfx.len } else { p.mask_length_min.to_u8() }
+            let hi: u8 = if p.mask_length_max == 0u32 { lo } else { p.mask_length_max.to_u8() }
+            match (try Ipv6PrefixRule.new(pfx, lo, hi)) {
+                .Ok(r) => set.v6.push(r),
+                .Err(_) => fail grpc.Status.invalid_argument(bad),
+            }
+        } else {
+            let pfx: Prefix = match (try parse_prefix(p.ip_prefix)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc.Status.invalid_argument(bad),
+            }
+            let lo: u8 = if p.mask_length_min == 0u32 { pfx.len } else { p.mask_length_min.to_u8() }
+            let hi: u8 = if p.mask_length_max == 0u32 { lo } else { p.mask_length_max.to_u8() }
+            match (try PrefixRule.new(pfx, lo, hi)) {
+                .Ok(r) => set.v4.push(r),
+                .Err(_) => fail grpc.Status.invalid_argument(bad),
+            }
+        }
+    }
+    set
+}
+
+fn grpc_prefix_set_to_api(ps: PrefixSet) -> api.DefinedSet {
+    let prefixes: Vec<api.Prefix> = []
+    for r in ps.v4 {
+        prefixes.push(api.Prefix { ip_prefix: r.prefix.to_cidr(), mask_length_min: r.min_len.to_u32(), mask_length_max: r.max_len.to_u32() })
+    }
+    for r in ps.v6 {
+        prefixes.push(api.Prefix { ip_prefix: r.prefix.to_cidr(), mask_length_min: r.min_len.to_u32(), mask_length_max: r.max_len.to_u32() })
+    }
+    api.DefinedSet { defined_type: .Prefix, name: ps.name.clone(), prefixes }
+}
+
+fn ApiPolicyCatalog.set_index(c: ApiPolicyCatalog, kind: api.DefinedType, name: str) -> Option<u64> {
+    for i in 0u64..c.sets.len() {
+        if c.sets[i].name == name && c.sets[i].defined_type == kind {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn grpc_check_set_type(kind: api.DefinedType) fails { grpc.Status } {
+    match kind {
+        .Prefix | .Neighbor | .AsPath | .Community | .ExtCommunity | .LargeCommunity => (),
+        .Tag => fail grpc.Status.unimplemented("tag sets are not supported"),
+        .NextHop => fail grpc.Status.unimplemented("next-hop sets are not supported"),
+        .Unspecified => fail grpc.Status.invalid_argument("defined_type is required"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown defined_type $v"),
+    }
+}
+
+fn grpc_check_set(s: api.DefinedSet) fails { grpc.Status } {
+    grpc_no_unknown(s.unknown.len(), "defined_set")?
+    grpc_check_set_type(s.defined_type)?
+    if s.name.is_empty() {
+        fail grpc.Status.invalid_argument("defined_set.name is required")
+    }
+    if s.list.len() + s.prefixes.len() > GRPC_MAX_SET_ENTRIES {
+        fail grpc.Status.resource_exhausted("a defined set can have at most $GRPC_MAX_SET_ENTRIES entries")
+    }
+    if s.defined_type is .Prefix {
+        if !s.list.is_empty() { fail grpc.Status.invalid_argument("a prefix set uses defined_set.prefixes, not list") }
+    } else if !s.prefixes.is_empty() {
+        fail grpc.Status.invalid_argument("only a prefix set uses defined_set.prefixes")
+    }
+}
+
+/// `AddDefinedSet`: add entries to a set, creating it if needed, or replace its contents.
+pub fn GrpcPolicyTxn.add_set(mut t: GrpcPolicyTxn, s: api.DefinedSet, replace: bool) fails { grpc.Status } {
+    grpc_check_set(s)?
+    if t.cat.sets.len() + t.eng.prefix_sets.len() >= GRPC_MAX_SETS {
+        fail grpc.Status.resource_exhausted("too many defined sets")
+    }
+    if s.defined_type is .Prefix {
+        let add: PrefixSet = grpc_rules_from_api(s.prefixes, s.name)?
+        if !replace && t.eng.get_prefix_set(s.name) is .Some(old) {
+            let merged: PrefixSet = old.clone()
+            for r in add.v4 {
+                if !merged.v4.contains(r) { merged.v4.push(r) }
+            }
+            for r in add.v6 {
+                if !merged.v6.contains(r) { merged.v6.push(r) }
+            }
+            if merged.v4.len() + merged.v6.len() > GRPC_MAX_SET_ENTRIES {
+                fail grpc.Status.resource_exhausted("a defined set can have at most $GRPC_MAX_SET_ENTRIES entries")
+            }
+            add = merged
+        }
+        t.eng.upsert_prefix_set(add.clone())
+        return
+    }
+    let at: Option<u64> = t.cat.set_index(s.defined_type, s.name)
+    let list: Vec<str> = []
+    if !replace && at is .Some(i) {
+        list = t.cat.sets[i].list.clone()
+    }
+    for raw in s.list {
+        let e: str = grpc_canonical_entry(s.defined_type, raw)?
+        if !list.contains(e) { list.push(e) }
+    }
+    if list.len() > GRPC_MAX_SET_ENTRIES {
+        fail grpc.Status.resource_exhausted("a defined set can have at most $GRPC_MAX_SET_ENTRIES entries")
+    }
+    let set: api.DefinedSet = api.DefinedSet { defined_type: s.defined_type, name: s.name.clone(), list }
+    match at {
+        .Some(i) => t.cat.sets[i] = set,
+        .None => t.cat.sets.push(set),
+    }
+}
+
+fn grpc_uses_set(c: api.Conditions, kind: api.DefinedType, name: str) -> bool {
+    let m: Option<api.MatchSet> = match kind {
+        .Prefix => c.prefix_set.clone(),
+        .Neighbor => c.neighbor_set.clone(),
+        .AsPath => c.as_path_set.clone(),
+        .Community => c.community_set.clone(),
+        .ExtCommunity => c.ext_community_set.clone(),
+        .LargeCommunity => c.large_community_set.clone(),
+        _ => .None,
+    }
+    match m {
+        .Some(x) => x.name == name,
+        .None => false,
+    }
+}
+
+fn GrpcPolicyTxn.set_in_use(t: GrpcPolicyTxn, kind: api.DefinedType, name: str) -> bool {
+    for s in t.cat.statements {
+        if s.conditions is .Some(c) && grpc_uses_set(c, kind, name) {
+            return true
+        }
+    }
+    if kind is .Prefix {
+        for p in t.eng.policies {
+            for s in p.statements {
+                for c in s.conditions {
+                    if c is .PrefixSet { name: n, .. } && n == name { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `DeleteDefinedSet`: remove entries from a set, or with `all` the whole set.
+pub fn GrpcPolicyTxn.delete_set(mut t: GrpcPolicyTxn, s: api.DefinedSet, whole: bool) fails { grpc.Status } {
+    grpc_check_set(s)?
+    if whole && t.set_in_use(s.defined_type, s.name) {
+        fail grpc.Status.failed_precondition("defined set ${s.name} is used by a policy statement")
+    }
+    if s.defined_type is .Prefix {
+        let .Some(old) = t.eng.get_prefix_set(s.name) else {
+            fail grpc.Status.not_found("prefix set ${s.name} not found")
+        }
+        if whole {
+            let _ = t.eng.remove_prefix_set(s.name)
+            return
+        }
+        let del: PrefixSet = grpc_rules_from_api(s.prefixes, s.name)?
+        let next: PrefixSet = PrefixSet { name: s.name.clone(), v4: [], v6: [] }
+        for r in del.v4 {
+            if !old.v4.contains(r) { fail grpc.Status.not_found("${r.prefix.to_cidr()} ${r.min_len}..${r.max_len} is not in prefix set ${s.name}") }
+        }
+        for r in del.v6 {
+            if !old.v6.contains(r) { fail grpc.Status.not_found("${r.prefix.to_cidr()} ${r.min_len}..${r.max_len} is not in prefix set ${s.name}") }
+        }
+        for r in old.v4 {
+            if !del.v4.contains(r) { next.v4.push(r) }
+        }
+        for r in old.v6 {
+            if !del.v6.contains(r) { next.v6.push(r) }
+        }
+        t.eng.upsert_prefix_set(next.clone())
+        return
+    }
+    let .Some(i) = t.cat.set_index(s.defined_type, s.name) else {
+        fail grpc.Status.not_found("defined set ${s.name} not found")
+    }
+    if whole {
+        let _ = try std.Vec.remove(mut t.cat.sets, i)
+        return
+    }
+    let del: Vec<str> = []
+    for raw in s.list {
+        let e: str = grpc_canonical_entry(s.defined_type, raw)?
+        if !t.cat.sets[i].list.contains(e) {
+            fail grpc.Status.not_found("$raw is not in defined set ${s.name}")
+        }
+        del.push(e)
+    }
+    let kept: Vec<str> = []
+    for e in t.cat.sets[i].list {
+        if !del.contains(e) { kept.push(e.clone()) }
+    }
+    t.cat.sets[i].list = kept
+}
+
+// ---------------------------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------------------------
+
+fn grpc_match_option(m: api.MatchSet, what: str) -> MatchOption fails { grpc.Status } {
+    grpc_no_unknown(m.unknown.len(), what)?
+    match m.r#type {
+        .Any => .Any,
+        .All => .All,
+        .Invert => .Invert,
+        .Unspecified => fail grpc.Status.invalid_argument("$what.type is required"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown $what.type $v"),
+    }
+}
+
+fn GrpcPolicyTxn.entries(t: GrpcPolicyTxn, kind: api.DefinedType, name: str) -> Vec<str> fails { grpc.Status } {
+    match t.cat.set_index(kind, name) {
+        .Some(i) => t.cat.sets[i].list.clone(),
+        .None => fail grpc.Status.not_found("defined set $name not found"),
+    }
+}
+
+fn grpc_origin_from_api(o: api.OriginType) -> Origin fails { grpc.Status } {
+    match o {
+        .Igp => .Igp,
+        .Egp => .Egp,
+        .Incomplete => .Incomplete,
+        .Unspecified => fail grpc.Status.invalid_argument("origin is required"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown origin $v"),
+    }
+}
+
+fn grpc_origin_to_api(o: Origin) -> api.OriginType {
+    match o {
+        .Igp => .Igp,
+        .Egp => .Egp,
+        .Incomplete => .Incomplete,
+    }
+}
+
+fn GrpcPolicyTxn.compile_conditions(t: GrpcPolicyTxn, c: api.Conditions) -> Vec<PolicyCondition> fails { grpc.Status } {
+    grpc_no_unknown(c.unknown.len(), "conditions")?
+    let out: Vec<PolicyCondition> = []
+    if c.prefix_set is .Some(m) {
+        let option: MatchOption = grpc_match_option(m, "prefix_set")?
+        if option is .All {
+            fail grpc.Status.invalid_argument("prefix_set.type must be ANY or INVERT")
+        }
+        if t.eng.get_prefix_set(m.name) is .None {
+            fail grpc.Status.not_found("prefix set ${m.name} not found")
+        }
+        out.push(.PrefixSet { name: m.name.clone(), option })
+    }
+    if c.neighbor_set is .Some(m) {
+        let option: MatchOption = grpc_match_option(m, "neighbor_set")?
+        let list: Vec<str> = t.entries(.Neighbor, m.name)?
+        if !(option is .Any) || list.len() != 1u64 || !list[0u64].ends_with("/32") || list[0u64].contains(":") {
+            fail grpc.Status.unimplemented("neighbor_set conditions support only type ANY with a set of exactly one IPv4 address")
+        }
+        match (try parse_prefix(list[0u64])) {
+            .Ok(p) => out.push(.Neighbor(p.addr)),
+            .Err(_) => fail grpc.Status.internal("invalid stored neighbor set"),
+        }
+    }
+    if c.as_path_length is .Some(l) {
+        grpc_no_unknown(l.unknown.len(), "as_path_length")?
+        let n: u64 = l.length.to_u64()
+        match l.r#type {
+            .Eq => {
+                out.push(.AsPath(.MinLen(n)))
+                out.push(.AsPath(.MaxLen(n)))
+            },
+            .Ge => out.push(.AsPath(.MinLen(n))),
+            .Le => out.push(.AsPath(.MaxLen(n))),
+            .Unspecified => fail grpc.Status.invalid_argument("as_path_length.type is required"),
+            .Unknown(v) => fail grpc.Status.invalid_argument("unknown as_path_length.type $v"),
+        }
+    }
+    if c.as_path_set is .Some(m) {
+        let option: MatchOption = grpc_match_option(m, "as_path_set")?
+        let list: Vec<str> = t.entries(.AsPath, m.name)?
+        if option is .Invert || (option is .Any && list.len() != 1u64) || list.is_empty() {
+            fail grpc.Status.unimplemented("as_path_set conditions support only type ANY with a set of one expression, or type ALL")
+        }
+        for e in list {
+            out.push(.AsPath(grpc_as_path_value(e)?))
+        }
+    }
+    if c.community_set is .Some(m) {
+        let option: MatchOption = grpc_match_option(m, "community_set")?
+        let values: Vec<u32> = []
+        for e in t.entries(.Community, m.name)? {
+            values.push(grpc_community_value(e)?)
+        }
+        out.push(.Community { values, option })
+    }
+    if c.ext_community_set is .Some(m) {
+        let option: MatchOption = grpc_match_option(m, "ext_community_set")?
+        let values: Vec<ExtCommunity> = []
+        for e in t.entries(.ExtCommunity, m.name)? {
+            values.push(grpc_ext_value(e)?)
+        }
+        out.push(.ExtCommunity { values, option })
+    }
+    if c.large_community_set is .Some(m) {
+        let option: MatchOption = grpc_match_option(m, "large_community_set")?
+        let values: Vec<LargeCommunity> = []
+        for e in t.entries(.LargeCommunity, m.name)? {
+            values.push(grpc_large_value(e)?)
+        }
+        out.push(.LargeCommunity { values, option })
+    }
+    match c.rpki_result {
+        .Unspecified => (),
+        .Valid => out.push(.Rpki(.Valid)),
+        .Invalid => out.push(.Rpki(.Invalid)),
+        .NotFound => out.push(.Rpki(.NotFound)),
+        .None => fail grpc.Status.unimplemented("rpki_result NONE is not supported"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown rpki_result $v"),
+    }
+    if !(c.route_type is .Unspecified) { fail grpc_unsupported("the route_type condition") }
+    if !c.next_hop_in_list.is_empty() { fail grpc_unsupported("the next_hop_in_list condition") }
+    if c.community_count is .Some(_) { fail grpc_unsupported("the community_count condition") }
+    if !(c.origin is .Unspecified) {
+        out.push(.Origin(grpc_origin_from_api(c.origin)?))
+    }
+    if c.local_pref_eq is .Some(x) {
+        grpc_no_unknown(x.unknown.len(), "local_pref_eq")?
+        out.push(.LocalPrefEq(x.value))
+    }
+    if c.med_eq is .Some(x) {
+        grpc_no_unknown(x.unknown.len(), "med_eq")?
+        out.push(.MedEq(x.value))
+    }
+    out
+}
+
+/// Family codes of an `afi_safi_in` condition; empty when it does not limit anything.
+fn grpc_family_condition(c: api.Conditions) -> Vec<u16> fails { grpc.Status } {
+    let out: Vec<u16> = []
+    for f in c.afi_safi_in {
+        let code: u16 = match grpc_family_from_api(.Some(f.clone()))? {
+            .V4 => AFI_IPV4,
+            .V6 => AFI_IPV6,
+            .Other(x) => family_policy_code(x),
+        }
+        if !out.contains(code) { out.push(code) }
+    }
+    if out.len() == FAM_COUNT.to_u64() + 2u64 { [] } else { out }
+}
+
+fn grpc_community_kind(a: api.CommunityAction, what: str) -> CommunityActionKind fails { grpc.Status } {
+    grpc_no_unknown(a.unknown.len(), what)?
+    match a.r#type {
+        .Add => .Add,
+        .Remove => .Remove,
+        .Replace => .Replace,
+        .Unspecified => fail grpc.Status.invalid_argument("$what.type is required"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown $what.type $v"),
+    }
+}
+
+fn grpc_compile_actions(a: api.Actions) -> (PolicyActions, PolicyDisposition) fails { grpc.Status } {
+    grpc_no_unknown(a.unknown.len(), "actions")?
+    let out: PolicyActions = PolicyActions {}
+    if a.community is .Some(x) {
+        let kind: CommunityActionKind = grpc_community_kind(x, "actions.community")?
+        let communities: Vec<u32> = []
+        for c in x.communities { communities.push(grpc_community_value(c)?) }
+        out.community_actions = [CommunityAction { kind, communities }]
+    }
+    if a.ext_community is .Some(x) {
+        let kind: CommunityActionKind = grpc_community_kind(x, "actions.ext_community")?
+        let communities: Vec<ExtCommunity> = []
+        for c in x.communities { communities.push(grpc_ext_value(c)?) }
+        out.ext_community_actions = [ExtCommunityAction { kind, communities }]
+    }
+    if a.large_community is .Some(x) {
+        let kind: CommunityActionKind = grpc_community_kind(x, "actions.large_community")?
+        let communities: Vec<LargeCommunity> = []
+        for c in x.communities { communities.push(grpc_large_value(c)?) }
+        out.large_community_actions = [LargeCommunityAction { kind, communities }]
+    }
+    if a.med is .Some(m) {
+        grpc_no_unknown(m.unknown.len(), "actions.med")?
+        if m.value > 4_294_967_295i64 || m.value < -4_294_967_295i64 {
+            fail grpc.Status.invalid_argument("actions.med.value is out of range")
+        }
+        out.med = match m.r#type {
+            .Mod => .Some(.Add(m.value)),
+            .Replace => {
+                if m.value < 0i64 { fail grpc.Status.invalid_argument("actions.med.value cannot be negative") }
+                .Some(.Replace(m.value.to_u32()))
+            },
+            .Unspecified => fail grpc.Status.invalid_argument("actions.med.type is required"),
+            .Unknown(v) => fail grpc.Status.invalid_argument("unknown actions.med.type $v"),
+        }
+    }
+    if a.as_prepend is .Some(p) {
+        grpc_no_unknown(p.unknown.len(), "actions.as_prepend")?
+        if p.use_left_most { fail grpc_unsupported("actions.as_prepend.use_left_most") }
+        if p.asn == 0u32 || p.repeat == 0u32 || p.repeat > 255u32 {
+            fail grpc.Status.invalid_argument("actions.as_prepend needs an asn and a repeat count from 1 to 255")
+        }
+        out.as_prepend_asn = .Some(p.asn)
+        out.as_prepend_count = p.repeat.to_u8()
+    }
+    if a.nexthop is .Some(n) {
+        grpc_no_unknown(n.unknown.len(), "actions.nexthop")?
+        if n.r#self || n.unchanged || n.peer_address || n.address == "self" || n.address == "unchanged" || n.address == "peer-address" {
+            fail grpc.Status.unimplemented("actions.nexthop supports only a fixed address")
+        }
+        if n.address.contains(":") {
+            out.next_hop_v6 = .Some(grpc_ip6(n.address, "actions.nexthop.address")?)
+        } else {
+            out.next_hop_v4 = .Some(grpc_ip4(n.address, "actions.nexthop.address")?)
+        }
+    }
+    if a.local_pref is .Some(l) { out.local_pref = .Some(l.value) }
+    if a.origin_action is .Some(o) { out.origin = .Some(grpc_origin_from_api(o.origin)?) }
+    let disp: PolicyDisposition = match a.route_action {
+        .Unspecified => .Pass,
+        .Accept => .Accept,
+        .Reject => .Reject,
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown actions.route_action $v"),
+    }
+    (out, disp)
+}
+
+/// The engine tests one family per statement, so a statement for several becomes one copy for each. A
+/// route has a single family and can match only one of them, which makes this equal to the original.
+fn GrpcPolicyTxn.compile_statement(t: GrpcPolicyTxn, s: api.Statement) -> Vec<PolicyStatement> fails { grpc.Status } {
+    grpc_no_unknown(s.unknown.len(), "statement")?
+    let conditions: Vec<PolicyCondition> = t.compile_conditions(s.conditions ?? (api.Conditions {}))?
+    let families: Vec<u16> = grpc_family_condition(s.conditions ?? (api.Conditions {}))?
+    let (actions, disposition): (PolicyActions, PolicyDisposition) = grpc_compile_actions(s.actions ?? (api.Actions {}))?
+    let base: PolicyStatement = PolicyStatement { name: s.name.clone(), conditions, actions, disposition }
+    if families.is_empty() {
+        return [base]
+    }
+    let out: Vec<PolicyStatement> = []
+    for f in families {
+        let one: PolicyStatement = base.clone()
+        one.conditions.push(.Family(f))
+        out.push(one)
+    }
+    out
+}
+
+fn ApiPolicyCatalog.statement_index(c: ApiPolicyCatalog, name: str) -> Option<u64> {
+    for i in 0u64..c.statements.len() {
+        if c.statements[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn ApiPolicyCatalog.policy_index(c: ApiPolicyCatalog, name: str) -> Option<u64> {
+    for i in 0u64..c.policies.len() {
+        if c.policies[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn ApiPolicyCatalog.statement_used(c: ApiPolicyCatalog, name: str) -> bool {
+    for p in c.policies {
+        if p.statements.contains(name) { return true }
+    }
+    false
+}
+
+/// Recompile every statement (so errors surface when it is created) and every catalog policy.
+pub fn GrpcPolicyTxn.compile(mut t: GrpcPolicyTxn) fails { grpc.Status } {
+    let ready: Vec<Vec<PolicyStatement>> = []
+    for s in t.cat.statements {
+        ready.push(t.compile_statement(s)?)
+    }
+    for i in 0u64..t.cat.policies.len() {
+        let stmts: Vec<PolicyStatement> = []
+        for n in t.cat.policies[i].statements {
+            let .Some(at) = t.cat.statement_index(n) else {
+                fail grpc.Status.not_found("statement $n not found")
+            }
+            for one in ready[at] { stmts.push(one.clone()) }
+        }
+        let pol: RoutePolicy = RoutePolicy { name: t.cat.policies[i].name.clone(), statements: stmts }
+        t.cat.policies[i].compiled = pol.clone()
+        match (try t.eng.upsert_policy(pol.clone())) {
+            .Ok(_) => (),
+            .Err(_) => fail grpc.Status.internal("policy ${pol.name} could not be compiled"),
+        }
+    }
+}
+
+/// Add the conditions set in `new` to `old`; one that is already set is an error, as in GoBGP.
+fn grpc_merge_conditions(old: api.Conditions, new: api.Conditions) -> api.Conditions fails { grpc.Status } {
+    let out: api.Conditions = old.clone()
+    if new.prefix_set is .Some(_) {
+        if old.prefix_set is .Some(_) { fail grpc.Status.already_exists("the statement already has a prefix_set condition") }
+        out.prefix_set = new.prefix_set.clone()
+    }
+    if new.neighbor_set is .Some(_) {
+        if old.neighbor_set is .Some(_) { fail grpc.Status.already_exists("the statement already has a neighbor_set condition") }
+        out.neighbor_set = new.neighbor_set.clone()
+    }
+    if new.as_path_length is .Some(_) {
+        if old.as_path_length is .Some(_) { fail grpc.Status.already_exists("the statement already has a as_path_length condition") }
+        out.as_path_length = new.as_path_length.clone()
+    }
+    if new.as_path_set is .Some(_) {
+        if old.as_path_set is .Some(_) { fail grpc.Status.already_exists("the statement already has a as_path_set condition") }
+        out.as_path_set = new.as_path_set.clone()
+    }
+    if new.community_set is .Some(_) {
+        if old.community_set is .Some(_) { fail grpc.Status.already_exists("the statement already has a community_set condition") }
+        out.community_set = new.community_set.clone()
+    }
+    if new.ext_community_set is .Some(_) {
+        if old.ext_community_set is .Some(_) { fail grpc.Status.already_exists("the statement already has a ext_community_set condition") }
+        out.ext_community_set = new.ext_community_set.clone()
+    }
+    if new.large_community_set is .Some(_) {
+        if old.large_community_set is .Some(_) { fail grpc.Status.already_exists("the statement already has a large_community_set condition") }
+        out.large_community_set = new.large_community_set.clone()
+    }
+    if new.community_count is .Some(_) {
+        if old.community_count is .Some(_) { fail grpc.Status.already_exists("the statement already has a community_count condition") }
+        out.community_count = new.community_count.clone()
+    }
+    if new.local_pref_eq is .Some(_) {
+        if old.local_pref_eq is .Some(_) { fail grpc.Status.already_exists("the statement already has a local_pref_eq condition") }
+        out.local_pref_eq = new.local_pref_eq.clone()
+    }
+    if new.med_eq is .Some(_) {
+        if old.med_eq is .Some(_) { fail grpc.Status.already_exists("the statement already has a med_eq condition") }
+        out.med_eq = new.med_eq.clone()
+    }
+    if !(new.rpki_result is .Unspecified) {
+        if !(old.rpki_result is .Unspecified) { fail grpc.Status.already_exists("the statement already has a rpki_result condition") }
+        out.rpki_result = new.rpki_result.clone()
+    }
+    if !(new.route_type is .Unspecified) {
+        if !(old.route_type is .Unspecified) { fail grpc.Status.already_exists("the statement already has a route_type condition") }
+        out.route_type = new.route_type.clone()
+    }
+    if !(new.origin is .Unspecified) {
+        if !(old.origin is .Unspecified) { fail grpc.Status.already_exists("the statement already has a origin condition") }
+        out.origin = new.origin.clone()
+    }
+    if !new.next_hop_in_list.is_empty() {
+        if !old.next_hop_in_list.is_empty() { fail grpc.Status.already_exists("the statement already has a next_hop_in_list condition") }
+        out.next_hop_in_list = new.next_hop_in_list.clone()
+    }
+    if !new.afi_safi_in.is_empty() {
+        if !old.afi_safi_in.is_empty() { fail grpc.Status.already_exists("the statement already has a afi_safi_in condition") }
+        out.afi_safi_in = new.afi_safi_in.clone()
+    }
+    out
+}
+
+/// Remove from `old` every kind of condition set in `del`; the value is not compared, as in GoBGP.
+fn grpc_strip_conditions(old: api.Conditions, del: api.Conditions) -> api.Conditions fails { grpc.Status } {
+    let out: api.Conditions = old.clone()
+    if del.prefix_set is .Some(_) {
+        if !(old.prefix_set is .Some(_)) { fail grpc.Status.not_found("the statement has no prefix_set condition") }
+        out.prefix_set = .None
+    }
+    if del.neighbor_set is .Some(_) {
+        if !(old.neighbor_set is .Some(_)) { fail grpc.Status.not_found("the statement has no neighbor_set condition") }
+        out.neighbor_set = .None
+    }
+    if del.as_path_length is .Some(_) {
+        if !(old.as_path_length is .Some(_)) { fail grpc.Status.not_found("the statement has no as_path_length condition") }
+        out.as_path_length = .None
+    }
+    if del.as_path_set is .Some(_) {
+        if !(old.as_path_set is .Some(_)) { fail grpc.Status.not_found("the statement has no as_path_set condition") }
+        out.as_path_set = .None
+    }
+    if del.community_set is .Some(_) {
+        if !(old.community_set is .Some(_)) { fail grpc.Status.not_found("the statement has no community_set condition") }
+        out.community_set = .None
+    }
+    if del.ext_community_set is .Some(_) {
+        if !(old.ext_community_set is .Some(_)) { fail grpc.Status.not_found("the statement has no ext_community_set condition") }
+        out.ext_community_set = .None
+    }
+    if del.large_community_set is .Some(_) {
+        if !(old.large_community_set is .Some(_)) { fail grpc.Status.not_found("the statement has no large_community_set condition") }
+        out.large_community_set = .None
+    }
+    if del.community_count is .Some(_) {
+        if !(old.community_count is .Some(_)) { fail grpc.Status.not_found("the statement has no community_count condition") }
+        out.community_count = .None
+    }
+    if del.local_pref_eq is .Some(_) {
+        if !(old.local_pref_eq is .Some(_)) { fail grpc.Status.not_found("the statement has no local_pref_eq condition") }
+        out.local_pref_eq = .None
+    }
+    if del.med_eq is .Some(_) {
+        if !(old.med_eq is .Some(_)) { fail grpc.Status.not_found("the statement has no med_eq condition") }
+        out.med_eq = .None
+    }
+    if !(del.rpki_result is .Unspecified) {
+        if !(!(old.rpki_result is .Unspecified)) { fail grpc.Status.not_found("the statement has no rpki_result condition") }
+        out.rpki_result = .Unspecified
+    }
+    if !(del.route_type is .Unspecified) {
+        if !(!(old.route_type is .Unspecified)) { fail grpc.Status.not_found("the statement has no route_type condition") }
+        out.route_type = .Unspecified
+    }
+    if !(del.origin is .Unspecified) {
+        if !(!(old.origin is .Unspecified)) { fail grpc.Status.not_found("the statement has no origin condition") }
+        out.origin = .Unspecified
+    }
+    if !del.next_hop_in_list.is_empty() {
+        if !(!old.next_hop_in_list.is_empty()) { fail grpc.Status.not_found("the statement has no next_hop_in_list condition") }
+        out.next_hop_in_list = []
+    }
+    if !del.afi_safi_in.is_empty() {
+        if !(!old.afi_safi_in.is_empty()) { fail grpc.Status.not_found("the statement has no afi_safi_in condition") }
+        out.afi_safi_in = []
+    }
+    out
+}
+
+/// Add the actions set in `new` to `old`; one that is already set is an error, as in GoBGP.
+fn grpc_merge_actions(old: api.Actions, new: api.Actions) -> api.Actions fails { grpc.Status } {
+    let out: api.Actions = old.clone()
+    if new.community is .Some(_) {
+        if old.community is .Some(_) { fail grpc.Status.already_exists("the statement already has a community action") }
+        out.community = new.community.clone()
+    }
+    if new.med is .Some(_) {
+        if old.med is .Some(_) { fail grpc.Status.already_exists("the statement already has a med action") }
+        out.med = new.med.clone()
+    }
+    if new.as_prepend is .Some(_) {
+        if old.as_prepend is .Some(_) { fail grpc.Status.already_exists("the statement already has a as_prepend action") }
+        out.as_prepend = new.as_prepend.clone()
+    }
+    if new.ext_community is .Some(_) {
+        if old.ext_community is .Some(_) { fail grpc.Status.already_exists("the statement already has a ext_community action") }
+        out.ext_community = new.ext_community.clone()
+    }
+    if new.nexthop is .Some(_) {
+        if old.nexthop is .Some(_) { fail grpc.Status.already_exists("the statement already has a nexthop action") }
+        out.nexthop = new.nexthop.clone()
+    }
+    if new.local_pref is .Some(_) {
+        if old.local_pref is .Some(_) { fail grpc.Status.already_exists("the statement already has a local_pref action") }
+        out.local_pref = new.local_pref.clone()
+    }
+    if new.large_community is .Some(_) {
+        if old.large_community is .Some(_) { fail grpc.Status.already_exists("the statement already has a large_community action") }
+        out.large_community = new.large_community.clone()
+    }
+    if new.origin_action is .Some(_) {
+        if old.origin_action is .Some(_) { fail grpc.Status.already_exists("the statement already has a origin_action action") }
+        out.origin_action = new.origin_action.clone()
+    }
+    if !(new.route_action is .Unspecified) {
+        if !(old.route_action is .Unspecified) { fail grpc.Status.already_exists("the statement already has a route_action action") }
+        out.route_action = new.route_action.clone()
+    }
+    out
+}
+
+/// Remove from `old` every kind of action set in `del`; the value is not compared, as in GoBGP.
+fn grpc_strip_actions(old: api.Actions, del: api.Actions) -> api.Actions fails { grpc.Status } {
+    let out: api.Actions = old.clone()
+    if del.community is .Some(_) {
+        if !(old.community is .Some(_)) { fail grpc.Status.not_found("the statement has no community action") }
+        out.community = .None
+    }
+    if del.med is .Some(_) {
+        if !(old.med is .Some(_)) { fail grpc.Status.not_found("the statement has no med action") }
+        out.med = .None
+    }
+    if del.as_prepend is .Some(_) {
+        if !(old.as_prepend is .Some(_)) { fail grpc.Status.not_found("the statement has no as_prepend action") }
+        out.as_prepend = .None
+    }
+    if del.ext_community is .Some(_) {
+        if !(old.ext_community is .Some(_)) { fail grpc.Status.not_found("the statement has no ext_community action") }
+        out.ext_community = .None
+    }
+    if del.nexthop is .Some(_) {
+        if !(old.nexthop is .Some(_)) { fail grpc.Status.not_found("the statement has no nexthop action") }
+        out.nexthop = .None
+    }
+    if del.local_pref is .Some(_) {
+        if !(old.local_pref is .Some(_)) { fail grpc.Status.not_found("the statement has no local_pref action") }
+        out.local_pref = .None
+    }
+    if del.large_community is .Some(_) {
+        if !(old.large_community is .Some(_)) { fail grpc.Status.not_found("the statement has no large_community action") }
+        out.large_community = .None
+    }
+    if del.origin_action is .Some(_) {
+        if !(old.origin_action is .Some(_)) { fail grpc.Status.not_found("the statement has no origin_action action") }
+        out.origin_action = .None
+    }
+    if !(del.route_action is .Unspecified) {
+        if !(!(old.route_action is .Unspecified)) { fail grpc.Status.not_found("the statement has no route_action action") }
+        out.route_action = .Unspecified
+    }
+    out
+}
+
+/// `AddStatement`: create a statement, or add conditions and actions to an existing one.
+pub fn GrpcPolicyTxn.add_statement(mut t: GrpcPolicyTxn, s: api.Statement) fails { grpc.Status } {
+    if s.name.is_empty() {
+        fail grpc.Status.invalid_argument("statement.name is required")
+    }
+    grpc_no_unknown(s.unknown.len(), "statement")?
+    match t.cat.statement_index(s.name) {
+        .Some(i) => {
+            let old: api.Statement = t.cat.statements[i].clone()
+            t.cat.statements[i].conditions = .Some(grpc_merge_conditions(old.conditions ?? (api.Conditions {}), s.conditions ?? (api.Conditions {}))?)
+            t.cat.statements[i].actions = .Some(grpc_merge_actions(old.actions ?? (api.Actions {}), s.actions ?? (api.Actions {}))?)
+        },
+        .None => {
+            if t.cat.statements.len() >= GRPC_MAX_STATEMENTS {
+                fail grpc.Status.resource_exhausted("too many policy statements")
+            }
+            t.cat.statements.push(s.clone())
+        },
+    }
+}
+
+/// `DeleteStatement`: remove conditions and actions from a statement, or with `all` the statement.
+pub fn GrpcPolicyTxn.delete_statement(mut t: GrpcPolicyTxn, s: api.Statement, whole: bool) fails { grpc.Status } {
+    grpc_no_unknown(s.unknown.len(), "statement")?
+    let .Some(i) = t.cat.statement_index(s.name) else {
+        fail grpc.Status.not_found("statement ${s.name} not found")
+    }
+    if whole {
+        if t.cat.statement_used(s.name) {
+            fail grpc.Status.failed_precondition("statement ${s.name} is used by a policy")
+        }
+        let _ = try std.Vec.remove(mut t.cat.statements, i)
+        return
+    }
+    let old: api.Statement = t.cat.statements[i].clone()
+    t.cat.statements[i].conditions = .Some(grpc_strip_conditions(old.conditions ?? (api.Conditions {}), s.conditions ?? (api.Conditions {}))?)
+    t.cat.statements[i].actions = .Some(grpc_strip_actions(old.actions ?? (api.Actions {}), s.actions ?? (api.Actions {}))?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Policies
+// ---------------------------------------------------------------------------------------------
+
+/// `AddPolicy`: create a policy or append statements to one created here. Without
+/// `refer_existing` the statements are new; with it they are named only.
+pub fn GrpcPolicyTxn.add_policy(mut t: GrpcPolicyTxn, p: api.Policy, refer_existing: bool) fails { grpc.Status } {
+    grpc_no_unknown(p.unknown.len(), "policy")?
+    if p.name.is_empty() {
+        fail grpc.Status.invalid_argument("policy.name is required")
+    }
+    let at: Option<u64> = t.cat.policy_index(p.name)
+    if at is .None && t.eng.has_policy(p.name) {
+        fail grpc.Status.failed_precondition("policy ${p.name} was created by the configuration file or the HTTP API; change it there, or delete it first")
+    }
+    let names: Vec<str> = match at {
+        .Some(i) => t.cat.policies[i].statements.clone(),
+        .None => [],
+    }
+    let seq: u64 = names.len()
+    for s in p.statements {
+        let st: api.Statement = s.clone()
+        if refer_existing {
+            if st != (api.Statement { name: st.name.clone() }) {
+                fail grpc.Status.invalid_argument("with refer_existing_statements, statements must contain only a name")
+            }
+            if t.cat.statement_index(st.name) is .None {
+                fail grpc.Status.not_found("statement ${st.name} not found")
+            }
+        } else {
+            if st.name.is_empty() {
+                st.name = "${p.name}_stmt$seq"
+            }
+            if t.cat.statement_index(st.name) is .Some(_) {
+                fail grpc.Status.already_exists("statement ${st.name} already exists")
+            }
+            t.add_statement(st)?
+        }
+        if names.contains(st.name) {
+            fail grpc.Status.already_exists("policy ${p.name} already has statement ${st.name}")
+        }
+        names.push(st.name.clone())
+        seq += 1u64
+    }
+    match at {
+        .Some(i) => t.cat.policies[i].statements = names,
+        .None => t.cat.policies.push(ApiPolicyDef { name: p.name.clone(), statements: names, compiled: RoutePolicy { name: p.name.clone(), statements: [] } }),
+    }
+}
+
+/// Name of whatever the policy is assigned to, if anything.
+fn DaemonState.grpc_policy_user(d: DaemonState, name: str) -> Option<str> {
+    if d.global_import.policy_names.contains(name) || d.global_export.policy_names.contains(name) {
+        return .Some(GRPC_GLOBAL_NAME)
+    }
+    for p in d.peers {
+        if p.config.import_policies.contains(name) || p.config.export_policies.contains(name) {
+            return .Some("neighbor ${p.config.addr_str()}")
+        }
+    }
+    .None
+}
+
+/// `DeletePolicy`: remove statements from a policy, or with `all` the policy itself. Statements that
+/// no other policy uses are deleted too, unless `preserve` is set.
+pub fn GrpcPolicyTxn.delete_policy(mut t: GrpcPolicyTxn, p: api.Policy, whole: bool, preserve: bool, used_by: Option<str>) fails { grpc.Status } {
+    grpc_no_unknown(p.unknown.len(), "policy")?
+    if whole && used_by is .Some(user) {
+        fail grpc.Status.failed_precondition("policy ${p.name} is assigned to $user")
+    }
+    let .Some(i) = t.cat.policy_index(p.name) else {
+        if !t.eng.has_policy(p.name) {
+            fail grpc.Status.not_found("policy ${p.name} not found")
+        }
+        if !whole {
+            fail grpc.Status.failed_precondition("policy ${p.name} was created by the configuration file or the HTTP API; change it there")
+        }
+        let _ = t.eng.remove_policy(p.name)
+        return
+    }
+    let gone: Vec<str> = []
+    if whole {
+        gone = t.cat.policies[i].statements.clone()
+        let _ = try std.Vec.remove(mut t.cat.policies, i)
+        let _ = t.eng.remove_policy(p.name)
+    } else {
+        for s in p.statements {
+            if !t.cat.policies[i].statements.contains(s.name) {
+                fail grpc.Status.not_found("policy ${p.name} has no statement ${s.name}")
+            }
+            gone.push(s.name.clone())
+        }
+        let kept: Vec<str> = []
+        for n in t.cat.policies[i].statements {
+            if !gone.contains(n) { kept.push(n.clone()) }
+        }
+        t.cat.policies[i].statements = kept
+    }
+    if !preserve {
+        for n in gone {
+            if !t.cat.statement_used(n) && t.cat.statement_index(n) is .Some(at) {
+                let _ = try std.Vec.remove(mut t.cat.statements, at)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Listing
+// ---------------------------------------------------------------------------------------------
+
+fn grpc_opaque(policy: str) -> grpc.Status {
+    grpc.Status.unimplemented("policy $policy uses a combination this API cannot describe; read it with GET /policies")
+}
+
+/// Describe a policy that was not created here. Conditions with inline values refer to sets with
+/// derived names, which are added to `sets`.
+fn grpc_foreign_policy(p: RoutePolicy, mut sets: Vec<api.DefinedSet>) -> api.Policy fails { grpc.Status } {
+    let out: api.Policy = api.Policy { name: p.name.clone() }
+    for i in 0u64..p.statements.len() {
+        let s: PolicyStatement = p.statements[i]
+        let name: str = if s.name.is_empty() { "${p.name}_stmt$i" } else { s.name.clone() }
+        let c: api.Conditions = api.Conditions {}
+        let base: str = "${p.name}/$name"
+        let paths: Vec<str> = []
+        for cond in s.conditions {
+            match cond {
+                .PrefixSet { name: n, option } => {
+                    if c.prefix_set is .Some(_) { fail grpc_opaque(p.name) }
+                    c.prefix_set = .Some(api.MatchSet { r#type: if option is .Invert { .Invert } else { .Any }, name: n.clone() })
+                },
+                .Neighbor(ip) => {
+                    if c.neighbor_set is .Some(_) { fail grpc_opaque(p.name) }
+                    c.neighbor_set = .Some(api.MatchSet { r#type: .Any, name: base.clone() })
+                    sets.push(api.DefinedSet { defined_type: .Neighbor, name: base.clone(), list: ["${format_ipv4(ip)}/32"] })
+                },
+                .AsPath(m) => match m {
+                    .MinLen(n) => {
+                        if c.as_path_length is .Some(_) { fail grpc_opaque(p.name) }
+                        c.as_path_length = .Some(api.AsPathLength { r#type: .Ge, length: std.num.min(n, 0xFFFF_FFFFu64).to_u32() })
+                    },
+                    .MaxLen(n) => {
+                        if c.as_path_length is .Some(_) { fail grpc_opaque(p.name) }
+                        c.as_path_length = .Some(api.AsPathLength { r#type: .Le, length: std.num.min(n, 0xFFFF_FFFFu64).to_u32() })
+                    },
+                    other => paths.push(grpc_as_path_text(other) ?? ""),
+                },
+                .Community { values, option } => {
+                    if c.community_set is .Some(_) { fail grpc_opaque(p.name) }
+                    c.community_set = .Some(api.MatchSet { r#type: grpc_option_to_api(option), name: base.clone() })
+                    sets.push(api.DefinedSet { defined_type: .Community, name: base.clone(), list: format_comms(values) })
+                },
+                .ExtCommunity { values, option } => {
+                    if c.ext_community_set is .Some(_) { fail grpc_opaque(p.name) }
+                    c.ext_community_set = .Some(api.MatchSet { r#type: grpc_option_to_api(option), name: base.clone() })
+                    sets.push(api.DefinedSet { defined_type: .ExtCommunity, name: base.clone(), list: format_ext_comms(values) })
+                },
+                .LargeCommunity { values, option } => {
+                    if c.large_community_set is .Some(_) { fail grpc_opaque(p.name) }
+                    c.large_community_set = .Some(api.MatchSet { r#type: grpc_option_to_api(option), name: base.clone() })
+                    sets.push(api.DefinedSet { defined_type: .LargeCommunity, name: base.clone(), list: format_large_comms(values) })
+                },
+                .LocalPrefEq(v) => {
+                    if c.local_pref_eq is .Some(_) { fail grpc_opaque(p.name) }
+                    c.local_pref_eq = .Some(api.LocalPrefEq { value: v })
+                },
+                .MedEq(v) => {
+                    if c.med_eq is .Some(_) { fail grpc_opaque(p.name) }
+                    c.med_eq = .Some(api.MedEq { value: v })
+                },
+                .Origin(o) => {
+                    if !(c.origin is .Unspecified) { fail grpc_opaque(p.name) }
+                    c.origin = grpc_origin_to_api(o)
+                },
+                .Family(code) => {
+                    if !c.afi_safi_in.is_empty() { fail grpc_opaque(p.name) }
+                    c.afi_safi_in = [grpc_family_to_api(if code >= 0x100u16 { .Other((code - 0x100u16).to_u8()) } else if code == AFI_IPV6 { .V6 } else { .V4 })]
+                },
+                .Rpki(st) => {
+                    if !(c.rpki_result is .Unspecified) { fail grpc_opaque(p.name) }
+                    c.rpki_result = match st {
+                        .Valid => .Valid,
+                        .Invalid => .Invalid,
+                        .NotFound => .NotFound,
+                    }
+                },
+            }
+        }
+        if !paths.is_empty() {
+            c.as_path_set = .Some(api.MatchSet { r#type: if paths.len() == 1u64 { .Any } else { .All }, name: base.clone() })
+            sets.push(api.DefinedSet { defined_type: .AsPath, name: base.clone(), list: paths })
+        }
+        out.statements.push(api.Statement { name, conditions: .Some(c), actions: .Some(grpc_actions_to_api(s, p.name)?) })
+    }
+    out
+}
+
+fn grpc_option_to_api(o: MatchOption) -> api.MatchSet_Type {
+    match o {
+        .Any => .Any,
+        .All => .All,
+        .Invert => .Invert,
+    }
+}
+
+fn grpc_kind_to_api(k: CommunityActionKind) -> api.CommunityAction_Type {
+    match k {
+        .Add => .Add,
+        .Remove => .Remove,
+        .Replace => .Replace,
+    }
+}
+
+fn grpc_actions_to_api(s: PolicyStatement, policy: str) -> api.Actions fails { grpc.Status } {
+    let a: PolicyActions = s.actions
+    if a.community_actions.len() > 1u64 || a.ext_community_actions.len() > 1u64 || a.large_community_actions.len() > 1u64
+        || (a.next_hop_v4 is .Some(_) && a.next_hop_v6 is .Some(_)) {
+        fail grpc_opaque(policy)
+    }
+    let out: api.Actions = api.Actions {
+        route_action: match s.disposition {
+            .Pass => .Unspecified,
+            .Accept => .Accept,
+            .Reject => .Reject,
+        },
+    }
+    for x in a.community_actions {
+        out.community = .Some(api.CommunityAction { r#type: grpc_kind_to_api(x.kind), communities: format_comms(x.communities) })
+    }
+    for x in a.ext_community_actions {
+        out.ext_community = .Some(api.CommunityAction { r#type: grpc_kind_to_api(x.kind), communities: format_ext_comms(x.communities) })
+    }
+    for x in a.large_community_actions {
+        out.large_community = .Some(api.CommunityAction { r#type: grpc_kind_to_api(x.kind), communities: format_large_comms(x.communities) })
+    }
+    if a.med is .Some(m) {
+        out.med = .Some(match m {
+            .Replace(v) => api.MedAction { r#type: .Replace, value: v.to_i64() },
+            .Add(v) => api.MedAction { r#type: .Mod, value: v },
+        })
+    }
+    if a.as_prepend_asn is .Some(asn) && a.as_prepend_count > 0u8 {
+        out.as_prepend = .Some(api.AsPrependAction { asn, repeat: a.as_prepend_count.to_u32() })
+    }
+    if a.next_hop_v4 is .Some(nh) { out.nexthop = .Some(api.NexthopAction { address: format_ipv4(nh) }) }
+    if a.next_hop_v6 is .Some(nh) { out.nexthop = .Some(api.NexthopAction { address: format_ipv6(nh) }) }
+    if a.local_pref is .Some(v) { out.local_pref = .Some(api.LocalPrefAction { value: v }) }
+    if a.origin is .Some(o) { out.origin_action = .Some(api.OriginAction { origin: grpc_origin_to_api(o) }) }
+    out
+}
+
+/// `ListPolicy`. A policy that cannot be described fails the call only when it is asked for by name
+/// or when everything is listed; it is never left out silently.
+pub fn GrpcPolicyTxn.list_policies(t: GrpcPolicyTxn, name: str) -> Vec<api.Policy> fails { grpc.Status } {
+    let out: Vec<api.Policy> = []
+    for p in t.eng.policies {
+        if !name.is_empty() && p.name != name {
+            continue
+        }
+        match t.cat.policy_index(p.name) {
+            .Some(i) => {
+                let pol: api.Policy = api.Policy { name: p.name.clone() }
+                for n in t.cat.policies[i].statements {
+                    if t.cat.statement_index(n) is .Some(at) { pol.statements.push(t.cat.statements[at].clone()) }
+                }
+                out.push(pol)
+            },
+            .None => {
+                let sets: Vec<api.DefinedSet> = []
+                out.push(grpc_foreign_policy(p, mut sets)?)
+            },
+        }
+    }
+    out
+}
+
+/// `ListStatement`: statements created here and those inside other policies.
+pub fn GrpcPolicyTxn.list_statements(t: GrpcPolicyTxn, name: str) -> Vec<api.Statement> fails { grpc.Status } {
+    let out: Vec<api.Statement> = []
+    for s in t.cat.statements {
+        if name.is_empty() || s.name == name { out.push(s.clone()) }
+    }
+    for p in t.eng.policies {
+        if t.cat.policy_index(p.name) is .None {
+            let sets: Vec<api.DefinedSet> = []
+            let pol: api.Policy = grpc_foreign_policy(p, mut sets)?
+            for s in pol.statements {
+                if name.is_empty() || s.name == name { out.push(s.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// `ListDefinedSet`. The type has to be given, as in GoBGP.
+pub fn GrpcPolicyTxn.list_sets(t: GrpcPolicyTxn, kind: api.DefinedType, name: str) -> Vec<api.DefinedSet> fails { grpc.Status } {
+    grpc_check_set_type(kind)?
+    let found: Vec<api.DefinedSet> = []
+    for ps in t.eng.prefix_sets {
+        found.push(grpc_prefix_set_to_api(ps))
+    }
+    for s in t.cat.sets {
+        found.push(s.clone())
+    }
+    if !(kind is .Prefix) {
+        for p in t.eng.policies {
+            if t.cat.policy_index(p.name) is .None {
+                let _ = grpc_foreign_policy(p, mut found)?
+            }
+        }
+    }
+    let out: Vec<api.DefinedSet> = []
+    for s in found {
+        if s.defined_type == kind && (name.is_empty() || s.name == name) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Assignments
+// ---------------------------------------------------------------------------------------------
+
+/// How an assignment request changes the list of policies.
+@derive(Copy, Eq, Show)
+pub enum GrpcAssignOp {
+    Add,
+    Replace,
+    Remove,
+    Clear,
+}
+
+fn grpc_direction(d: api.PolicyDirection) -> bool fails { grpc.Status } {
+    match d {
+        .Import => true,
+        .Export => false,
+        .Unspecified => fail grpc.Status.invalid_argument("assignment.direction is required"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown assignment.direction $v"),
+    }
+}
+
+/// Apply an assignment to the global table or, if `name` is an address, to that neighbor.
+pub fn DaemonState.grpc_assign(mut d: DaemonState, a: Option<api.PolicyAssignment>, op: GrpcAssignOp) fails { grpc.Status } {
+    let .Some(pa) = a else {
+        fail grpc.Status.invalid_argument("assignment is required")
+    }
+    grpc_no_unknown(pa.unknown.len(), "assignment")?
+    let import_side: bool = grpc_direction(pa.direction)?
+    let peer: Option<u64> = .None
+    if !pa.name.is_empty() && pa.name != GRPC_GLOBAL_NAME {
+        peer = d.find_peer_index_str(pa.name)
+        if peer is .None {
+            fail grpc.Status.not_found("neighbor \"${pa.name}\" not found")
+        }
+    }
+    let (names, accept): (Vec<str>, bool) = match (peer, import_side) {
+        (.None, true) => (d.global_import.policy_names.clone(), d.global_import.default_action is .Accept),
+        (.None, false) => (d.global_export.policy_names.clone(), d.global_export.default_action is .Accept),
+        (.Some(i), true) => (d.peers[i].config.import_policies.clone(), d.peers[i].config.default_import_accept),
+        (.Some(i), false) => (d.peers[i].config.export_policies.clone(), d.peers[i].config.default_export_accept),
+    }
+    let given: Vec<str> = []
+    for p in pa.policies {
+        if p != (api.Policy { name: p.name.clone() }) {
+            fail grpc.Status.invalid_argument("assignment.policies must contain only names; create policies with AddPolicy")
+        }
+        if given.contains(p.name) {
+            fail grpc.Status.invalid_argument("policy ${p.name} is listed twice")
+        }
+        given.push(p.name.clone())
+    }
+    match op {
+        .Add | .Replace => {
+            if op is .Replace { names = [] }
+            for n in given {
+                if !d.policy.has_policy(n) { fail grpc.Status.not_found("policy $n not found") }
+                if names.contains(n) { fail grpc.Status.already_exists("policy $n is already assigned") }
+                names.push(n.clone())
+            }
+            match pa.default_action {
+                .Unspecified => (),
+                .Accept => accept = true,
+                .Reject => accept = false,
+                .Unknown(v) => fail grpc.Status.invalid_argument("unknown assignment.default_action $v"),
+            }
+        },
+        .Remove => {
+            let kept: Vec<str> = []
+            for n in given {
+                if !names.contains(n) { fail grpc.Status.not_found("policy $n is not assigned") }
+            }
+            for n in names {
+                if !given.contains(n) { kept.push(n.clone()) }
+            }
+            names = kept
+        },
+        .Clear => {
+            names = []
+            accept = true
+        },
+    }
+    let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    let global: PolicyAssignment = PolicyAssignment { default_action: if accept { .Accept } else { .Reject }, policy_names: names.clone() }
+    match (peer, import_side) {
+        (.None, true) => d.global_import = global,
+        (.None, false) => d.global_export = global,
+        (.Some(i), true) => {
+            d.peers[i].config.import_policies = names
+            d.peers[i].config.default_import_accept = accept
+        },
+        (.Some(i), false) => {
+            d.peers[i].config.export_policies = names
+            d.peers[i].config.default_export_accept = accept
+        },
+    }
+    d.on_policies_changed(before)
+}
+
+fn grpc_assignment_to_api(name: str, import_side: bool, names: Vec<str>, accept: bool) -> api.PolicyAssignment {
+    api.PolicyAssignment {
+        name: name.clone(),
+        direction: if import_side { .Import } else { .Export },
+        policies: grpc_policy_refs(names),
+        default_action: if accept { .Accept } else { .Reject },
+    }
+}
+
+/// `ListPolicyAssignment`: one table by name, or the global table and every neighbor that has an
+/// assignment of its own.
+pub fn DaemonState.grpc_list_assignments(d: DaemonState, name: str, direction: api.PolicyDirection) -> Vec<api.PolicyAssignment> fails { grpc.Status } {
+    let sides: Vec<bool> = match direction {
+        // GoBGP's order.
+        .Unspecified => [false, true],
+        .Import => [true],
+        .Export => [false],
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown direction $v"),
+    }
+    let only: Option<u64> = .None
+    let global_only: bool = name == GRPC_GLOBAL_NAME
+    if !name.is_empty() && !global_only {
+        only = d.find_peer_index_str(name)
+        if only is .None { fail grpc.Status.not_found("neighbor \"$name\" not found") }
+    }
+    let out: Vec<api.PolicyAssignment> = []
+    for side in sides {
+        if only is .None {
+            let g: PolicyAssignment = if side { d.global_import.clone() } else { d.global_export.clone() }
+            out.push(grpc_assignment_to_api(GRPC_GLOBAL_NAME, side, g.policy_names, g.default_action is .Accept))
+        }
+        if !global_only {
+            for i in 0u64..d.peers.len() {
+                let c: PeerConfig = d.peers[i].config
+                let names: Vec<str> = if side { c.import_policies.clone() } else { c.export_policies.clone() }
+                let accept: bool = if side { c.default_import_accept } else { c.default_export_accept }
+                if only == .Some(i) || (only is .None && (!names.is_empty() || !accept)) {
+                    out.push(grpc_assignment_to_api(c.addr_str(), side, names, accept))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `SetPolicies`: replace all sets, policies and assignments in one step.
+pub fn DaemonState.grpc_set_policies(mut d: DaemonState, req: api.SetPoliciesRequest) fails { grpc.Status } {
+    let t: GrpcPolicyTxn = GrpcPolicyTxn { cat: ApiPolicyCatalog {}, eng: PolicyEngine.new() }
+    for s in req.defined_sets {
+        t.add_set(s, false)?
+    }
+    for p in req.policies {
+        t.add_policy(p, false)?
+    }
+    t.compile()?
+
+    // Check every assignment before touching the live state.
+    let global_in: PolicyAssignment = PolicyAssignment {}
+    let global_out: PolicyAssignment = PolicyAssignment {}
+    let peer_sets: Vec<(u64, bool, PolicyAssignment)> = []
+    let seen: Vec<str> = []
+    for a in req.assignments {
+        grpc_no_unknown(a.unknown.len(), "assignments")?
+        let side: bool = grpc_direction(a.direction)?
+        let pa: PolicyAssignment = PolicyAssignment {}
+        for p in a.policies {
+            if !t.eng.has_policy(p.name) { fail grpc.Status.not_found("policy ${p.name} not found") }
+            if pa.policy_names.contains(p.name) { fail grpc.Status.invalid_argument("policy ${p.name} is listed twice") }
+            pa.policy_names.push(p.name.clone())
+        }
+        match a.default_action {
+            .Unspecified | .Accept => (),
+            .Reject => pa.default_action = .Reject,
+            .Unknown(v) => fail grpc.Status.invalid_argument("unknown assignments.default_action $v"),
+        }
+        let key: str = if a.name.is_empty() || a.name == GRPC_GLOBAL_NAME {
+            GRPC_GLOBAL_NAME
+        } else {
+            let .Some(i) = d.find_peer_index_str(a.name) else {
+                fail grpc.Status.not_found("neighbor \"${a.name}\" not found")
+            }
+            peer_sets.push((i, side, pa.clone()))
+            d.peers[i].config.addr_str()
+        }
+        let tag: str = "$key $side"
+        if seen.contains(tag) { fail grpc.Status.invalid_argument("two assignments for $key in the same direction") }
+        seen.push(tag)
+        if key == GRPC_GLOBAL_NAME {
+            if side { global_in = pa } else { global_out = pa }
+        }
+    }
+
+    let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    d.policy = t.eng.clone()
+    d.api_policy = t.cat.clone()
+    d.global_import = global_in
+    d.global_export = global_out
+    for i in 0u64..d.peers.len() {
+        d.peers[i].config.import_policies = []
+        d.peers[i].config.export_policies = []
+        d.peers[i].config.default_import_accept = true
+        d.peers[i].config.default_export_accept = true
+    }
+    for (i, side, pa) in peer_sets {
+        if side {
+            d.peers[i].config.import_policies = pa.policy_names.clone()
+            d.peers[i].config.default_import_accept = pa.default_action is .Accept
+        } else {
+            d.peers[i].config.export_policies = pa.policy_names.clone()
+            d.peers[i].config.default_export_accept = pa.default_action is .Accept
+        }
+    }
+    d.on_policies_changed(before)
+}

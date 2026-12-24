@@ -55,10 +55,10 @@ test "FSM rejects bad OPEN messages with NOTIFICATION and resets to Idle" {
     assert f2.state == .Idle
     assert bad_hold[0u64] is .Send(.Notification(n)) && n.code == ERR_OPEN && n.subcode == OPEN_SUB_UNACCEPTABLE_HOLD_TIME
 
-    // Router ID collision
-    let f3: PeerFsm = PeerFsm.new(65001u32, local_id, 65002u32, 90u16)
+    // Our own router ID from an internal peer (RFC 6286 section 2.2; external peers may share it)
+    let f3: PeerFsm = PeerFsm.new(65001u32, local_id, 65001u32, 90u16)
     let _ = f3.step(.TcpConnected, 0u64)
-    let bad_id: Vec<FsmAction> = f3.step(.RecvOpen(OpenMessage.new(65002u32, 90u16, local_id)), 1u64)
+    let bad_id: Vec<FsmAction> = f3.step(.RecvOpen(OpenMessage.new(65001u32, 90u16, local_id)), 1u64)
     assert f3.state == .Idle
     assert bad_id[0u64] is .Send(.Notification(n)) && n.code == ERR_OPEN && n.subcode == OPEN_SUB_BAD_BGP_ID
 

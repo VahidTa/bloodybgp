@@ -1,0 +1,162 @@
+/// Graceful Restart (RFC 4724 §4.1) as the restarting speaker.
+namespace bloodybgp
+
+fn rst_open(ip: u32, restarting: bool) -> BgpMessage {
+    let o: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, ip, .Some(60u16), false, false)
+    o.set_gr_forwarding(GR_UNICAST)
+    if restarting { o.set_gr_restarting() }
+    .Open(o)
+}
+
+fn rst_peer(mut d: DaemonState, ip: u32, gr: bool) {
+    let _ = d.add_peer(PeerConfig {
+        peer_ip: ip, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x",
+        gr_enabled: gr, gr_restart_time: 60u16,
+    })
+}
+
+/// Bring a session up and return everything we sent on it, the OPEN first.
+fn rst_up(mut d: DaemonState, ip: u32, move open: BgpMessage, now: u64) -> Vec<BgpMessage> {
+    let sent: Vec<BgpMessage> = d.on_peer_connected(ip, now)
+    for m in d.on_peer_message(ip, move open, now) { sent.push(m.clone()) }
+    for m in d.on_peer_message(ip, .Keepalive, now) { sent.push(m.clone()) }
+    sent
+}
+
+/// (announced IPv4 prefixes, IPv4 End-of-RIB markers, IPv6 ones) among `msgs`.
+fn rst_count(msgs: Vec<BgpMessage>) -> (u64, u64, u64) {
+    let (routes, v4, v6): (u64, u64, u64) = (0u64, 0u64, 0u64)
+    for m in msgs {
+        if m is .Update(u) {
+            routes += u.nlri.len()
+            if u.is_eor_v4() { v4 += 1u64 }
+            if u.is_eor_v6() { v6 += 1u64 }
+        }
+    }
+    (routes, v4, v6)
+}
+
+fn rst_outbox(d: DaemonState, i: u64) -> (u64, u64, u64) {
+    rst_count(d.peers[i].outbox)
+}
+
+fn rst_flags(m: BgpMessage) -> (u8, bool) {
+    if m is .Open(o) {
+        for c in o.capabilities {
+            if c is .GracefulRestart { restart_flags, afis, .. } {
+                let all: bool = !afis.is_empty()
+                for a in afis { all = all && a.flags == GR_FLAG_FORWARDING }
+                return (restart_flags, all)
+            }
+        }
+    }
+    (255u8, false)
+}
+
+test "restart: routes wait for End-of-RIB of every Graceful Restart neighbor, per family" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let (a, b, c): (u32, u32, u32) = (parse_ipv4("10.0.0.2")?, parse_ipv4("10.0.0.3")?, parse_ipv4("10.0.0.4")?)
+    rst_peer(mut d, a, true)
+    rst_peer(mut d, b, true)
+    rst_peer(mut d, c, false)
+    d.begin_restart()
+    assert d.status().restarting
+
+    let sent: Vec<BgpMessage> = rst_up(mut d, a, rst_open(a, false), 1_000u64)
+    assert rst_flags(sent[0u64]) == (GR_FLAG_RESTARTING, true)
+    assert rst_count(sent) == (0u64, 0u64, 0u64)
+    // A neighbor without Graceful Restart has to wait too: there is no route selection yet.
+    assert rst_count(rst_up(mut d, c, .Open(OpenMessage.new(65002u32, 90u16, c)), 1_000u64)) == (0u64, 0u64, 0u64)
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 1_010u64)
+    // A route refresh must not leak anything, nor an early End-of-RIB.
+    assert rst_count(d.on_peer_message(c, .RouteRefresh(RouteRefreshMessage { afi: AFI_IPV4, safi: SAFI_UNICAST }), 1_015u64)) == (0u64, 0u64, 0u64)
+    let _ = d.on_peer_message(a, .Update(UpdateMessage.eor_v4()), 1_020u64)
+    let _ = d.on_peer_message(a, .Update(UpdateMessage.eor_v6()), 1_020u64)
+    d.sweep_expired_gr(1_030u64)
+    // B is configured for Graceful Restart and has not come back.
+    assert rst_outbox(d, 2u64) == (0u64, 0u64, 0u64)
+
+    let _ = rst_up(mut d, b, rst_open(b, false), 1_040u64)
+    let _ = d.on_peer_message(b, .Update(UpdateMessage.eor_v4()), 1_050u64)
+    d.sweep_expired_gr(1_060u64)
+    // IPv4 is complete, IPv6 still waits for B.
+    assert rst_outbox(d, 2u64) == (1u64, 1u64, 0u64)
+    assert rst_outbox(d, 1u64) == (1u64, 1u64, 0u64)
+    assert rst_outbox(d, 0u64) == (0u64, 1u64, 0u64)
+    assert d.status().restarting
+    let _ = d.on_peer_message(b, .Update(UpdateMessage.eor_v6()), 1_070u64)
+    d.sweep_expired_gr(1_080u64)
+    assert rst_outbox(d, 1u64) == (1u64, 1u64, 1u64)
+    assert !d.status().restarting
+
+    // The restart is over, so a later OPEN no longer claims one.
+    d.on_peer_disconnected(b, 2_000u64)
+    assert rst_flags(d.on_peer_connected(b, 2_010u64)[0u64]).0 == 0u8
+}
+
+test "restart: neighbors that restart themselves, lack Graceful Restart or are shut down are not waited for" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let (a, b, c): (u32, u32, u32) = (parse_ipv4("10.0.0.2")?, parse_ipv4("10.0.0.3")?, parse_ipv4("10.0.0.4")?)
+    for ip in [a, b, c] { rst_peer(mut d, ip, true) }
+    d.begin_restart()
+    let _ = rst_up(mut d, a, rst_open(a, true), 1_000u64)
+    let _ = rst_up(mut d, b, .Open(OpenMessage.new(65002u32, 90u16, b)), 1_000u64)
+    d.sweep_expired_gr(1_010u64)
+    assert d.status().restarting
+    let _ = d.disable_peer(c, 1_020u64)
+    d.sweep_expired_gr(1_030u64)
+    assert !d.status().restarting
+    assert rst_outbox(d, 0u64) == (0u64, 1u64, 1u64)
+
+    // Nobody to wait for: an ordinary start.
+    let e: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    rst_peer(mut e, a, false)
+    e.begin_restart()
+    assert !e.status().restarting
+}
+
+test "restart: the Selection_Deferral_Timer bounds the wait and runs from the first session" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let (a, b): (u32, u32) = (parse_ipv4("10.0.0.2")?, parse_ipv4("10.0.0.3")?)
+    rst_peer(mut d, a, true)
+    rst_peer(mut d, b, true)
+    d.gr_deferral_s = 30u16
+    d.begin_restart()
+    d.sweep_expired_gr(900_000u64)
+    assert d.status().restarting
+    let _ = rst_up(mut d, a, rst_open(a, false), 1_000_000u64)
+    d.sweep_expired_gr(1_029_999u64)
+    assert d.status().restarting
+    d.sweep_expired_gr(1_030_000u64)
+    assert !d.status().restarting
+    assert rst_outbox(d, 0u64) == (0u64, 1u64, 1u64)
+}
+
+test "restart: a planned shutdown is silent towards Graceful Restart neighbors only" {
+    let (a, b): (u32, u32) = (parse_ipv4("10.0.0.2")?, parse_ipv4("10.0.0.3")?)
+    for graceful in [true, false] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        rst_peer(mut d, a, true)
+        rst_peer(mut d, b, false)
+        d.graceful_restart = graceful
+        let _ = rst_up(mut d, a, rst_open(a, false), 1_000u64)
+        let _ = rst_up(mut d, b, rst_open(b, false), 1_000u64)
+        d.begin_graceful_shutdown(2_000u64)
+        assert (d.peers[0u64].fsm.state is .Established) == graceful
+        assert !(d.peers[1u64].fsm.state is .Established)
+    }
+}
+
+test "restart: settings in the config file" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let cfg: DaemonConfig = std.json.decode<DaemonConfig>("{\"global\":{\"graceful_restart\":true,\"gr_deferral_time\":45}}")?
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+    assert d.graceful_restart && d.gr_deferral_s == 45u16
+    cfg.global.gr_deferral_time = 0u16
+    assert apply_daemon_config(mut d, cfg, 2u64) is .Err(_)
+    // The command line wins, also on reload.
+    d.graceful_restart_set = .Some(false)
+    cfg.global.gr_deferral_time = 45u16
+    assert apply_daemon_config(mut d, cfg, 3u64) is .Ok(_)
+    assert !d.graceful_restart
+}

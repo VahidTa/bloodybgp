@@ -1,0 +1,813 @@
+/// Route access for the gRPC API: adding and deleting local routes, and listing tables.
+///
+/// Listings copy the prefix keys once and then read [[GRPC_PATH_CHUNK]] prefixes per lock, converting
+/// and encoding them after the lock is released, so a large table or a slow client never holds up
+/// the BGP engine. A listing is therefore not an atomic snapshot of the table.
+namespace bloodybgp
+
+pub const GRPC_PATH_CHUNK: u64 = 64u64
+const GRPC_DELETE_CHUNK: u64 = 256u64
+const GRPC_MAX_LOOKUP_PREFIXES: u64 = 4096u64
+
+
+/// A 16-byte path UUID.
+@derive(Copy, Eq, Hash, Show)
+pub struct ApiUuid {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub fn ApiUuid.from_bytes(b: [u8]) -> Option<ApiUuid> {
+    if b.len() != 16u64 {
+        return .None
+    }
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0u64..8u64 {
+        hi = (hi << 8u64) | b[i].to_u64()
+        lo = (lo << 8u64) | b[i + 8u64].to_u64()
+    }
+    .Some(ApiUuid { hi, lo })
+}
+
+pub fn ApiUuid.to_bytes(u: ApiUuid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for i in 0u64..8u64 {
+        out.push(((u.hi >> ((7u64 - i) * 8u64)) & 0xFFu64).to_u8())
+    }
+    for i in 0u64..8u64 {
+        out.push(((u.lo >> ((7u64 - i) * 8u64)) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+/// UUIDs returned by `AddPath`. A prefix has at most one, because a new local route replaces the old.
+pub struct ApiPathIds {
+    priv by_id: Map<ApiUuid, GrpcNlri> = Map.new(),
+    priv by_prefix: Map<str, ApiUuid> = Map.new(),
+}
+
+/// Text that identifies a route in every family. The display text will not do: it can be equal for
+/// routes of different families, and it is slow to make.
+fn grpc_uuid_key(n: GrpcNlri) -> str {
+    match n {
+        .Other(x) => "${x.family}:${std.enc.hex_str(x.key.view_of())}",
+        _ => n.to_text(),
+    }
+}
+
+pub fn ApiPathIds.set(mut t: ApiPathIds, nlri: GrpcNlri, id: ApiUuid) {
+    t.forget(nlri)
+    t.by_id.insert(id, nlri.clone())
+    t.by_prefix.insert(grpc_uuid_key(nlri), id)
+}
+
+pub fn ApiPathIds.forget(mut t: ApiPathIds, nlri: GrpcNlri) {
+    if t.by_prefix.is_empty() {
+        return
+    }
+    let key: str = grpc_uuid_key(nlri)
+    if t.by_prefix.lookup(key) is .Some(old) {
+        let _ = t.by_id.remove(old)
+        let _ = t.by_prefix.remove(key)
+    }
+}
+
+pub fn ApiPathIds.find(t: ApiPathIds, id: ApiUuid) -> Option<GrpcNlri> {
+    t.by_id.lookup(id)
+}
+
+/// Store a checked local route. `id` is the UUID to remember, if the caller hands one out. Fails
+/// only for a route too large to announce.
+pub fn DaemonState.grpc_add_route(mut d: DaemonState, r: GrpcLocalRoute, id: Option<ApiUuid>, now_ms: u64) -> Result<(), str> {
+    let rid: u32 = d.local.router_id
+    match r.nlri {
+        .V4(prefix) => {
+            d.inject_route(Path {
+                prefix,
+                peer_ip: rid,
+                peer_bgp_id: rid,
+                is_ibgp: true,
+                origin: r.attrs.origin ?? Origin.Incomplete,
+                as_path: r.attrs.as_path.clone(),
+                // 0.0.0.0 means "this router", as in GoBGP; each session fills in its own address.
+                next_hop: r.attrs.next_hop_v4 ?? 0u32,
+                med: r.attrs.med,
+                local_pref: r.attrs.local_pref ?? DEFAULT_LOCAL_PREF,
+                communities: r.attrs.communities.clone(),
+                received_at_ms: now_ms,
+                ext_communities: r.attrs.ext_communities.clone(),
+                large_communities: r.attrs.large_communities.clone(),
+            })
+        },
+        .V6(prefix) => d.inject_v6_route(Ipv6Path {
+            prefix,
+            peer_ip: rid,
+            peer_bgp_id: rid,
+            is_ibgp: true,
+            origin: r.attrs.origin ?? Origin.Incomplete,
+            as_path: r.attrs.as_path.clone(),
+            next_hop: r.attrs.next_hops_v6[0u64],
+            med: r.attrs.med,
+            local_pref: r.attrs.local_pref ?? DEFAULT_LOCAL_PREF,
+            communities: r.attrs.communities.clone(),
+            received_at_ms: now_ms,
+            ext_communities: r.attrs.ext_communities.clone(),
+            large_communities: r.attrs.large_communities.clone(),
+        }),
+        .Other(n) => if d.grpc_add_family_route(n, r.attrs, now_ms) is .Err(why) {
+            return .Err(why)
+        },
+    }
+    match id {
+        .Some(u) => d.api_uuids.set(r.nlri, u),
+        .None => d.api_uuids.forget(r.nlri),
+    }
+    .Ok(())
+}
+
+/// Kept apart from [[DaemonState.grpc_add_route]] so that unicast routes do not pay for its stack frame.
+fn DaemonState.grpc_add_family_route(mut d: DaemonState, n: FamilyNlri, attrs: GrpcAttrs, now_ms: u64) -> Result<(), str> {
+    let rid: u32 = d.local.router_id
+    if d.inject_family_route(grpc_family_path(n, attrs, rid, now_ms)) is .Err(why) {
+        return .Err(why.clone())
+    }
+    .Ok(())
+}
+
+/// Withdraw a local route. Returns `false` if there was none.
+pub fn DaemonState.grpc_delete_route(mut d: DaemonState, nlri: GrpcNlri) -> bool {
+    d.api_uuids.forget(nlri)
+    match nlri {
+        .V4(p) => d.withdraw_local_route(p),
+        .V6(p) => d.withdraw_local_v6_route(p),
+        .Other(n) => d.withdraw_family_route(n),
+    }
+}
+
+/// Withdraw every local route of one family, or of all of them, a few hundred per lock.
+pub fn grpc_delete_all_routes(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, only: Option<GrpcFamily>) {
+    let v4: bool = only is .None || only is .Some(.V4)
+    let v6: bool = only is .None || only is .Some(.V6)
+    let mask: u16 = match only {
+        .None => ALL_FAMILIES,
+        .Some(.Other(f)) => family_bit(f),
+        _ => 0u16,
+    }
+    let targets: Vec<GrpcNlri> = std.sync.Shared.with_mutex(store, { d =>
+        let out: Vec<GrpcNlri> = []
+        if v4 {
+            d.rib.entries.for_each { _k, ps =>
+                for p in ps {
+                    if p.is_local {
+                        out.push(.V4(p.prefix))
+                    }
+                }
+            }
+        }
+        if v6 {
+            d.rib.v6_entries.for_each { _k, ps =>
+                for p in ps {
+                    if p.is_local {
+                        out.push(.V6(p.prefix))
+                    }
+                }
+            }
+        }
+        for k in d.fam_rib.peer_keys(0u32, mask, false) {
+            out.push(.Other(grpc_bare_nlri(k)))
+        }
+        out
+    })
+    let at: u64 = 0u64
+    while at < targets.len() {
+        let end: u64 = std.num.min(at + GRPC_DELETE_CHUNK, targets.len())
+        std.sync.Shared.with_mutex(store, { mut d =>
+            for i in at..end {
+                let _ = d.grpc_delete_route(targets[i])
+            }
+        })
+        at = end
+    }
+}
+
+/// Table a listing reads.
+@derive(Copy, Eq, Show)
+pub enum GrpcTable {
+    Global,
+    AdjIn(u32),
+    AdjOut(u32),
+}
+
+/// Position of a running table listing. Keys are plain values, so it holds no borrow of the daemon.
+@derive(Eq, Show)
+pub struct PathCursor {
+    pub table: GrpcTable = .Global,
+    pub keys_v4: Vec<u64> = [],
+    pub keys_v6: Vec<Ipv6Prefix> = [],
+    /// Table keys of the other families.
+    pub keys_fam: Vec<Vec<u8>> = [],
+    pub at: u64 = 0u64,
+    /// List only the best path of each prefix (used by watch streams).
+    pub best_only: bool = false,
+    pub binary: GrpcBinary = GrpcBinary {},
+}
+
+pub fn PathCursor.is_done(c: PathCursor) -> bool {
+    c.at >= c.keys_v4.len() + c.keys_v6.len() + c.keys_fam.len()
+}
+
+pub fn DaemonState.grpc_route_ctx(d: DaemonState, now_ms: u64, wall_s: i64) -> GrpcRouteCtx {
+    let peers: Vec<GrpcPeerLabel> = Vec.with_capacity<GrpcPeerLabel>(d.peers.len())
+    for p in d.peers {
+        peers.push(GrpcPeerLabel { key: p.config.peer_ip, addr: p.config.addr_str(), asn: p.config.remote_as })
+    }
+    GrpcRouteCtx { local_as: d.local.local_as, peers, now_ms, wall_s }
+}
+
+fn grpc_compare_v6(a: Ipv6Prefix, b: Ipv6Prefix) -> std.Ordering {
+    if a.addr.hi != b.addr.hi {
+        return if a.addr.hi < b.addr.hi { .Less } else { .Greater }
+    }
+    if a.addr.lo != b.addr.lo {
+        return if a.addr.lo < b.addr.lo { .Less } else { .Greater }
+    }
+    if a.len == b.len {
+        .Equal
+    } else if a.len < b.len {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+fn DaemonState.grpc_keys(d: DaemonState, table: GrpcTable, family: GrpcFamily) -> (Vec<u64>, Vec<Ipv6Prefix>) {
+    match (table, family) {
+        (.Global, .V4) => (d.rib.entries.keys(), []),
+        (.Global, .V6) => ([], d.rib.v6_entries.keys()),
+        (.AdjIn(ip), .V4) => (d.rib.peer_v4.lookup(ip) ?? [], []),
+        (.AdjIn(ip), .V6) => ([], d.rib.peer_v6.lookup(ip) ?? []),
+        (.AdjOut(ip), .V4) => match d.find_peer_index(ip) {
+            .Some(i) => (d.peers[i].adj_rib_out_v4.keys(), []),
+            .None => ([], []),
+        },
+        (.AdjOut(ip), .V6) => match d.find_peer_index(ip) {
+            .Some(i) => ([], d.peers[i].adj_rib_out_v6.keys()),
+            .None => ([], []),
+        },
+        (_, .Other(_)) => ([], []),
+    }
+}
+
+/// An NLRI with only the parts that identify the route; it cannot be sent or shown.
+fn grpc_bare_nlri(table_key: Vec<u8>) -> FamilyNlri {
+    FamilyNlri { family: table_key[0u64], key: table_key.view_of()[1u64..table_key.len()].to_vec(), raw: [] }
+}
+
+fn DaemonState.grpc_family_keys(d: DaemonState, table: GrpcTable, f: u8) -> Vec<Vec<u8>> {
+    match table {
+        .Global => d.fam_rib.family_keys(f),
+        .AdjIn(ip) => d.fam_rib.peer_keys(ip, family_bit(f), false),
+        .AdjOut(ip) => {
+            let out: Vec<Vec<u8>> = []
+            if d.find_peer_index(ip) is .Some(i) {
+                d.peers[i].adj_rib_out_fam.for_each { k, _n =>
+                    if k[0u64] == f { out.push(k.clone()) }
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Bring keys into listing order: flowspec rules as they apply (RFC 8955 section 5.1), others by bytes.
+fn grpc_sort_family_keys(keys: Vec<Vec<u8>>, f: u8) -> Vec<Vec<u8>> {
+    if !family_is_flowspec(f) {
+        let out: Vec<Vec<u8>> = keys.clone()
+        out.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+        return out
+    }
+    let rules: Vec<FamilyNlri> = Vec.with_capacity<FamilyNlri>(keys.len())
+    for k in keys { rules.push(grpc_nlri_from_key(k)) }
+    rules.sort_by { a, b => compare_flowspec_nlri(a, b) }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(rules.len())
+    for r in rules { out.push(r.table_key()) }
+    out
+}
+
+/// Every key of every family of the global table, for the start of a watch stream.
+pub fn grpc_open_everything(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, best_only: bool) -> PathCursor {
+    let c4: PathCursor = grpc_open_paths(store, .Global, .V4, [])
+    let c6: PathCursor = grpc_open_paths(store, .Global, .V6, [])
+    let fam: Vec<Vec<u8>> = []
+    for f in 1u8..=FAM_COUNT {
+        for k in grpc_open_paths(store, .Global, .Other(f), []).keys_fam { fam.push(k.clone()) }
+    }
+    PathCursor { keys_v4: c4.keys_v4, keys_v6: c6.keys_v6, keys_fam: fam, best_only }
+}
+
+/// A `ListPath` prefix filter.
+@derive(Eq, Show)
+pub struct GrpcLookup {
+    pub nlri: GrpcNlri,
+    pub kind: GrpcLookupKind,
+    /// VPN families: only this route distinguisher.
+    pub rd: Option<u64> = .None,
+    /// EVPN: only this route type.
+    pub evpn_type: u8 = 0u8,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GrpcLookupKind {
+    Exact,
+    Longer,
+    Shorter,
+    /// A bare address: the most specific prefix that contains it.
+    Longest,
+}
+
+pub fn grpc_lookup_from_api(p: api.TableLookupPrefix, family: GrpcFamily) -> GrpcLookup fails { grpc.Status } {
+    if p.unknown.len() != 0u64 {
+        fail grpc.Status.invalid_argument("prefixes has a field unknown to this API version")
+    }
+    if family is .Other(f) {
+        return grpc_family_lookup_from_api(p, f)?
+    }
+    if !p.rd.is_empty() {
+        fail grpc.Status.invalid_argument("prefixes.rd is only for the VPN families")
+    }
+    let bare: bool = !p.prefix.contains("/")
+    let text: str = if !bare {
+        p.prefix.clone()
+    } else if family is .V4 {
+        "${p.prefix}/32"
+    } else {
+        "${p.prefix}/128"
+    }
+    let nlri: GrpcNlri = match family {
+        .V4 => match (try parse_prefix(text)) {
+            .Ok(v) => .V4(v),
+            .Err(_) => fail grpc.Status.invalid_argument("invalid IPv4 prefix ${p.prefix}"),
+        },
+        .V6 => match (try parse_ipv6_prefix(text)) {
+            .Ok(v) => .V6(v),
+            .Err(_) => fail grpc.Status.invalid_argument("invalid IPv6 prefix ${p.prefix}"),
+        },
+        .Other(_) => fail grpc.Status.internal("unexpected family"),
+    }
+    let kind: GrpcLookupKind = match p.r#type {
+        .Unspecified | .Exact => if bare { .Longest } else { .Exact },
+        .Longer => .Longer,
+        .Shorter => .Shorter,
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown prefix lookup type $v"),
+    }
+    GrpcLookup { nlri, kind }
+}
+
+/// Filters of the other families, as in GoBGP: a CIDR prefix with an optional route distinguisher
+/// for VPN routes, the name of a route type for EVPN, nothing for the rest.
+fn grpc_family_lookup_from_api(p: api.TableLookupPrefix, f: u8) -> GrpcLookup fails { grpc.Status } {
+    let none: GrpcNlri = .V4(Prefix { addr: 0u32, len: 0u8 })
+    if f == FAM_EVPN {
+        if !p.rd.is_empty() { fail grpc.Status.invalid_argument("prefixes.rd is only for the VPN families") }
+        let evpn_type: u8 = if p.prefix == "a-d" {
+            EVPN_ETHERNET_AD
+        } else if p.prefix == "macadv" {
+            EVPN_MAC_IP
+        } else if p.prefix == "multicast" {
+            EVPN_MULTICAST
+        } else if p.prefix == "esi" {
+            EVPN_ETHERNET_SEGMENT
+        } else if p.prefix == "prefix" {
+            EVPN_IP_PREFIX
+        } else {
+            fail grpc.Status.invalid_argument("EVPN routes are filtered by route type: a-d, macadv, multicast, esi or prefix")
+        }
+        return GrpcLookup { nlri: none, kind: .Exact, evpn_type }
+    }
+    if !family_is_vpn(f) {
+        fail grpc.Status.invalid_argument("prefixes is not supported for the ${family_name(f)} family")
+    }
+    let rd: Option<u64> = .None
+    if !p.rd.is_empty() {
+        match (try parse_rd(p.rd)) {
+            .Ok(v) => rd = .Some(v.raw),
+            .Err(_) => fail grpc.Status.invalid_argument("invalid route distinguisher ${p.rd}"),
+        }
+    }
+    if !p.prefix.contains("/") {
+        fail grpc.Status.invalid_argument("prefixes.prefix must be a prefix with a length, such as 10.0.0.0/8")
+    }
+    let l: GrpcLookup = grpc_lookup_from_api(api.TableLookupPrefix { prefix: p.prefix.clone(), r#type: p.r#type }, if f == FAM_VPNV4 { .V4 } else { .V6 })?
+    l.rd = rd
+    l
+}
+
+/// Whether a table key of an EVPN or VPN family passes a filter.
+fn grpc_family_key_matches(k: Vec<u8>, l: GrpcLookup) -> bool {
+    if k[0u64] == FAM_EVPN {
+        return k[1u64] == l.evpn_type
+    }
+    // Family, route distinguisher (8), prefix length, prefix.
+    let raw: [u8] = k.view_of()
+    if l.rd is .Some(rd) && read_uint_be(raw[1u64..9u64]) != rd {
+        return false
+    }
+    let len: u8 = raw[9u64]
+    let addr: Vec<u8> = raw[10u64..k.len()].to_vec()
+    match l.nlri {
+        .V4(want) => {
+            while addr.len() < 4u64 { addr.push(0u8) }
+            let p: Prefix = Prefix { addr: read_uint_be(addr.view_of()).to_u32(), len }
+            match l.kind {
+                .Longer => v4_contains(want, p),
+                .Shorter => v4_contains(p, want),
+                _ => p == want,
+            }
+        },
+        .V6(want) => {
+            while addr.len() < 16u64 { addr.push(0u8) }
+            let .Ok(a) = (try Ipv6Addr.from_bytes(addr.view_of())) else { return false }
+            let p: Ipv6Prefix = Ipv6Prefix { addr: a, len }
+            match l.kind {
+                .Longer => v6_contains(want, p),
+                .Shorter => v6_contains(p, want),
+                _ => p == want,
+            }
+        },
+        .Other(_) => false,
+    }
+}
+
+fn v4_contains(outer: Prefix, inner: Prefix) -> bool {
+    outer.len <= inner.len && mask_ipv4(inner.addr, outer.len) == outer.addr
+}
+
+fn v6_contains(outer: Ipv6Prefix, inner: Ipv6Prefix) -> bool {
+    outer.len <= inner.len && mask_ipv6(inner.addr, outer.len) == outer.addr
+}
+
+/// Start a listing: copy the keys under the lock, then sort and filter them outside it.
+pub fn grpc_open_paths(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, table: GrpcTable, family: GrpcFamily, lookups: Vec<GrpcLookup>) -> PathCursor {
+    if family is .Other(f) {
+        let keys: Vec<Vec<u8>> = grpc_sort_family_keys(std.sync.Shared.with_mutex(store, { d => d.grpc_family_keys(table, f) }), f)
+        if lookups.is_empty() {
+            return PathCursor { table, keys_fam: keys }
+        }
+        let kept: Vec<Vec<u8>> = []
+        for k in keys {
+            for l in lookups {
+                if grpc_family_key_matches(k, l) {
+                    kept.push(k.clone())
+                    break
+                }
+            }
+        }
+        return PathCursor { table, keys_fam: kept }
+    }
+    let (k4, k6): (Vec<u64>, Vec<Ipv6Prefix>) = std.sync.Shared.with_mutex(store, { d => d.grpc_keys(table, family) })
+    std.Vec.sort<u64>(mut k4)
+    std.Vec.dedup<u64>(mut k4)
+    std.Vec.sort_by<Ipv6Prefix>(mut k6, { a, b => grpc_compare_v6(a, b) })
+    std.Vec.dedup<Ipv6Prefix>(mut k6)
+    if lookups.is_empty() {
+        return PathCursor { table, keys_v4: k4, keys_v6: k6 }
+    }
+    let longest: Vec<Option<u8>> = []
+    for l in lookups {
+        let best: Option<u8> = .None
+        if l.kind is .Longest {
+            if l.nlri is .V4(want) {
+                for k in k4 {
+                    let p: Prefix = key_to_v4_prefix(k)
+                    if v4_contains(p, want) && (best is .None || p.len > (best ?? 0u8)) {
+                        best = .Some(p.len)
+                    }
+                }
+            } else if l.nlri is .V6(want) {
+                for p in k6 {
+                    if v6_contains(p, want) && (best is .None || p.len > (best ?? 0u8)) {
+                        best = .Some(p.len)
+                    }
+                }
+            }
+        }
+        longest.push(best)
+    }
+    let out4: Vec<u64> = []
+    for k in k4 {
+        let p: Prefix = key_to_v4_prefix(k)
+        for i in 0u64..lookups.len() {
+            if lookups[i].nlri is .V4(want) {
+                let hit: bool = match lookups[i].kind {
+                    .Exact => p == want,
+                    .Longer => v4_contains(want, p),
+                    .Shorter => v4_contains(p, want),
+                    .Longest => v4_contains(p, want) && longest[i] == .Some(p.len),
+                }
+                if hit {
+                    out4.push(k)
+                    break
+                }
+            }
+        }
+    }
+    let out6: Vec<Ipv6Prefix> = []
+    for p in k6 {
+        for i in 0u64..lookups.len() {
+            if lookups[i].nlri is .V6(want) {
+                let hit: bool = match lookups[i].kind {
+                    .Exact => p == want,
+                    .Longer => v6_contains(want, p),
+                    .Shorter => v6_contains(p, want),
+                    .Longest => v6_contains(p, want) && longest[i] == .Some(p.len),
+                }
+                if hit {
+                    out6.push(p)
+                    break
+                }
+            }
+        }
+    }
+    PathCursor { table, keys_v4: out4, keys_v6: out6 }
+}
+
+fn grpc_wire_routes(nlri: GrpcNlri, upds: Vec<UpdateMessage>, add_path: bool) -> Vec<GrpcRoute> {
+    let out: Vec<GrpcRoute> = Vec.with_capacity<GrpcRoute>(upds.len())
+    let pid: u32 = 0u32
+    for u in upds {
+        pid += 1u32
+        out.push(GrpcRoute {
+            nlri: nlri.clone(),
+            attrs: grpc_attrs_from_wire(u.attrs),
+            is_local: true,
+            path_id: if add_path { pid } else { 0u32 },
+        })
+    }
+    out
+}
+
+/// Stored or advertised routes of one prefix. `best` is set only for the global table, as in GoBGP.
+fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool, nlri: GrpcNlri, export: Option<CompiledPolicyChain>) -> Vec<GrpcRoute> {
+    let have_roas: bool = !d.roas.is_empty()
+    let out: Vec<GrpcRoute> = []
+    match (table, nlri) {
+        (.Global, .V4(p)) => {
+            if d.rib.entries.get_view(p.to_key()) is .Some(ps) {
+                for i in 0u64..ps.len() {
+                    if i == 0u64 || !best_only {
+                        out.push(grpc_route_from_v4(ps[i], i == 0u64, have_roas))
+                    }
+                }
+            }
+        },
+        (.Global, .V6(p)) => {
+            if d.rib.v6_entries.get_view(p) is .Some(ps) {
+                for i in 0u64..ps.len() {
+                    if i == 0u64 || !best_only {
+                        out.push(grpc_route_from_v6(ps[i], i == 0u64, have_roas))
+                    }
+                }
+            }
+        },
+        (.AdjIn(ip), .V4(p)) => {
+            if d.rib.entries.get_view(p.to_key()) is .Some(ps) {
+                for i in 0u64..ps.len() {
+                    if ps[i].peer_ip == ip {
+                        out.push(grpc_route_from_v4(ps[i], false, have_roas))
+                    }
+                }
+            }
+        },
+        (.AdjIn(ip), .V6(p)) => {
+            if d.rib.v6_entries.get_view(p) is .Some(ps) {
+                for i in 0u64..ps.len() {
+                    if ps[i].peer_ip == ip {
+                        out.push(grpc_route_from_v6(ps[i], false, have_roas))
+                    }
+                }
+            }
+        },
+        (.AdjOut(ip), .V4(p)) => {
+            if d.find_peer_index(ip) is .Some(i) {
+                let ibgp: bool = d.peers[i].fsm.is_ibgp()
+                let rr: bool = d.peers[i].config.rr_client
+                let rid: u32 = d.local.router_id
+                if d.peers[i].fsm.add_path_send_v4 {
+                    let upds: Vec<UpdateMessage> = build_addpath_updates_for_peer(d.local.local_as, d.session_self_v4(i), rid, ip, ibgp, rr, d.rib.paths_for_prefix(p), d.peers[i].config.add_path_max_paths, export)
+                    return grpc_wire_routes(nlri, upds, true)
+                }
+                if d.rib.best_path(p) is .Some(best) {
+                    if build_update_for_peer_policy(d.local.local_as, d.session_self_v4(i), rid, ip, ibgp, rr, best, export) is .Some(u) {
+                        return grpc_wire_routes(nlri, [u.clone()], false)
+                    }
+                }
+            }
+        },
+        (.AdjOut(ip), .V6(p)) => {
+            if d.find_peer_index(ip) is .Some(i) {
+                let ibgp: bool = d.peers[i].fsm.is_ibgp()
+                let rr: bool = d.peers[i].config.rr_client
+                let rid: u32 = d.local.router_id
+                if d.peers[i].fsm.add_path_send_v6 {
+                    let upds: Vec<UpdateMessage> = build_v6_addpath_updates_for_session(d.local.local_as, d.session_self_v6(i), rid, ip, ibgp, rr, d.rib.v6_paths_for_prefix(p), d.peers[i].config.add_path_max_paths, export)
+                    return grpc_wire_routes(nlri, upds, true)
+                }
+                if d.rib.best_v6_path(p) is .Some(best) {
+                    if build_v6_update_for_session(d.local.local_as, d.session_self_v6(i), rid, ip, ibgp, rr, best, export) is .Some(u) {
+                        return grpc_wire_routes(nlri, [u.clone()], false)
+                    }
+                }
+            }
+        },
+        (.AdjOut(ip), .Other(n)) => {
+            let key: Vec<u8> = n.table_key()
+            if d.find_peer_index(ip) is .Some(i) && d.peers[i].adj_rib_out_fam.contains(key) && d.fam_rib.best_by_key(key) is .Some(best) {
+                if build_family_update(d.family_export_ctx(i), best, export) is .Some(u) {
+                    return grpc_wire_routes(.Other(best.nlri.clone()), [u.clone()], false)
+                }
+            }
+        },
+        (_, .Other(n)) => {
+            if d.fam_rib.entries.get_view(n.table_key()) is .Some(ps) {
+                for i in 0u64..ps.len() {
+                    let first: bool = i == 0u64
+                    let keep: bool = match table {
+                        .AdjIn(ip) => ps[i].peer_ip == ip,
+                        _ => !best_only || (first && !ps[i].infeasible),
+                    }
+                    if keep {
+                        out.push(grpc_route_from_family(ps[i], first && table is .Global))
+                    }
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Routes of the next prefixes of a listing, one entry per prefix that still has any.
+pub fn grpc_next_routes(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut c: PathCursor, now_ms: u64, wall_s: i64) -> (Vec<Vec<GrpcRoute>>, GrpcRouteCtx) {
+    let want: Vec<GrpcNlri> = []
+    let v6_at: u64 = c.keys_v4.len()
+    let fam_at: u64 = v6_at + c.keys_v6.len()
+    let total: u64 = fam_at + c.keys_fam.len()
+    while c.at < total && want.len() < GRPC_PATH_CHUNK {
+        if c.at < v6_at {
+            want.push(.V4(key_to_v4_prefix(c.keys_v4[c.at])))
+        } else if c.at < fam_at {
+            want.push(.V6(c.keys_v6[c.at - v6_at]))
+        } else {
+            want.push(.Other(grpc_bare_nlri(c.keys_fam[c.at - fam_at])))
+        }
+        c.at += 1u64
+    }
+    let table: GrpcTable = c.table
+    let best_only: bool = c.best_only
+    let binary: GrpcBinary = c.binary
+    std.sync.Shared.with_mutex(store, { d =>
+        let export: Option<CompiledPolicyChain> = .None
+        if table is .AdjOut(ip) && d.find_peer_index(ip) is .Some(i) {
+            export = d.compile_peer_export(i)
+        }
+        let out: Vec<Vec<GrpcRoute>> = Vec.with_capacity<Vec<GrpcRoute>>(want.len())
+        for n in want {
+            let routes: Vec<GrpcRoute> = d.grpc_routes_at(table, best_only, n, export)
+            if !routes.is_empty() {
+                out.push(routes)
+            }
+        }
+        let ctx: GrpcRouteCtx = d.grpc_route_ctx(now_ms, wall_s)
+        ctx.binary = binary
+        (out, ctx)
+    })
+}
+
+/// Decode a `ListPath` request and start the listing.
+pub fn grpc_list_path(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListPathRequest) -> PathCursor fails { grpc.Status } {
+    if req.unknown.len() != 0u64 {
+        fail grpc.Status.invalid_argument("the request has a field unknown to this API version")
+    }
+    if req.enable_filtered {
+        fail grpc.Status.unimplemented("enable_filtered is not supported: routes rejected by import policy are not stored")
+    }
+    if req.sort_type is .Unknown(v) {
+        fail grpc.Status.invalid_argument("unknown sort_type $v")
+    }
+    if req.prefixes.len() > GRPC_MAX_LOOKUP_PREFIXES {
+        fail grpc.Status.invalid_argument("at most $GRPC_MAX_LOOKUP_PREFIXES prefixes can be looked up at once")
+    }
+    let family: GrpcFamily = grpc_family_from_api(req.family)?
+    let table: GrpcTable = grpc_table_from_api(store, req.table_type, req.name)?
+    let lookups: Vec<GrpcLookup> = Vec.with_capacity<GrpcLookup>(req.prefixes.len())
+    for p in req.prefixes {
+        lookups.push(grpc_lookup_from_api(p, family)?)
+    }
+    let c: PathCursor = grpc_open_paths(store, table, family, lookups)
+    c.binary = GrpcBinary { nlri: req.enable_nlri_binary, attrs: req.enable_attribute_binary, only: req.enable_only_binary }
+    c
+}
+
+/// Resolve a table selector; `name` is the neighbor address for the per-peer tables.
+pub fn grpc_table_from_api(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, table: api.TableType, name: str) -> GrpcTable fails { grpc.Status } {
+    match table {
+        .Global => GrpcTable.Global,
+        // Without a name this is the global table, as in GoBGP. Only route-server clients have their own.
+        .Local => {
+            if !name.is_empty() {
+                fail grpc.Status.failed_precondition("neighbor \"$name\" has no local table; only route-server clients have one, and they are not supported")
+            }
+            GrpcTable.Global
+        },
+        .AdjIn | .AdjOut => {
+            let key: Option<u32> = std.sync.Shared.with_mutex(store, { d => d.parse_peer_key(name) })
+            let .Some(ip) = key else {
+                fail grpc.Status.not_found("neighbor \"$name\" not found")
+            }
+            if table is .AdjIn { GrpcTable.AdjIn(ip) } else { GrpcTable.AdjOut(ip) }
+        },
+        .Vrf => fail grpc.Status.unimplemented("VRFs are not supported"),
+        .Unspecified => fail grpc.Status.invalid_argument("table_type is required"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown table_type $v"),
+    }
+}
+
+/// Encode one `ListPath` answer.
+pub fn grpc_encode_destination(routes: Vec<GrpcRoute>, ctx: GrpcRouteCtx) -> Vec<u8> {
+    let paths: Vec<api.Path> = Vec.with_capacity<api.Path>(routes.len())
+    for r in routes {
+        paths.push(grpc_route_to_api(r, ctx))
+    }
+    api.ListPathResponse.encode(api.ListPathResponse {
+        destination: .Some(api.Destination { prefix: routes[0u64].nlri.to_text(), paths }),
+    })
+}
+
+/// Answer `GetTable`.
+pub fn grpc_get_table(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.GetTableRequest) -> api.GetTableResponse fails { grpc.Status } {
+    if req.unknown.len() != 0u64 {
+        fail grpc.Status.invalid_argument("the request has a field unknown to this API version")
+    }
+    let family: GrpcFamily = grpc_family_from_api(req.family)?
+    let table: GrpcTable = grpc_table_from_api(store, req.table_type, req.name)?
+    std.sync.Shared.with_mutex(store, { d =>
+        let dests: u64 = 0u64
+        let paths: u64 = 0u64
+        match (table, family) {
+            (.Global, .V4) => {
+                dests = d.rib.prefix_count()
+                paths = d.rib.path_count()
+            },
+            (.Global, .V6) => {
+                dests = d.rib.v6_prefix_count()
+                paths = d.rib.v6_path_count()
+            },
+            (.AdjIn(ip), .V4) => d.rib.entries.for_each { _k, ps =>
+                let n: u64 = 0u64
+                for p in ps {
+                    if p.peer_ip == ip { n += 1u64 }
+                }
+                paths += n
+                if n > 0u64 { dests += 1u64 }
+            },
+            (.AdjIn(ip), .V6) => d.rib.v6_entries.for_each { _k, ps =>
+                let n: u64 = 0u64
+                for p in ps {
+                    if p.peer_ip == ip { n += 1u64 }
+                }
+                paths += n
+                if n > 0u64 { dests += 1u64 }
+            },
+            (.AdjOut(ip), .V4) => {
+                if d.find_peer_index(ip) is .Some(i) {
+                    dests = d.peers[i].adj_rib_out_v4.len()
+                    d.peers[i].adj_rib_out_v4.for_each { _k, ids =>
+                        paths += ids.len()
+                    }
+                }
+            },
+            (.AdjOut(ip), .V6) => {
+                if d.find_peer_index(ip) is .Some(i) {
+                    dests = d.peers[i].adj_rib_out_v6.len()
+                    d.peers[i].adj_rib_out_v6.for_each { _k, ids =>
+                        paths += ids.len()
+                    }
+                }
+            },
+            (.Global, .Other(f)) => {
+                let (routes, all): (u64, u64) = d.fam_rib.family_counts(f)
+                dests = routes
+                paths = all
+            },
+            (_, .Other(f)) => {
+                dests = d.grpc_family_keys(table, f).len()
+                paths = dests
+            },
+        }
+        api.GetTableResponse {
+            num_destination: dests,
+            num_path: paths,
+            num_accepted: if table is .Global { 0u64 } else { paths },
+        }
+    })
+}

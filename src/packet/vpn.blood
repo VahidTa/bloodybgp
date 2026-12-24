@@ -1,0 +1,95 @@
+/// L3VPN NLRI for VPNv4 and VPNv6 unicast, SAFI 128 (RFC 4364, RFC 4659, RFC 8277).
+namespace bloodybgp
+
+/// Decoded VPN route: label, route distinguisher, and customer prefix.
+@derive(Eq, Show)
+pub struct VpnNlri {
+    pub is_v6: bool,
+    /// Always one entry; see [[decode_vpn_nlri]].
+    pub labels: Vec<u32>,
+    pub rd: RouteDistinguisher,
+    /// Masked prefix octets, only as many as `len` needs.
+    pub prefix: Vec<u8>,
+    pub len: u8,
+}
+
+/// Build a VPN route from text parts, with exactly one 20-bit label.
+pub fn VpnNlri.new(rd: RouteDistinguisher, prefix: str, labels: Vec<u32>) -> VpnNlri fails { std.Malformed } {
+    let (octets, len, is_v6): (Vec<u8>, u8, bool) = parse_prefix_octets(prefix)?
+    if labels.len() != 1u64 || labels[0u64] > 0xfffffu32 {
+        fail std.Malformed { at: 0u64 }
+    }
+    VpnNlri { is_v6, labels: labels.clone(), rd, prefix: octets, len }
+}
+
+pub fn VpnNlri.family(v: VpnNlri) -> u8 {
+    if v.is_v6 { FAM_VPNV6 } else { FAM_VPNV4 }
+}
+
+pub fn VpnNlri.prefix_text(v: VpnNlri) -> str {
+    "${format_addr_octets(v.is_v6, v.prefix.view_of())}/${v.len}"
+}
+
+/// `RD:prefix`, for example `65000:1:10.0.0.0/24`.
+pub fn VpnNlri.to_text(v: VpnNlri) -> str {
+    "${v.rd.to_text()}:${v.prefix_text()}"
+}
+
+fn vpn_route_key(rd: u64, len: u8, prefix: [u8]) -> Vec<u8> {
+    let key: Vec<u8> = Vec.with_capacity<u8>(9u64 + prefix.len())
+    push_u64_bytes(rd, 8u64, mut key)
+    key.push(len)
+    for b in prefix {
+        key.push(b)
+    }
+    key
+}
+
+pub fn VpnNlri.to_nlri(v: VpnNlri) -> FamilyNlri {
+    let raw: Vec<u8> = []
+    raw.push((88u64 + v.len.to_u64()).to_u8())
+    push_u64_bytes((v.labels[0u64].to_u64() << 4u64) | 1u64, 3u64, mut raw)
+    push_u64_bytes(v.rd.raw, 8u64, mut raw)
+    for b in v.prefix {
+        raw.push(b)
+    }
+    FamilyNlri { family: v.family(), key: vpn_route_key(v.rd.raw, v.len, v.prefix.view_of()), raw }
+}
+
+pub fn VpnNlri.from_nlri(n: FamilyNlri) -> VpnNlri fails { std.Malformed } {
+    if !family_is_vpn(n.family) || n.key.len() < 9u64 || n.raw.len() != n.key.len() + 3u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    VpnNlri {
+        is_v6: n.family == FAM_VPNV6,
+        labels: [(read_uint_be(n.raw.view_of()[1u64..4u64]) >> 4u64).to_u32()],
+        rd: RouteDistinguisher { raw: read_uint_be(n.key.view_of()[0u64..8u64]) },
+        prefix: n.key.view_of()[9u64..n.key.len()].to_vec(),
+        len: n.key[8u64],
+    }
+}
+
+/// One VPN route: a 3-octet label field, RD, prefix. We never negotiate the Multiple Labels
+/// Capability, so there is exactly one label whatever its bottom-of-stack bit says (RFC 8277 §2.2).
+/// The stored form has that bit set and the reserved bits clear, ready to be sent. A withdrawal has
+/// the same layout, with a meaningless label (§2.4).
+fn decode_vpn_nlri(family: u8, mut r: std.bytes.Reader) -> FamilyNlri fails { DecodeError } {
+    let .Some(total) = r.u8() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    let bits: u64 = total.to_u64()
+    let .Some(body) = r.take(prefix_octets(bits)) else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    let max: u64 = if family == FAM_VPNV6 { 128u64 } else { 32u64 }
+    if bits < 88u64 || bits > 88u64 + max {
+        fail DecodeError.BadUpdate { subcode: 10u8 }
+    }
+    let plen: u64 = bits - 88u64
+    let rd: u64 = read_uint_be(body[3u64..11u64])
+    let prefix: Vec<u8> = mask_octets(body[11u64..body.len()], plen)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(body.len() + 1u64)
+    raw.push(total)
+    raw.push(body[0u64])
+    raw.push(body[1u64])
+    raw.push((body[2u64] & 0xf0u8) | 1u8)
+    push_all(body[3u64..11u64], mut raw)
+    push_all(prefix.view_of(), mut raw)
+    FamilyNlri { family, key: vpn_route_key(rd, plen.to_u8(), prefix.view_of()), raw }
+}

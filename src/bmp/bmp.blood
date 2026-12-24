@@ -10,13 +10,14 @@ pub const BMP_TYPE_INITIATION: u8 = 4u8;
 pub const BMP_TYPE_TERMINATION: u8 = 5u8;
 
 pub const BMP_PEER_FLAG_POST_POLICY: u8 = 0x40u8;
+pub const BMP_PEER_FLAG_IPV6: u8 = 0x80u8;
 
 pub const BMP_PEER_DOWN_LOCAL_NOTIF: u8 = 1u8;
 pub const BMP_PEER_DOWN_REMOTE_NOTIF: u8 = 3u8;
 pub const BMP_PEER_DOWN_REMOTE_CLOSE: u8 = 4u8;
 
 pub const BMP_DEFAULT_PORT: u16 = 11019u16;
-pub const BMP_MAX_OUTBOX: u64 = 4096u64;
+pub const BMP_MAX_OUTBOX: u64 = 65536u64;
 
 /// Per-peer metadata encoded into the 42-byte BMP Per-Peer Header (RFC 7854 §4.2).
 @derive(Copy, Eq, Show)
@@ -24,6 +25,10 @@ pub struct BmpPeerMeta {
     pub peer_ip: u32,
     pub peer_as: u32,
     pub peer_bgp_id: u32,
+    /// Set for an IPv6 neighbor, whose `peer_ip` is only an internal key.
+    pub peer_ip_v6: Option<Ipv6Addr> = .None,
+    /// Our address on an IPv6 session (Peer Up).
+    pub local_ip_v6: Option<Ipv6Addr> = .None,
 }
 
 /// JSON request body for `POST /bmp`.
@@ -31,6 +36,8 @@ pub struct BmpPeerMeta {
 pub struct AddBmpRequest {
     pub address: str,
     pub port: u16 = 11019u16,
+    /// Routes to send: `pre` or `post` import policy, or `both`.
+    pub policy: str = "both",
 }
 
 /// Live status of one configured BMP collector.
@@ -38,10 +45,20 @@ pub struct AddBmpRequest {
 pub struct BmpCollectorStatus {
     pub address: str,
     pub port: u16,
+    pub policy: str = "both",
     pub connected: bool = false,
     pub messages_sent: u64 = 0u64,
     pub queued: u64 = 0u64,
     pub last_error: str = "",
+}
+
+/// Whether a station with this monitoring policy gets routes from before (after) the import policy.
+pub fn bmp_wants(policy: str, post: bool) -> bool {
+    policy == "both" || policy == (if post { "post" } else { "pre" })
+}
+
+pub fn bmp_policy_error(policy: str) -> Option<str> {
+    if bmp_wants(policy, true) || bmp_wants(policy, false) { .None } else { .Some("BMP policy must be pre, post or both") }
 }
 
 /// Runtime state of a configured BMP collector.
@@ -50,10 +67,16 @@ pub struct BmpCollectorEntry {
     pub ip: u32,
     pub address: str,
     pub port: u16,
+    pub policy: str = "both",
     pub connected: bool = false,
     pub messages_sent: u64 = 0u64,
     pub outbox: Vec<Vec<u8>> = [],
+    /// Frames were lost, so the station needs a new snapshot.
+    pub overflowed: bool = false,
     pub last_error: str = "",
+    /// When to try to connect again, and the wait after the next failure.
+    pub next_connect_ms: u64 = 0u64,
+    pub retry_ms: u64 = 0u64,
 }
 
 fn push_bmp_common_header(msg_type: u8, payload_len: u64, mut out: std.bytes.Bytes) {
@@ -78,9 +101,12 @@ fn push_bmp_ipv4_as_v6(ip: u32, mut out: std.bytes.Bytes) {
 /// Append the 42-byte RFC 7854 §4.2 Per-Peer Header (Global Instance Peer, IPv4).
 fn push_bmp_per_peer_header(peer: BmpPeerMeta, post_policy: bool, ts_ms: u64, mut out: std.bytes.Bytes) {
     out.push_byte(0u8) // Peer Type: Global Instance Peer
-    out.push_byte(if post_policy { BMP_PEER_FLAG_POST_POLICY } else { 0u8 })
+    out.push_byte((if post_policy { BMP_PEER_FLAG_POST_POLICY } else { 0u8 }) | (if peer.peer_ip_v6 is .Some(_) { BMP_PEER_FLAG_IPV6 } else { 0u8 }))
     out.push_u64_be(0u64) // Peer Distinguisher
-    push_bmp_ipv4_as_v6(peer.peer_ip, mut out)
+    match peer.peer_ip_v6 {
+        .Some(ip6) => ip6.push_bytes(mut out),
+        .None => push_bmp_ipv4_as_v6(peer.peer_ip, mut out),
+    }
     out.push_u32_be(peer.peer_as)
     out.push_u32_be(peer.peer_bgp_id)
     out.push_u32_be((ts_ms / 1000u64).to_u32())
@@ -119,7 +145,10 @@ pub fn encode_bmp_peer_up(
 ) {
     let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
     push_bmp_per_peer_header(peer, false, ts_ms, mut payload)
-    push_bmp_ipv4_as_v6(local_ip, mut payload)
+    match peer.local_ip_v6 {
+        .Some(ip6) => ip6.push_bytes(mut payload),
+        .None => push_bmp_ipv4_as_v6(local_ip, mut payload),
+    }
     payload.push_u16_be(local_port)
     payload.push_u16_be(remote_port)
     encode_message(.Open(sent_open.clone()), true, mut payload)

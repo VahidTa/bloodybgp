@@ -40,7 +40,8 @@ pub fn parse_rpki_state(s: str) -> RpkiState fails { std.Malformed } {
 
 /// ROA learned from static configuration.
 pub const ROA_SOURCE_STATIC: u8 = 0u8;
-/// ROA learned from an RPKI-to-Router (RFC 8210) cache.
+/// ROA learned from an RPKI-to-Router (RFC 8210) cache. Each cache has its own number, from this one
+/// up; every source other than `ROA_SOURCE_STATIC` is a cache.
 pub const ROA_SOURCE_RTR: u8 = 1u8;
 
 /// IPv4 Validated ROA Payload (VRP).
@@ -316,7 +317,7 @@ pub fn roa_v4_to_dto(r: RoaV4) -> RoaDto {
         prefix: r.prefix.to_cidr(),
         max_len: .Some(r.max_len),
         asn: r.asn,
-        source: if r.source == ROA_SOURCE_RTR { "rtr" } else { "static" },
+        source: if r.source == ROA_SOURCE_STATIC { "static" } else { "rtr" },
     }
 }
 
@@ -325,7 +326,7 @@ pub fn roa_v6_to_dto(r: RoaV6) -> RoaDto {
         prefix: r.prefix.to_cidr(),
         max_len: .Some(r.max_len),
         asn: r.asn,
-        source: if r.source == ROA_SOURCE_RTR { "rtr" } else { "static" },
+        source: if r.source == ROA_SOURCE_STATIC { "static" } else { "rtr" },
     }
 }
 

@@ -1,0 +1,1040 @@
+/// Conversion between GoBGP API messages and the routes of the non-unicast families: L3VPN, EVPN,
+/// flowspec and BGP-LS.
+///
+/// The API's typed NLRI cannot express everything the wire can, for example a BGP-LS descriptor the
+/// API does not know. [[grpc_family_nlri_to_api]] checks this by converting back, and callers then
+/// add the wire bytes in `nlri_binary`, which `AddPath` and `DeletePath` accept too.
+namespace bloodybgp
+
+fn grpc_bad(text: str) -> grpc.Status {
+    grpc.Status.invalid_argument(text)
+}
+
+// Shared parts ---------------------------------------------------------------------------------
+
+fn grpc_rd_from_api(o: Option<api.RouteDistinguisher>) -> RouteDistinguisher fails { grpc.Status } {
+    if o is .Some(outer) {
+        grpc_no_unknown(outer.unknown.len(), "rd")?
+        if outer.rd is .Some(rd) {
+            return match rd {
+                .TwoOctetAsn(x) => RouteDistinguisher.from_as2(grpc_u16(x.admin, "rd.admin")?, x.assigned),
+                .IpAddress(x) => RouteDistinguisher.from_ipv4(grpc_ip4(x.admin, "rd.admin")?, grpc_u16(x.assigned, "rd.assigned")?),
+                .FourOctetAsn(x) => RouteDistinguisher.from_as4(x.admin, grpc_u16(x.assigned, "rd.assigned")?),
+            }
+        }
+    }
+    fail grpc_bad("rd is required")
+}
+
+/// `.None` for a route distinguisher type the API has no message for.
+fn grpc_rd_to_api(rd: RouteDistinguisher) -> Option<api.RouteDistinguisher> {
+    let low: u64 = rd.raw & 0xffff_ffff_ffffu64
+    let kind: api.RouteDistinguisher_Rd = match rd.raw >> 48u64 {
+        0u64 => .TwoOctetAsn(api.RouteDistinguisherTwoOctetASN { admin: (low >> 32u64).to_u32(), assigned: (low & 0xffff_ffffu64).to_u32() }),
+        1u64 => .IpAddress(api.RouteDistinguisherIPAddress { admin: format_ipv4((low >> 16u64).to_u32()), assigned: (low & 0xffffu64).to_u32() }),
+        2u64 => .FourOctetAsn(api.RouteDistinguisherFourOctetASN { admin: (low >> 16u64).to_u32(), assigned: (low & 0xffffu64).to_u32() }),
+        _ => return .None,
+    }
+    .Some(api.RouteDistinguisher { rd: .Some(kind) })
+}
+
+fn grpc_octets(s: str, what: str) -> Vec<u8> fails { grpc.Status } {
+    match (try parse_ip_octets(s)) {
+        .Ok(b) => b,
+        .Err(_) => fail grpc_bad("$what: invalid IP address $s"),
+    }
+}
+
+fn grpc_mac(s: str, what: str) -> Vec<u8> fails { grpc.Status } {
+    match (try parse_colon_hex(s, 6u64)) {
+        .Ok(b) => b,
+        .Err(_) => fail grpc_bad("$what: invalid MAC address $s"),
+    }
+}
+
+/// An absent ESI means a single-homed site (all zero).
+fn grpc_esi_from_api(o: Option<api.EthernetSegmentIdentifier>) -> Vec<u8> fails { grpc.Status } {
+    let out: Vec<u8> = []
+    if o is .Some(e) {
+        grpc_no_unknown(e.unknown.len(), "esi")?
+        if e.r#type > 255u32 || (e.value.len() != 9u64 && !e.value.is_empty()) {
+            fail grpc_bad("esi needs a type of at most 255 and nine value bytes")
+        }
+        out.push(e.r#type.to_u8())
+        push_all(e.value.view_of(), mut out)
+    }
+    while out.len() < 10u64 { out.push(0u8) }
+    out
+}
+
+fn grpc_esi_to_api(esi: Vec<u8>) -> Option<api.EthernetSegmentIdentifier> {
+    .Some(api.EthernetSegmentIdentifier { r#type: esi[0u64].to_u32(), value: esi.view_of()[1u64..10u64].to_vec() })
+}
+
+// Extended communities ---------------------------------------------------------------------------
+
+fn grpc_ext(head: u64, low: u64) -> ExtCommunity {
+    ext_raw(head >> 8u64, head & 0xffu64, low)
+}
+
+/// Extended communities of the VPN, EVPN and flowspec families, and the opaque ones.
+fn grpc_family_ext_from_api(kind: api.ExtendedCommunity_Extcom) -> ExtCommunity fails { grpc.Status } {
+    match kind {
+        .Color(x) => grpc_ext(0x030bu64, x.color.to_u64()),
+        .LinkBandwidth(x) => grpc_ext(0x4004u64, (grpc_u16(x.asn, "link_bandwidth.asn")?.to_u64() << 32u64) | x.bandwidth.to_bits().to_u64()),
+        .Validation(x) => {
+            if x.state > 2u32 {
+                fail grpc_bad("validation.state must be 0 (valid), 1 (not found) or 2 (invalid)")
+            }
+            grpc_ext(0x4300u64, x.state.to_u64())
+        },
+        .FlowSpecRedirectToIpv4(x) =>
+            grpc_ext(0x010cu64, (grpc_ip4(x.address, "redirect-to-ip address")?.to_u64() << 16u64) | (if x.r#copy { 1u64 } else { 0u64 })),
+        .Etree(x) => {
+            if x.label > 0xff_ffffu32 {
+                fail grpc_bad("etree.label must fit in 24 bits")
+            }
+            grpc_ext(0x0605u64, (if x.is_leaf { 1u64 << 40u64 } else { 0u64 }) | x.label.to_u64())
+        },
+        .ArpNd(x) => {
+            let flags: u64 = (if x.is_router { 1u64 } else { 0u64 }) | (if x.is_override { 2u64 } else { 0u64 }) | (if x.is_proxy { 4u64 } else { 0u64 }) | (if x.is_immutable { 8u64 } else { 0u64 })
+            grpc_ext(0x0608u64, flags << 40u64)
+        },
+        .MulticastFlags(x) => grpc_ext(0x0609u64, ((if x.is_igmp_proxy { 1u64 } else { 0u64 }) | (if x.is_mld_proxy { 2u64 } else { 0u64 })) << 32u64),
+        .Encap(x) => grpc_ext(0x030cu64, grpc_u16(x.tunnel_type, "encap.tunnel_type")?.to_u64()),
+        .DefaultGateway(_) => grpc_ext(0x030du64, 0u64),
+        .Opaque(x) => {
+            if x.value.len() != 7u64 {
+                fail grpc_bad("an opaque extended community needs seven value bytes")
+            }
+            ExtCommunity { raw: ((if x.is_transitive { 0x03u64 } else { 0x43u64 }) << 56u64) | read_uint_be(x.value.view_of()) }
+        },
+        .EsiLabel(x) => {
+            if x.label > 0xff_ffffu32 {
+                fail grpc_bad("esi_label.label must fit in 24 bits")
+            }
+            grpc_ext(0x0601u64, (if x.is_single_active { 1u64 << 40u64 } else { 0u64 }) | x.label.to_u64())
+        },
+        .EsImport(x) => grpc_ext(0x0602u64, read_uint_be(grpc_mac(x.es_import, "es_import")?.view_of())),
+        .MacMobility(x) => grpc_ext(0x0600u64, (if x.is_sticky { 1u64 << 40u64 } else { 0u64 }) | x.sequence_num.to_u64()),
+        .RouterMac(x) => grpc_ext(0x0603u64, read_uint_be(grpc_mac(x.mac, "router_mac")?.view_of())),
+        .TrafficRate(x) => flow_rate_bytes(grpc_u16(x.asn, "traffic_rate.asn")?, x.rate),
+        .TrafficAction(x) => flow_traffic_action(x.sample, x.terminal),
+        .RedirectTwoOctetAsSpecific(x) =>
+            grpc_ext(0x8008u64, (grpc_u16(x.asn, "redirect asn")?.to_u64() << 32u64) | x.local_admin.to_u64()),
+        .RedirectIpv4AddressSpecific(x) =>
+            grpc_ext(0x8108u64, (grpc_ip4(x.address, "redirect address")?.to_u64() << 16u64) | grpc_u16(x.local_admin, "redirect local_admin")?.to_u64()),
+        .RedirectFourOctetAsSpecific(x) =>
+            grpc_ext(0x8208u64, (x.asn.to_u64() << 16u64) | grpc_u16(x.local_admin, "redirect local_admin")?.to_u64()),
+        .TrafficRemark(x) => {
+            if x.dscp > 63u32 {
+                fail grpc_bad("traffic_remark.dscp must be at most 63")
+            }
+            flow_traffic_marking(x.dscp.to_u8())
+        },
+        _ => fail grpc.Status.unimplemented("this extended community type is not supported; send its eight bytes as an unknown community"),
+    }
+}
+
+/// The typed form, or `.None` if there is none or it would lose bits.
+fn grpc_family_ext_to_api(c: ExtCommunity) -> Option<api.ExtendedCommunity_Extcom> {
+    let low: u64 = c.raw & 0xffff_ffff_ffffu64
+    let mac: Vec<u8> = []
+    push_u64_bytes(low, 6u64, mut mac)
+    let out: api.ExtendedCommunity_Extcom = match c.raw >> 48u64 {
+        0x030bu64 => .Color(api.ColorExtended { color: (low & 0xffff_ffffu64).to_u32() }),
+        0x4004u64 => .LinkBandwidth(api.LinkBandwidthExtended { asn: (low >> 32u64).to_u32(), bandwidth: std.f32.from_bits((low & 0xffff_ffffu64).to_u32()) }),
+        0x4300u64 => .Validation(api.ValidationExtended { state: (low & 0xffu64).to_u32() }),
+        0x010cu64 => .FlowSpecRedirectToIpv4(api.FlowSpecRedirectToIPv4Extended { address: format_ipv4((low >> 16u64).to_u32()), r#copy: low & 1u64 == 1u64 }),
+        0x0605u64 => .Etree(api.ETreeExtended { is_leaf: (low >> 40u64) == 1u64, label: (low & 0xff_ffffu64).to_u32() }),
+        0x0608u64 => {
+            let flags: u64 = low >> 40u64
+            .ArpNd(api.ArpNdExtended { is_router: flags & 1u64 != 0u64, is_override: flags & 2u64 != 0u64, is_proxy: flags & 4u64 != 0u64, is_immutable: flags & 8u64 != 0u64 })
+        },
+        0x0609u64 => .MulticastFlags(api.MulticastFlagsExtended { is_igmp_proxy: (low >> 32u64) & 1u64 != 0u64, is_mld_proxy: (low >> 32u64) & 2u64 != 0u64 }),
+        0x030cu64 => .Encap(api.EncapExtended { tunnel_type: (low & 0xffffu64).to_u32() }),
+        0x030du64 => .DefaultGateway(api.DefaultGatewayExtended {}),
+        0x0600u64 => .MacMobility(api.MacMobilityExtended { is_sticky: (low >> 40u64) == 1u64, sequence_num: (low & 0xffff_ffffu64).to_u32() }),
+        0x0601u64 => .EsiLabel(api.ESILabelExtended { is_single_active: (low >> 40u64) == 1u64, label: (low & 0xff_ffffu64).to_u32() }),
+        0x0602u64 => .EsImport(api.ESImportRouteTarget { es_import: format_colon_hex(mac.view_of()) }),
+        0x0603u64 => .RouterMac(api.RouterMacExtended { mac: format_colon_hex(mac.view_of()) }),
+        0x8006u64 => .TrafficRate(api.TrafficRateExtended { asn: (low >> 32u64).to_u32(), rate: std.f32.from_bits((low & 0xffff_ffffu64).to_u32()) }),
+        0x8007u64 => .TrafficAction(api.TrafficActionExtended { terminal: low & 1u64 == 1u64, sample: low & 2u64 == 2u64 }),
+        0x8008u64 => .RedirectTwoOctetAsSpecific(api.RedirectTwoOctetAsSpecificExtended { asn: (low >> 32u64).to_u32(), local_admin: (low & 0xffff_ffffu64).to_u32() }),
+        0x8108u64 => .RedirectIpv4AddressSpecific(api.RedirectIPv4AddressSpecificExtended { address: format_ipv4((low >> 16u64).to_u32()), local_admin: (low & 0xffffu64).to_u32() }),
+        0x8208u64 => .RedirectFourOctetAsSpecific(api.RedirectFourOctetAsSpecificExtended { asn: (low >> 16u64).to_u32(), local_admin: (low & 0xffffu64).to_u32() }),
+        0x8009u64 => .TrafficRemark(api.TrafficRemarkExtended { dscp: (low & 63u64).to_u32() }),
+        _ => return .None,
+    }
+    // Reserved bits that are set, and the like: keep the raw form.
+    if (try grpc_family_ext_from_api(out)) is .Ok(back) && back == c { .Some(out) } else { .None }
+}
+
+// NLRI from the API ------------------------------------------------------------------------------
+
+/// Decode the typed NLRI of a non-unicast family. An absent VPN or EVPN label reads as 0; see
+/// [[grpc_nlri_has_labels]].
+pub fn grpc_family_nlri_from_api(n: api.NLRI_Nlri, family: u8) -> FamilyNlri fails { grpc.Status } {
+    let out: FamilyNlri = match n {
+        .LabeledVpnIpPrefix(p) => {
+            grpc_no_unknown(p.unknown.len(), "labeled_vpn_ip_prefix")?
+            let rd: RouteDistinguisher = grpc_rd_from_api(p.rd)?
+            let labels: Vec<u32> = if p.labels.is_empty() { [0u32] } else { p.labels.clone() }
+            match (try VpnNlri.new(rd, "${p.prefix}/${p.prefix_len}", labels)) {
+                .Ok(v) => v.to_nlri(),
+                .Err(_) => fail grpc_bad("invalid VPN prefix ${p.prefix}/${p.prefix_len}, a label over 20 bits, or more than one label (RFC 8277: multiple labels are not negotiated)"),
+            }
+        },
+        .FlowSpec(f) => {
+            grpc_no_unknown(f.unknown.len(), "flow_spec")?
+            if !family_is_flowspec(family) {
+                fail grpc_bad("path.nlri is a flowspec rule, but the family is ${family_name(family)}")
+            }
+            grpc_flowspec_from_api(f.rules, family == FAM_FLOWSPEC6)?.to_nlri()
+        },
+        .LsAddrPrefix(l) => grpc_ls_from_api(l)?.to_nlri(),
+        .EvpnEthernetAd(_) | .EvpnMacadv(_) | .EvpnMulticast(_) | .EvpnEthernetSegment(_) | .EvpnIpPrefix(_) => {
+            let e: EvpnRoute = grpc_evpn_from_api(n)?
+            if !e.is_valid() {
+                fail grpc_bad("invalid EVPN route: check the addresses, and that each label fits in 24 bits")
+            }
+            e.to_nlri()
+        },
+        .Prefix(_) => fail grpc_bad("path.nlri is a unicast prefix, but the family is ${family_name(family)}"),
+        _ => fail grpc.Status.unimplemented("this NLRI type is not supported; path.nlri_binary takes the wire form of any ${family_name(family)} route"),
+    }
+    if out.family != family {
+        fail grpc_bad("path.nlri is a ${family_name(out.family)} route, but the family is ${family_name(family)}")
+    }
+    out
+}
+
+/// Whether a route that must carry labels names them, as `AddPath` requires.
+fn grpc_nlri_has_labels(n: api.NLRI_Nlri) -> bool {
+    match n {
+        .LabeledVpnIpPrefix(p) => !p.labels.is_empty(),
+        .EvpnMacadv(p) => !p.labels.is_empty(),
+        _ => true,
+    }
+}
+
+fn grpc_evpn_from_api(n: api.NLRI_Nlri) -> EvpnRoute fails { grpc.Status } {
+    match n {
+        .EvpnEthernetAd(r) => {
+            grpc_no_unknown(r.unknown.len(), "evpn_ethernet_ad")?
+            .EthernetAd { rd: grpc_rd_from_api(r.rd)?, esi: grpc_esi_from_api(r.esi)?, etag: r.ethernet_tag, label: r.label }
+        },
+        .EvpnMacadv(r) => {
+            grpc_no_unknown(r.unknown.len(), "evpn_macadv")?
+            if r.labels.len() > 2u64 {
+                fail grpc_bad("evpn_macadv has more than two labels")
+            }
+            .MacIp {
+                rd: grpc_rd_from_api(r.rd)?,
+                esi: grpc_esi_from_api(r.esi)?,
+                etag: r.ethernet_tag,
+                mac: grpc_mac(r.mac_address, "evpn_macadv.mac_address")?,
+                ip: if r.ip_address.is_empty() { [] } else { grpc_octets(r.ip_address, "evpn_macadv.ip_address")? },
+                label1: if r.labels.is_empty() { 0u32 } else { r.labels[0u64] },
+                label2: if r.labels.len() == 2u64 { .Some(r.labels[1u64]) } else { .None },
+            }
+        },
+        .EvpnMulticast(r) => {
+            grpc_no_unknown(r.unknown.len(), "evpn_multicast")?
+            .Multicast { rd: grpc_rd_from_api(r.rd)?, etag: r.ethernet_tag, ip: grpc_octets(r.ip_address, "evpn_multicast.ip_address")? }
+        },
+        .EvpnEthernetSegment(r) => {
+            grpc_no_unknown(r.unknown.len(), "evpn_ethernet_segment")?
+            .EthernetSegment { rd: grpc_rd_from_api(r.rd)?, esi: grpc_esi_from_api(r.esi)?, ip: grpc_octets(r.ip_address, "evpn_ethernet_segment.ip_address")? }
+        },
+        .EvpnIpPrefix(r) => {
+            grpc_no_unknown(r.unknown.len(), "evpn_ip_prefix")?
+            let pfx: Option<(Vec<u8>, u8, bool)> = try parse_prefix_octets("${r.ip_prefix}/${r.ip_prefix_len}")
+            let .Some((prefix, len, is_v6)) = pfx else {
+                fail grpc_bad("evpn_ip_prefix: invalid prefix ${r.ip_prefix}/${r.ip_prefix_len}")
+            }
+            let size: u64 = if is_v6 { 16u64 } else { 4u64 }
+            let gateway: Vec<u8> = []
+            if r.gw_address.is_empty() {
+                for _ in 0u64..size { gateway.push(0u8) }
+            } else {
+                gateway = grpc_octets(r.gw_address, "evpn_ip_prefix.gw_address")?
+            }
+            if gateway.len() != size {
+                fail grpc_bad("evpn_ip_prefix: the prefix and gw_address must use the same IP version")
+            }
+            let esi: Vec<u8> = grpc_esi_from_api(r.esi)?
+            if !octets_all_zero(esi.view_of()) && !octets_all_zero(gateway.view_of()) {
+                fail grpc_bad("evpn_ip_prefix: gw_address and esi exclude each other")
+            }
+            .IpPrefix { rd: grpc_rd_from_api(r.rd)?, esi, etag: r.ethernet_tag, prefix, len, gateway, label: r.label }
+        },
+        _ => fail grpc_bad("not an EVPN route"),
+    }
+}
+
+fn grpc_flowspec_from_api(rules: Vec<api.FlowSpecRule>, is_v6: bool) -> FlowspecNlri fails { grpc.Status } {
+    let components: Vec<FlowComponent> = []
+    let max: u8 = if is_v6 { FLOW_LABEL } else { FLOW_FRAGMENT }
+    for wrapped in rules {
+        grpc_no_unknown(wrapped.unknown.len(), "flow_spec.rules")?
+        let .Some(rule) = wrapped.rule else {
+            fail grpc_bad("flow_spec.rules has an empty rule")
+        }
+        match rule {
+            .IpPrefix(p) => {
+                grpc_no_unknown(p.unknown.len(), "flow_spec ip_prefix")?
+                if p.r#type != 1u32 && p.r#type != 2u32 {
+                    fail grpc_bad("a flow_spec ip_prefix must have type 1 (destination) or 2 (source)")
+                }
+                if p.prefix.contains(":") != is_v6 {
+                    fail grpc_bad("flow_spec prefix ${p.prefix} does not match the IP version of the family")
+                }
+                if p.offset != 0u32 && !is_v6 {
+                    fail grpc_bad("flow_spec offset is for IPv6 only")
+                }
+                let name: str = flow_component_name(p.r#type.to_u8())
+                let text: str = if p.offset == 0u32 { "${p.prefix}/${p.prefix_len}" } else { "${p.prefix}/${p.prefix_len}/${p.offset}" }
+                match (try parse_flow_component_text(is_v6, name, text)) {
+                    .Ok(c) => components.push(c),
+                    .Err(_) => fail grpc_bad("invalid flow_spec $name prefix $text"),
+                }
+            },
+            .Component(c) => {
+                grpc_no_unknown(c.unknown.len(), "flow_spec component")?
+                if c.r#type < 3u32 || c.r#type > max.to_u32() {
+                    fail grpc_bad("unknown flow_spec component type ${c.r#type}")
+                }
+                let ctype: u8 = c.r#type.to_u8()
+                if c.items.is_empty() {
+                    fail grpc_bad("flow_spec component ${flow_component_name(ctype)} has no items")
+                }
+                let ops: Vec<FlowOp> = []
+                for it in c.items {
+                    grpc_no_unknown(it.unknown.len(), "flow_spec item")?
+                    if it.op > 255u32 {
+                        fail grpc_bad("flow_spec operator ${it.op} does not fit in one byte")
+                    }
+                    let op: u8 = it.op.to_u8()
+                    // The length bits are a hint; a value never gets cut.
+                    let width: u64 = 1u64 << ((op >> 4u8) & 3u8).to_u64()
+                    while width < 8u64 && (it.value >> (width * 8u64)) != 0u64 { width *= 2u64 }
+                    if !flow_width_ok(ctype, width) {
+                        fail grpc_bad("flow_spec value ${it.value} is too large for ${flow_component_name(ctype)}")
+                    }
+                    ops.push(FlowOp { op, value: it.value, width: width.to_u8() })
+                }
+                components.push(.OpMatch { ctype, ops })
+            },
+            .Mac(_) => fail grpc.Status.unimplemented("flow_spec MAC rules are not supported (layer 2 flowspec)"),
+        }
+    }
+    components.sort_by { a, b => cmp_u64(a.ctype().to_u64(), b.ctype().to_u64()) }
+    let f: FlowspecNlri = FlowspecNlri { is_v6, components }
+    if !f.is_valid() {
+        fail grpc_bad("flow_spec needs at least one rule, at most one per component type, and must fit in $FLOWSPEC_MAX_LEN bytes")
+    }
+    f
+}
+
+/// Router id of a BGP-LS node as the `gobgp` tools write it: a dash before an IS-IS pseudonode
+/// number and `router:interface` for an OSPF pseudonode. Other lengths are `0x` and hex.
+fn grpc_igp_id_to_text(b: [u8]) -> str {
+    if b.len() == 7u64 {
+        "${format_igp_router_id(b[0u64..6u64])}-${std.enc.hex_str(b[6u64..7u64])}"
+    } else if b.len() == 8u64 {
+        "${format_addr_octets(false, b[0u64..4u64])}:${format_addr_octets(false, b[4u64..8u64])}"
+    } else {
+        format_igp_router_id(b)
+    }
+}
+
+fn grpc_igp_id_from_text(s: str) -> Vec<u8> fails { grpc.Status } {
+    let parts: Vec<str> = s.split(":")
+    if parts.len() == 2u64 {
+        let out: Vec<u8> = []
+        for p in parts { push_u64_bytes(grpc_ip4(p, "igp_router_id")?.to_u64(), 4u64, mut out) }
+        return out
+    }
+    match (try parse_igp_router_id(s.replace("-", "."))) {
+        .Ok(b) => b,
+        .Err(_) => fail grpc_bad("invalid igp_router_id $s"),
+    }
+}
+
+const GRPC_LS_BGP_ROUTER_ID: u16 = 516u16
+const GRPC_LS_MT_ID: u16 = 263u16
+const GRPC_LS_CONFED_MEMBER: u16 = 517u16
+
+/// The API cannot tell an absent number from 0. Zero means absent, except for the area of an OSPF
+/// node, where 0 is the backbone.
+fn grpc_ls_node_from_api(o: Option<api.LsNodeDescriptor>, typ: u16, protocol: u8, what: str) -> LsTlv fails { grpc.Status } {
+    let .Some(n) = o else {
+        fail grpc_bad("ls_addr_prefix: $what is required")
+    }
+    grpc_no_unknown(n.unknown.len(), what)?
+    let ospf: bool = protocol == 3u8 || protocol == 6u8
+    let id: Vec<u8> = if n.igp_router_id.is_empty() { [] } else { grpc_igp_id_from_text(n.igp_router_id)? }
+    if n.pseudonode != (id.len() == 7u64 || id.len() == 8u64) {
+        fail grpc_bad("$what: pseudonode does not match igp_router_id ${n.igp_router_id}")
+    }
+    let node: LsNodeDescriptor = LsNodeDescriptor {
+        asn: if n.asn == 0u32 { .None } else { .Some(n.asn) },
+        bgp_ls_id: if n.bgp_ls_id == 0u32 { .None } else { .Some(n.bgp_ls_id) },
+        area_id: if n.ospf_area_id == 0u32 && !ospf { .None } else { .Some(n.ospf_area_id) },
+        igp_router_id: id,
+    }
+    let t: LsTlv = node.to_tlv(typ)
+    if !n.bgp_router_id.is_empty() {
+        push_ls_tlv(ls_u32_tlv(GRPC_LS_BGP_ROUTER_ID, grpc_ip4(n.bgp_router_id, "bgp_router_id")?), mut t.value)
+    }
+    if n.bgp_confederation_member != 0u32 {
+        push_ls_tlv(ls_u32_tlv(GRPC_LS_CONFED_MEMBER, n.bgp_confederation_member), mut t.value)
+    }
+    t
+}
+
+fn grpc_ls_addr(s: str, v4: bool, typ: u16, what: str, mut out: Vec<LsTlv>) fails { grpc.Status } {
+    if s.is_empty() {
+        return
+    }
+    let value: Vec<u8> = grpc_octets(s, what)?
+    if (value.len() == 4u64) != v4 {
+        fail grpc_bad("$what: $s has the wrong IP version")
+    }
+    out.push(LsTlv { typ, value })
+}
+
+fn grpc_ls_prefixes(o: Option<api.LsPrefixDescriptor>, is_v6: bool, mut out: Vec<LsTlv>) fails { grpc.Status } {
+    let .Some(d) = o else {
+        fail grpc_bad("ls_addr_prefix: prefix_descriptor is required")
+    }
+    grpc_no_unknown(d.unknown.len(), "prefix_descriptor")?
+    if d.ip_reachability.is_empty() {
+        fail grpc_bad("ls_addr_prefix: ip_reachability is required")
+    }
+    for s in d.ip_reachability {
+        let pfx: Option<(Vec<u8>, u8, bool)> = try parse_prefix_octets(s)
+        let .Some((octets, len, v6)) = pfx else {
+            fail grpc_bad("ip_reachability: invalid prefix $s")
+        }
+        if v6 != is_v6 {
+            fail grpc_bad("ip_reachability: $s has the wrong IP version")
+        }
+        let value: Vec<u8> = [len]
+        push_all(octets.view_of(), mut value)
+        out.push(LsTlv { typ: LS_TLV_IP_REACHABILITY, value })
+    }
+    let kind: i32 = api.LsOspfRouteType.to_i32(d.ospf_route_type)
+    if kind != 0 {
+        if kind < 0 || kind > 255 {
+            fail grpc_bad("invalid ospf_route_type")
+        }
+        out.push(LsTlv { typ: LS_TLV_OSPF_ROUTE_TYPE, value: [kind.to_u8()] })
+    }
+}
+
+fn grpc_ls_from_api(l: api.LsAddrPrefix) -> LsNlri fails { grpc.Status } {
+    grpc_no_unknown(l.unknown.len(), "ls_addr_prefix")?
+    let proto_id: i32 = api.LsProtocolID.to_i32(l.protocol_id)
+    if proto_id < 1 || proto_id > 255 {
+        fail grpc_bad("ls_addr_prefix.protocol_id is required")
+    }
+    let protocol: u8 = proto_id.to_u8()
+    let inner: Option<api.LsAddrPrefix_LsNLRI_Nlri> = .None
+    if l.nlri is .Some(outer) {
+        grpc_no_unknown(outer.unknown.len(), "ls_addr_prefix.nlri")?
+        inner = outer.nlri.clone()
+    }
+    let .Some(body) = inner else {
+        fail grpc_bad("ls_addr_prefix.nlri is required")
+    }
+    let tlvs: Vec<LsTlv> = []
+    let kind: u16 = match body {
+        .Node(n) => {
+            grpc_no_unknown(n.unknown.len(), "ls node")?
+            tlvs.push(grpc_ls_node_from_api(n.local_node, LS_TLV_LOCAL_NODE, protocol, "local_node")?)
+            LS_NODE
+        },
+        .Link(n) => {
+            grpc_no_unknown(n.unknown.len(), "ls link")?
+            tlvs.push(grpc_ls_node_from_api(n.local_node, LS_TLV_LOCAL_NODE, protocol, "local_node")?)
+            tlvs.push(grpc_ls_node_from_api(n.remote_node, LS_TLV_REMOTE_NODE, protocol, "remote_node")?)
+            if n.link_descriptor is .Some(d) {
+                grpc_no_unknown(d.unknown.len(), "link_descriptor")?
+                if d.link_local_id is .Some(_) || d.link_remote_id is .Some(_) {
+                    let value: Vec<u8> = []
+                    push_u64_bytes((d.link_local_id ?? 0u32).to_u64(), 4u64, mut value)
+                    push_u64_bytes((d.link_remote_id ?? 0u32).to_u64(), 4u64, mut value)
+                    tlvs.push(LsTlv { typ: LS_TLV_LINK_IDS, value })
+                }
+                grpc_ls_addr(d.interface_addr_ipv4, true, LS_TLV_IPV4_INTERFACE, "interface_addr_ipv4", mut tlvs)?
+                grpc_ls_addr(d.neighbor_addr_ipv4, true, LS_TLV_IPV4_NEIGHBOR, "neighbor_addr_ipv4", mut tlvs)?
+                grpc_ls_addr(d.interface_addr_ipv6, false, LS_TLV_IPV6_INTERFACE, "interface_addr_ipv6", mut tlvs)?
+                grpc_ls_addr(d.neighbor_addr_ipv6, false, LS_TLV_IPV6_NEIGHBOR, "neighbor_addr_ipv6", mut tlvs)?
+                if !d.multi_topo_ids.is_empty() {
+                    let value: Vec<u8> = []
+                    for id in d.multi_topo_ids {
+                        if id > 0xfffu32 {
+                            fail grpc_bad("multi_topo_ids: $id does not fit in 12 bits")
+                        }
+                        push_u64_bytes(id.to_u64(), 2u64, mut value)
+                    }
+                    tlvs.push(LsTlv { typ: GRPC_LS_MT_ID, value })
+                }
+            }
+            LS_LINK
+        },
+        .PrefixV4(n) => {
+            grpc_no_unknown(n.unknown.len(), "ls prefix")?
+            tlvs.push(grpc_ls_node_from_api(n.local_node, LS_TLV_LOCAL_NODE, protocol, "local_node")?)
+            grpc_ls_prefixes(n.prefix_descriptor, false, mut tlvs)?
+            LS_PREFIX_V4
+        },
+        .PrefixV6(n) => {
+            grpc_no_unknown(n.unknown.len(), "ls prefix")?
+            tlvs.push(grpc_ls_node_from_api(n.local_node, LS_TLV_LOCAL_NODE, protocol, "local_node")?)
+            grpc_ls_prefixes(n.prefix_descriptor, true, mut tlvs)?
+            LS_PREFIX_V6
+        },
+        .Srv6Sid(_) => fail grpc.Status.unimplemented("typed SRv6 SID NLRI is not supported; use path.nlri_binary"),
+        .SrPolicyCandidatePath(_) => fail grpc.Status.unimplemented("typed SR policy NLRI is not supported; use path.nlri_binary"),
+    }
+    let given: i32 = api.LsNLRIType.to_i32(l.r#type)
+    if given != 0 && given != kind.to_i32() {
+        fail grpc_bad("ls_addr_prefix.type does not match its nlri")
+    }
+    match (try LsNlri.new(kind, protocol, l.identifier, move tlvs)) {
+        .Ok(v) => v,
+        .Err(_) => fail grpc_bad("ls_addr_prefix has invalid descriptors"),
+    }
+}
+
+/// Decode one NLRI in wire form.
+pub fn grpc_family_nlri_from_binary(raw: Vec<u8>, family: u8, withdrawing: bool, single_label: bool) -> FamilyNlri fails { grpc.Status } {
+    let list: Option<FamilyNlriList> = try decode_family_nlri(family, raw.view_of(), withdrawing, single_label)
+    if list is .Some(l) && l.routes.len() == 1u64 && l.withdraw.is_empty() && l.dropped == 0u64 {
+        return l.routes[0u64].clone()
+    }
+    fail grpc_bad("path.nlri_binary must hold exactly one valid ${family_name(family)} NLRI")
+}
+
+// NLRI to the API --------------------------------------------------------------------------------
+
+fn grpc_evpn_to_api(e: EvpnRoute) -> Option<api.NLRI_Nlri> {
+    match e {
+        .EthernetAd { rd, esi, etag, label } => .Some(.EvpnEthernetAd(api.EVPNEthernetAutoDiscoveryRoute {
+            rd: grpc_rd_to_api(rd), esi: grpc_esi_to_api(esi), ethernet_tag: etag, label,
+        })),
+        .MacIp { rd, esi, etag, mac, ip, label1, label2 } => {
+            let labels: Vec<u32> = [label1]
+            if label2 is .Some(l) { labels.push(l) }
+            .Some(.EvpnMacadv(api.EVPNMACIPAdvertisementRoute {
+                rd: grpc_rd_to_api(rd),
+                esi: grpc_esi_to_api(esi),
+                ethernet_tag: etag,
+                mac_address: format_colon_hex(mac.view_of()),
+                ip_address: format_next_hop_octets(ip.view_of()),
+                labels,
+            }))
+        },
+        .Multicast { rd, etag, ip } => .Some(.EvpnMulticast(api.EVPNInclusiveMulticastEthernetTagRoute {
+            rd: grpc_rd_to_api(rd), ethernet_tag: etag, ip_address: format_next_hop_octets(ip.view_of()),
+        })),
+        .EthernetSegment { rd, esi, ip } => .Some(.EvpnEthernetSegment(api.EVPNEthernetSegmentRoute {
+            rd: grpc_rd_to_api(rd), esi: grpc_esi_to_api(esi), ip_address: format_next_hop_octets(ip.view_of()),
+        })),
+        .IpPrefix { rd, esi, etag, prefix, len, gateway, label } => .Some(.EvpnIpPrefix(api.EVPNIPPrefixRoute {
+            rd: grpc_rd_to_api(rd),
+            esi: grpc_esi_to_api(esi),
+            ethernet_tag: etag,
+            ip_prefix: format_addr_octets(gateway.len() == 16u64, prefix.view_of()),
+            ip_prefix_len: len.to_u32(),
+            gw_address: format_next_hop_octets(gateway.view_of()),
+            label,
+        })),
+        .Unknown { .. } => .None,
+    }
+}
+
+fn grpc_flowspec_to_api(f: FlowspecNlri) -> api.NLRI_Nlri {
+    let rules: Vec<api.FlowSpecRule> = []
+    for c in f.components {
+        let rule: api.FlowSpecRule_Rule = match c {
+            .PrefixMatch { ctype, len, offset, .. } => {
+                let text: Vec<str> = c.value_text(f.is_v6).split("/")
+                .IpPrefix(api.FlowSpecIPPrefix {
+                    r#type: ctype.to_u32(),
+                    prefix_len: len.to_u32(),
+                    prefix: text[0u64].clone(),
+                    offset: offset.to_u32(),
+                })
+            },
+            .OpMatch { ctype, ops } => {
+                let items: Vec<api.FlowSpecComponentItem> = []
+                for o in ops {
+                    items.push(api.FlowSpecComponentItem { op: o.op.to_u32(), value: o.value })
+                }
+                .Component(api.FlowSpecComponent { r#type: ctype.to_u32(), items })
+            },
+        }
+        rules.push(api.FlowSpecRule { rule: .Some(rule) })
+    }
+    .FlowSpec(api.FlowSpecNLRI { rules })
+}
+
+fn grpc_ls_node_to_api(t: LsTlv) -> Option<api.LsNodeDescriptor> {
+    let out: api.LsNodeDescriptor = api.LsNodeDescriptor {}
+    for s in parse_ls_tlvs(t.value.view_of()) ?? [] {
+        if s.typ == LS_TLV_IGP_ROUTER_ID {
+            out.igp_router_id = grpc_igp_id_to_text(s.value.view_of())
+            out.pseudonode = s.value.len() == 7u64 || s.value.len() == 8u64
+            continue
+        }
+        if s.value.len() != 4u64 {
+            continue
+        }
+        let v: u32 = read_uint_be(s.value.view_of()).to_u32()
+        match s.typ {
+            512u16 => out.asn = v,
+            513u16 => out.bgp_ls_id = v,
+            514u16 => out.ospf_area_id = v,
+            516u16 => out.bgp_router_id = format_ipv4(v),
+            517u16 => out.bgp_confederation_member = v,
+            _ => (),
+        }
+    }
+    .Some(out)
+}
+
+/// Descriptors the API does not know are left out here; the caller notices and adds `nlri_binary`.
+fn grpc_ls_to_api(l: LsNlri, length: u64) -> Option<api.NLRI_Nlri> {
+    let local: Option<api.LsNodeDescriptor> = .None
+    let remote: Option<api.LsNodeDescriptor> = .None
+    let link: api.LsLinkDescriptor = api.LsLinkDescriptor {}
+    let pfx: api.LsPrefixDescriptor = api.LsPrefixDescriptor {}
+    let prefix_v6: bool = l.nlri_type == LS_PREFIX_V6
+    for t in l.tlvs {
+        let v: [u8] = t.value.view_of()
+        match t.typ {
+            256u16 => local = grpc_ls_node_to_api(t),
+            257u16 => remote = grpc_ls_node_to_api(t),
+            258u16 => if v.len() == 8u64 {
+                link.link_local_id = .Some(read_uint_be(v[0u64..4u64]).to_u32())
+                link.link_remote_id = .Some(read_uint_be(v[4u64..8u64]).to_u32())
+            },
+            259u16 => link.interface_addr_ipv4 = format_addr_octets(false, v),
+            260u16 => link.neighbor_addr_ipv4 = format_addr_octets(false, v),
+            261u16 => link.interface_addr_ipv6 = format_addr_octets(true, v),
+            262u16 => link.neighbor_addr_ipv6 = format_addr_octets(true, v),
+            263u16 => {
+                let at: u64 = 0u64
+                while at + 2u64 <= v.len() {
+                    link.multi_topo_ids.push(read_uint_be(v[at..at + 2u64]).to_u32())
+                    at += 2u64
+                }
+            },
+            264u16 => if v.len() == 1u64 { pfx.ospf_route_type = api.LsOspfRouteType.from_i32(v[0u64].to_i32()) },
+            265u16 => if v.len() >= 1u64 {
+                pfx.ip_reachability.push("${format_addr_octets(prefix_v6, v[1u64..v.len()])}/${v[0u64]}")
+            },
+            _ => (),
+        }
+    }
+    let body: api.LsAddrPrefix_LsNLRI_Nlri = match l.nlri_type {
+        1u16 => .Node(api.LsNodeNLRI { local_node: local }),
+        2u16 => .Link(api.LsLinkNLRI { local_node: local, remote_node: remote, link_descriptor: .Some(link) }),
+        3u16 => .PrefixV4(api.LsPrefixV4NLRI { local_node: local, prefix_descriptor: .Some(pfx) }),
+        4u16 => .PrefixV6(api.LsPrefixV6NLRI { local_node: local, prefix_descriptor: .Some(pfx) }),
+        _ => return .None,
+    }
+    .Some(.LsAddrPrefix(api.LsAddrPrefix {
+        r#type: api.LsNLRIType.from_i32(l.nlri_type.to_i32()),
+        nlri: .Some(api.LsAddrPrefix_LsNLRI { nlri: .Some(body) }),
+        length: length.to_u32(),
+        protocol_id: api.LsProtocolID.from_i32(l.protocol.to_i32()),
+        identifier: l.identifier,
+    }))
+}
+
+/// The typed NLRI, and whether it says everything the wire form does.
+pub fn grpc_family_nlri_to_api(n: FamilyNlri) -> (Option<api.NLRI>, bool) {
+    let typed: Option<api.NLRI_Nlri> = .None
+    if family_is_vpn(n.family) {
+        if (try VpnNlri.from_nlri(n)) is .Ok(v) {
+            typed = .Some(.LabeledVpnIpPrefix(api.LabeledVPNIPAddressPrefix {
+                labels: v.labels.clone(),
+                rd: grpc_rd_to_api(v.rd),
+                prefix_len: v.len.to_u32(),
+                prefix: format_addr_octets(v.is_v6, v.prefix.view_of()),
+            }))
+        }
+    } else if n.family == FAM_EVPN {
+        if (try EvpnRoute.from_nlri(n)) is .Ok(e) { typed = grpc_evpn_to_api(e) }
+    } else if family_is_flowspec(n.family) {
+        if (try FlowspecNlri.from_nlri(n)) is .Ok(f) { typed = .Some(grpc_flowspec_to_api(f)) }
+    } else if n.family == FAM_BGPLS {
+        if (try LsNlri.from_nlri(n)) is .Ok(l) { typed = grpc_ls_to_api(l, n.raw.len() - 4u64) }
+    }
+    let .Some(t) = typed else {
+        return (.None, false)
+    }
+    let whole: bool = (try grpc_family_nlri_from_api(t, n.family)) is .Ok(back) && back.raw == n.raw
+    (.Some(api.NLRI { nlri: .Some(t) }), whole)
+}
+
+/// Rebuild an NLRI from a table key, for reporting that a route is gone. Fields that do not identify
+/// a route (labels, the ESI and gateway of EVPN types 2 and 5) are zero.
+pub fn grpc_nlri_from_key(table_key: Vec<u8>) -> FamilyNlri {
+    let family: u8 = table_key[0u64]
+    let key: Vec<u8> = table_key.view_of()[1u64..table_key.len()].to_vec()
+    let bare: FamilyNlri = FamilyNlri { family, key: key.clone(), raw: key.clone() }
+    if family_is_vpn(family) {
+        return bare.for_withdraw()
+    }
+    if family_is_flowspec(family) {
+        return flowspec_nlri_from_body(family, key)
+    }
+    if family != FAM_EVPN {
+        return bare
+    }
+    let k: [u8] = bare.key.view_of()
+    let body: Vec<u8> = []
+    let kind: u8 = k[0u64]
+    if kind == EVPN_MAC_IP || kind == EVPN_IP_PREFIX {
+        push_all(k[1u64..9u64], mut body)
+        for _ in 0u64..10u64 { body.push(0u8) }
+        push_all(k[9u64..k.len()], mut body)
+        if kind == EVPN_IP_PREFIX {
+            // RD, ESI, tag and length take 23 bytes; the gateway is as long as the prefix field.
+            let width: u64 = body.len() - 23u64
+            for _ in 0u64..width { body.push(0u8) }
+        }
+    } else {
+        push_all(k[1u64..k.len()], mut body)
+    }
+    if kind == EVPN_ETHERNET_AD || kind == EVPN_MAC_IP || kind == EVPN_IP_PREFIX {
+        push_u64_bytes(0u64, 3u64, mut body)
+    }
+    let raw: Vec<u8> = [kind, body.len().to_u8()]
+    push_all(body.view_of(), mut raw)
+    FamilyNlri { family, key: bare.key.clone(), raw }
+}
+
+// Attributes -------------------------------------------------------------------------------------
+
+/// Decode an attribute given as raw bytes.
+fn grpc_raw_attr_from_api(a: api.UnknownAttribute, family: u8) -> PathAttr fails { grpc.Status } {
+    grpc_no_unknown(a.unknown.len(), "path.pattrs.unknown")?
+    if a.r#type > 255u32 || a.flags > 255u32 {
+        fail grpc_bad("path.pattrs.unknown: type and flags must each fit in one byte")
+    }
+    if a.value.len() > BGP_MAX_MSG_LEN {
+        fail grpc_bad("path attribute ${a.r#type} is too long")
+    }
+    grpc_check_raw_attr(a.flags.to_u8(), a.r#type.to_u8(), a.value, family)?
+}
+
+/// Check an attribute without a type of its own against what a local route of `family` may carry.
+fn grpc_check_raw_attr(raw_flags: u8, code: u8, value: Vec<u8>, family: u8) -> PathAttr fails { grpc.Status } {
+    let flags: u8 = raw_flags & (ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE | ATTR_FLAG_PARTIAL)
+    if (code >= 1u8 && code <= 10u8) || (code >= 14u8 && code <= 18u8) || code == 32u8 {
+        fail grpc_bad("path attribute type $code must be sent in its own message, not as unknown")
+    }
+    if code == ATTR_BGP_LS {
+        if family != FAM_BGPLS || flags != ATTR_FLAG_OPTIONAL || !ls_attribute_ok(value.view_of()) {
+            fail grpc_bad("path attribute 29 (BGP-LS) needs an ls route, flags 0x80 and well-formed TLVs")
+        }
+    } else if (flags & (ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE)) != (ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE) {
+        fail grpc_bad("path attribute $code must have the optional and transitive flags (0xc0)")
+    }
+    if code == ATTR_PMSI_TUNNEL && value.len() < 5u64 {
+        fail grpc_bad("a PMSI tunnel attribute has at least five bytes")
+    }
+    .Unknown { flags, code, data: value.clone() }
+}
+
+/// Attributes only the non-unicast families can originate; everything else fails.
+fn grpc_family_attr_from_api(a: api.Attribute_Attr, family: u8) -> PathAttr fails { grpc.Status } {
+    let known: u8 = ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE
+    match a {
+        .AtomicAggregate(_) => .AtomicAggregate,
+        .Aggregator(x) => {
+            let data: Vec<u8> = []
+            push_u64_bytes(x.asn.to_u64(), 4u64, mut data)
+            push_u64_bytes(grpc_ip4(x.address, "aggregator.address")?.to_u64(), 4u64, mut data)
+            .Unknown { flags: known, code: ATTR_AGGREGATOR, data }
+        },
+        .PmsiTunnel(x) => {
+            grpc_no_unknown(x.unknown.len(), "pmsi_tunnel")?
+            if x.flags > 255u32 || x.r#type > 255u32 || x.label > 0xff_ffffu32 {
+                fail grpc_bad("pmsi_tunnel: flags and type must fit in one byte and label in 24 bits")
+            }
+            let data: Vec<u8> = [x.flags.to_u8(), x.r#type.to_u8()]
+            push_u64_bytes(x.label.to_u64(), 3u64, mut data)
+            push_all(x.id.view_of(), mut data)
+            .Unknown { flags: known, code: ATTR_PMSI_TUNNEL, data }
+        },
+        .Unknown(x) => grpc_raw_attr_from_api(x, family)?,
+        .Ls(_) => fail grpc.Status.unimplemented("the typed BGP-LS attribute is not supported; send its bytes as an unknown attribute of type 29"),
+        .PrefixSid(_) => fail grpc.Status.unimplemented("the typed PREFIX_SID attribute is not supported; send its bytes as an unknown attribute of type 40"),
+        .TunnelEncap(_) => fail grpc.Status.unimplemented("the typed TUNNEL_ENCAP attribute is not supported; send its bytes as an unknown attribute of type 23"),
+        .Ip6ExtendedCommunities(_) => fail grpc.Status.unimplemented("typed IPv6 extended communities are not supported; send their bytes as an unknown attribute of type 25"),
+        .Aigp(_) => fail grpc.Status.unimplemented("AIGP is not supported"),
+        .OriginatorId(_) => fail grpc.Status.unimplemented("ORIGINATOR_ID cannot be originated"),
+        .ClusterList(_) => fail grpc.Status.unimplemented("CLUSTER_LIST cannot be originated"),
+        _ => fail grpc.Status.unimplemented("this path attribute type is not supported"),
+    }
+}
+
+fn grpc_attr_code(a: PathAttr) -> u8 {
+    match a {
+        .AtomicAggregate => 6u8,
+        .Unknown { code, .. } => code,
+        _ => 0u8,
+    }
+}
+
+/// An attribute the daemon only relays. Known layouts get their own message, the rest its bytes.
+fn grpc_other_attr_to_api(a: PathAttr) -> Option<api.Attribute> {
+    match a {
+        .AtomicAggregate => .Some(grpc_attr(.AtomicAggregate(api.AtomicAggregateAttribute {}))),
+        .Unknown { flags, code, data } => {
+            let v: [u8] = data.view_of()
+            let partial: bool = (flags & ATTR_FLAG_PARTIAL) != 0u8
+            if code == ATTR_AGGREGATOR && v.len() == 8u64 && !partial {
+                return .Some(grpc_attr(.Aggregator(api.AggregatorAttribute { asn: read_uint_be(v[0u64..4u64]).to_u32(), address: format_addr_octets(false, v[4u64..8u64]) })))
+            }
+            if code == ATTR_PMSI_TUNNEL && v.len() >= 5u64 && !partial {
+                return .Some(grpc_attr(.PmsiTunnel(api.PmsiTunnelAttribute {
+                    flags: v[0u64].to_u32(),
+                    r#type: v[1u64].to_u32(),
+                    label: read_uint_be(v[2u64..5u64]).to_u32(),
+                    id: v[5u64..v.len()].to_vec(),
+                })))
+            }
+            .Some(grpc_attr(.Unknown(api.UnknownAttribute { flags: flags.to_u32(), r#type: code.to_u32(), value: data.clone() })))
+        },
+        _ => .None,
+    }
+}
+
+// Whole routes -----------------------------------------------------------------------------------
+
+fn GrpcAttrs.set_next_hop(mut a: GrpcAttrs, raw: [u8]) {
+    a.next_hop_v4 = .None
+    a.next_hops_v6 = []
+    if raw.len() == 4u64 {
+        a.next_hop_v4 = .Some(read_uint_be(raw).to_u32())
+        return
+    }
+    let at: u64 = 0u64
+    while at + 16u64 <= raw.len() {
+        if (try Ipv6Addr.from_bytes(raw[at..at + 16u64])) is .Ok(nh) {
+            a.next_hops_v6.push(nh)
+        }
+        at += 16u64
+    }
+}
+
+/// Stored path of a non-unicast family to a family-neutral route. A flowspec rule that fails
+/// RFC 8955 validation is reported as filtered.
+pub fn grpc_route_from_family(p: FamilyPath, best: bool) -> GrpcRoute {
+    let attrs: GrpcAttrs = GrpcAttrs {
+        origin: .Some(p.origin),
+        as_path: p.as_path.clone(),
+        med: p.med,
+        local_pref: if p.is_ibgp || p.is_local || p.local_pref != DEFAULT_LOCAL_PREF { .Some(p.local_pref) } else { .None },
+        communities: p.communities.clone(),
+        ext_communities: p.ext_communities.clone(),
+        large_communities: p.large_communities.clone(),
+        originator_id: p.originator_id,
+        cluster_list: p.cluster_list.clone(),
+        other: p.other_attrs.clone(),
+    }
+    attrs.set_next_hop(p.next_hop.view_of())
+    GrpcRoute {
+        nlri: .Other(p.nlri.clone()),
+        attrs,
+        peer_ip: p.peer_ip,
+        peer_bgp_id: p.peer_bgp_id,
+        is_local: p.is_local,
+        is_ibgp: p.is_ibgp,
+        received_at_ms: .Some(p.received_at_ms),
+        best: best && !p.infeasible,
+        stale: p.stale,
+        filtered: p.infeasible,
+    }
+}
+
+/// Checks that only matter when a route is added.
+fn grpc_check_family_route(n: FamilyNlri, a: GrpcAttrs) fails { grpc.Status } {
+    let hops: u64 = a.next_hops_v6.len() + (if a.next_hop_v4 is .Some(_) { 1u64 } else { 0u64 })
+    let v6_zero: bool = false
+    for h in a.next_hops_v6 {
+        v6_zero = v6_zero || octets_all_zero(h.to_bytes().view_of())
+    }
+    if family_is_flowspec(n.family) {
+        // RFC 8955 section 4: a flowspec next hop "MUST be ignored".
+        return
+    } else if hops == 0u64 || (a.next_hop_v4 is .Some(_) && hops != 1u64) {
+        fail grpc_bad("a ${family_name(n.family)} route needs one next hop, or an IPv6 one and its link-local address")
+    } else if v6_zero {
+        fail grpc_bad("the next hop must be a real address, not ::")
+    }
+    if evpn_route_unusable(n, a.ext_communities) {
+        fail grpc_bad("an EVPN ip-prefix route needs a label, gateway, esi, or a valid router MAC community")
+    }
+}
+
+/// A checked local route as the daemon stores it.
+fn grpc_family_path(n: FamilyNlri, a: GrpcAttrs, router_id: u32, now_ms: u64) -> FamilyPath {
+    let hop: Vec<u8> = []
+    if family_is_flowspec(n.family) {
+        ()
+    } else if a.next_hop_v4 is .Some(nh) {
+        // 0.0.0.0 means "this router", as in GoBGP.
+        push_u64_bytes((if nh == 0u32 { router_id } else { nh }).to_u64(), 4u64, mut hop)
+        hop = family_next_hop_octets(n.family, hop)
+    } else {
+        for h in a.next_hops_v6 { push_all(h.to_bytes().view_of(), mut hop) }
+    }
+    FamilyPath {
+        nlri: n.clone(),
+        peer_ip: 0u32,
+        peer_bgp_id: router_id,
+        is_ibgp: false,
+        origin: a.origin ?? Origin.Incomplete,
+        as_path: a.as_path.clone(),
+        next_hop: hop,
+        med: a.med,
+        local_pref: a.local_pref ?? DEFAULT_LOCAL_PREF,
+        communities: a.communities.clone(),
+        ext_communities: a.ext_communities.clone(),
+        large_communities: a.large_communities.clone(),
+        other_attrs: a.other.clone(),
+        received_at_ms: now_ms,
+        is_local: true,
+    }
+}
+
+const GRPC_EC_MAC_MOBILITY: u64 = 0x0600u64
+const GRPC_EC_ES_IMPORT: u64 = 0x0602u64
+
+fn grpc_is_route_target(c: ExtCommunity) -> bool {
+    let kind: u64 = c.raw >> 48u64
+    kind == 0x0002u64 || kind == 0x0102u64 || kind == 0x0202u64
+}
+
+/// Tag, MAC length and MAC of a MAC/IP route, from its route key.
+fn grpc_evpn_mac(n: FamilyNlri) -> Option<Vec<u8>> {
+    if n.family != FAM_EVPN || n.key.len() < 20u64 || n.key[0u64] != EVPN_MAC_IP { .None } else { .Some(n.key.view_of()[9u64..20u64].to_vec()) }
+}
+
+/// What the table says about a MAC address: the communities of a route that carries it.
+struct GrpcMacSeen {
+    mac: Vec<u8>,
+    is_local: bool,
+    esi: Vec<u8>,
+    communities: Vec<ExtCommunity>,
+}
+
+/// Ethernet segment of a MAC/IP route, after its type, length and route distinguisher.
+fn grpc_evpn_mac_esi(n: FamilyNlri) -> Vec<u8> {
+    if n.raw.len() >= 20u64 { n.raw.view_of()[10u64..20u64].to_vec() } else { [] }
+}
+
+/// Sequence number a new local route of a MAC needs (RFC 7432 section 15); -1 if none is needed.
+/// It is one above the highest of other segments, where a route without the community counts as 0.
+/// Our own route, or one of another router on the same non-zero segment, is no move: its number is
+/// used unchanged.
+fn grpc_next_mac_sequence(mac: Vec<u8>, esi: Vec<u8>, communities: Vec<ExtCommunity>, seen: Vec<GrpcMacSeen>) -> i64 {
+    let multihomed: bool = false
+    for b in esi { if b != 0u8 { multihomed = true } }
+    let top: i64 = -1i64
+    let top_same: bool = false
+    let top_explicit: bool = false
+    for s in seen {
+        if s.mac != mac { continue }
+        let shared: bool = false
+        let explicit: bool = false
+        let seq: i64 = 0i64
+        for c in s.communities {
+            if grpc_is_route_target(c) && communities.contains(c) { shared = true }
+            if (c.raw >> 48u64) == GRPC_EC_MAC_MOBILITY {
+                seq = (c.raw & 0xffff_ffffu64).to_i64()
+                explicit = true
+            }
+        }
+        let same: bool = s.is_local || (multihomed && s.esi == esi)
+        if shared && (seq > top || (seq == top && same && !top_same)) {
+            top = seq
+            top_same = same
+            top_explicit = explicit
+        }
+    }
+    if top < 0i64 || (top_same && !top_explicit) { -1i64 } else if top_same { top } else { top + 1i64 }
+}
+
+/// Complete EVPN routes about to be added: the ES-Import route target of an Ethernet
+/// segment route, and the MAC mobility sequence number of a MAC that another router advertises.
+/// The table is read once for all of `routes`.
+fn grpc_complete_evpn(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut routes: Vec<GrpcLocalRoute>) fails { grpc.Status } {
+    let macs: Map<Vec<u8>, bool> = Map.new()
+    for i in 0u64..routes.len() {
+        if routes[i].withdraw { continue }
+        let .Other(n) = routes[i].nlri else { continue }
+        if n.family != FAM_EVPN { continue }
+        if grpc_evpn_mac(n) is .Some(mac) { macs.insert(mac.clone(), true) }
+        // Route type, route distinguisher (8), segment type, segment value.
+        if n.key[0u64] == EVPN_ETHERNET_SEGMENT && n.key[9u64] >= 1u8 && n.key[9u64] <= 3u8 {
+            let have: bool = false
+            for c in routes[i].attrs.ext_communities {
+                if (c.raw >> 48u64) == GRPC_EC_ES_IMPORT { have = true }
+            }
+            if !have {
+                routes[i].attrs.ext_communities.push(ExtCommunity { raw: (GRPC_EC_ES_IMPORT << 48u64) | read_uint_be(n.key.view_of()[10u64..16u64]) })
+            }
+        }
+    }
+    if macs.is_empty() {
+        return
+    }
+    let seen: Vec<GrpcMacSeen> = std.sync.Shared.with_mutex(store, { d =>
+        let out: Vec<GrpcMacSeen> = []
+        d.fam_rib.entries.for_each { k, ps =>
+            if k[0u64] == FAM_EVPN && k[1u64] == EVPN_MAC_IP && k.len() >= 21u64 {
+                let mac: Vec<u8> = k.view_of()[10u64..21u64].to_vec()
+                if macs.contains(mac) {
+                    for p in ps { out.push(GrpcMacSeen { mac: mac.clone(), is_local: p.is_local, esi: grpc_evpn_mac_esi(p.nlri), communities: p.ext_communities.clone() }) }
+                }
+            }
+        }
+        out
+    })
+    if seen.is_empty() {
+        return
+    }
+    for i in 0u64..routes.len() {
+        if routes[i].withdraw { continue }
+        let .Other(n) = routes[i].nlri else { continue }
+        let .Some(mac) = grpc_evpn_mac(n) else { continue }
+        let own: i64 = -1i64
+        let sticky: bool = false
+        for c in routes[i].attrs.ext_communities {
+            if (c.raw >> 48u64) == GRPC_EC_MAC_MOBILITY {
+                own = (c.raw & 0xffff_ffffu64).to_i64()
+                sticky = ((c.raw >> 40u64) & 1u64) == 1u64
+            }
+        }
+        if sticky { continue }
+        let need: i64 = grpc_next_mac_sequence(mac, grpc_evpn_mac_esi(n), routes[i].attrs.ext_communities, seen)
+        if need < 0i64 { continue }
+        if own < 0i64 {
+            if need > 0xffff_ffffi64 { fail grpc.Status.failed_precondition("the MAC mobility sequence number is exhausted") }
+            routes[i].attrs.ext_communities.push(ExtCommunity { raw: (GRPC_EC_MAC_MOBILITY << 48u64) | need.to_u64() })
+        } else if own < need {
+            fail grpc_bad("the MAC mobility sequence number must be at least $need; another router advertises this MAC address")
+        }
+    }
+}

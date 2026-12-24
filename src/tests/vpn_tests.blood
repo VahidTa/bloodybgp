@@ -1,0 +1,96 @@
+/// VPNv4 / VPNv6 (SAFI 128) wire tests. The frames were produced by GoBGP v3.12.
+namespace bloodybgp
+
+const VEC_VPNV4: str = "ffffffffffffffffffffffffffffffff0061020000004a4001010040020602010000fdeac010080002fde900000064800e2f0001800c0000000000000000c0000201006c0006410000fde9000000010a09107000010100010102030400050a0801"
+/// A two-label stack, as GoBGP can send it although nobody negotiated that.
+const VEC_VPNV4_STACK: str = "ffffffffffffffffffffffffffffffff0064020000004d4001010040020602010000fdeac010080002fde900000064800e320001800c0000000000000000c00002010084000640000c810000fde9000000010a09107000010100010102030400050a0801"
+const VEC_VPNV4_UNREACH: str = "ffffffffffffffffffffffffffffffff002c0200000015800f120001806c8000000000fde9000000010a0910"
+const VEC_VPNV6: str = "ffffffffffffffffffffffffffffffff0061020000004a4001010040020602010000fdeac010080002fde900000064800e2f00028018000000000000000020010db800000000000000000000000100880012c10000fde90000000120010db80001"
+
+test "VPNv4: decode a GoBGP frame and encode it back" {
+    let u: UpdateMessage = fam_decode(VEC_VPNV4)?
+    let (nh, n): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+    assert nh == [192u8, 0u8, 2u8, 1u8]
+    assert n.len() == 2u64
+    let a: VpnNlri = VpnNlri.from_nlri(n[0u64])?
+    assert a.to_text() == "65001:1:10.9.16.0/20"
+    assert a.labels == [100u32]
+    let b: VpnNlri = VpnNlri.from_nlri(n[1u64])?
+    assert b.to_text() == "1.2.3.4:5:10.8.1.0/24"
+    assert b.labels == [16u32]
+    // Our own constructor gives the same octets as GoBGP.
+    assert VpnNlri.new(parse_rd("65001:1")?, "10.9.16.0/20", [100u32])?.to_nlri() == n[0u64]
+    let (nh2, n2): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(fam_round_trip(u)?)
+    assert nh2 == nh
+    assert n2 == n
+}
+
+test "VPNv4: a withdrawal matches the route whatever its label" {
+    let w: Vec<FamilyNlri> = fam_unreach_of(fam_decode(VEC_VPNV4_UNREACH)?)
+    assert w.len() == 1u64
+    let same: FamilyNlri = VpnNlri.new(parse_rd("65001:1")?, "10.9.16.0/20", [77u32])?.to_nlri()
+    assert w[0u64].table_key() == same.table_key()
+    // Withdraw label 0x800000 (RFC 8277).
+    let back: FamilyNlri = same.for_withdraw()
+    assert std.enc.hex_str(back.raw.view_of()) == "6c8000000000fde9000000010a0910"
+    let again: Vec<FamilyNlri> = fam_unreach_of(fam_round_trip(build_family_withdraw(same))?)
+    assert again[0u64].table_key() == same.table_key()
+}
+
+test "VPNv6: decode a GoBGP frame, next hop with zero RD" {
+    let u: UpdateMessage = fam_decode(VEC_VPNV6)?
+    let (nh, n): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+    assert format_next_hop_octets(nh.view_of()) == "2001:db8::1"
+    assert n[0u64].to_text() == "65001:1:2001:db8:1::/48"
+    assert VpnNlri.new(parse_rd("65001:1")?, "2001:db8:1::/48", [300u32])?.to_nlri() == n[0u64]
+    assert fam_round_trip(u)?.attrs.len() == u.attrs.len()
+}
+
+test "route distinguisher text forms" {
+    for s in ["65001:1", "1.2.3.4:5", "4200000000:7"] {
+        assert parse_rd(s)?.to_text() == s
+    }
+    for s in ["", "65001", "65001:", "1:4294967296", "1.2.3:4", "4200000000:65536", "a:b"] {
+        assert (try parse_rd(s)) is .Err(_)
+    }
+    assert (try VpnNlri.new(parse_rd("1:1")?, "10.0.0.0/8", [1_048_576u32])) is .Err(_)
+}
+
+test "VPN NLRI: malformed lengths are errors, never routes" {
+    // Prefix longer than 32 bits, shorter than label+RD, and overrun.
+    for hex in ["790006410000fde9000000010a0910ffff", "570006410000fde90000000a", "6c0006410000fde90000", "ff", "00"] {
+        let raw: Vec<u8> = parse_hex_bytes(hex)?
+        assert (try decode_family_nlri(FAM_VPNV4, raw.view_of(), false, false)) is .Err(_)
+    }
+}
+
+test "VPN: exactly one label, whatever its bottom-of-stack bit (RFC 8277 sections 2.2 and 2.4)" {
+    // 24 + 64 + 24 bits: label field, RD 65001:1, 10.1.2.0/24.
+    let same: str = "65001:1:10.1.2.0/24"
+    for hex in ["701234510000fde9000000010a0102", "701234500000fde9000000010a0102", "7012345e0000fde9000000010a0102"] {
+        let l: FamilyNlriList = decode_family_nlri(FAM_VPNV4, parse_hex_bytes(hex)?.view_of(), false, false)?
+        assert l.routes[0u64].to_text() == same
+        assert VpnNlri.from_nlri(l.routes[0u64])?.labels == [0x12345u32]
+        // Sent on with the bit set and the reserved bits clear.
+        assert std.enc.hex_str(l.routes[0u64].raw.view_of()) == "701234510000fde9000000010a0102"
+    }
+    // The compatibility field of a withdrawal means nothing.
+    for field in ["800000", "000000", "123450", "123451", "ffffff"] {
+        let raw: Vec<u8> = parse_hex_bytes("70${field}0000fde9000000010a0102")?
+        let l: FamilyNlriList = decode_family_nlri(FAM_VPNV4, raw.view_of(), true, false)?
+        assert l.routes[0u64].to_text() == same
+        assert std.enc.hex_str(l.routes[0u64].for_withdraw().raw.view_of()) == "708000000000fde9000000010a0102"
+    }
+    // A stack does not fit an IPv4 VPN prefix of this length: a syntax error, not another route.
+    let stack: Option<UpdateMessage> = try fam_decode(VEC_VPNV4_STACK)
+    assert stack is .None
+    // And it cannot be originated.
+    assert (try VpnNlri.new(parse_rd("1:1")?, "10.0.0.0/8", [1u32, 2u32])) is .Err(_)
+    assert (try VpnNlri.new(parse_rd("1:1")?, "10.0.0.0/8", [])) is .Err(_)
+}
+
+test "VPN: truncated and corrupted updates never trap" {
+    fam_abuse(VEC_VPNV4)?
+    fam_abuse(VEC_VPNV4_UNREACH)?
+    fam_abuse(VEC_VPNV6)?
+}

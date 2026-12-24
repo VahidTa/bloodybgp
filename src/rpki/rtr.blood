@@ -221,6 +221,8 @@ pub enum RtrAction {
     Send(Vec<u8>),
     /// Apply a completed transfer to the ROA table (`reset` drops every RTR-learned VRP first).
     Apply { reset: bool, add_v4: Vec<RoaV4>, withdraw_v4: Vec<RoaV4>, add_v6: Vec<RoaV6>, withdraw_v6: Vec<RoaV6> },
+    /// Drop every VRP learned from this cache.
+    Flush,
     /// Close the transport (and reconnect after `retry_s`).
     Close { reason: str },
 }
@@ -244,6 +246,14 @@ pub struct RtrSession {
     pub add_v6: Vec<RoaV6> = [],
     pub withdraw_v6: Vec<RoaV6> = [],
     pub last_error: str = "",
+    /// Marks the VRPs of this cache in the [[RoaTable]] (RFC 8210 §10).
+    pub source: u8 = ROA_SOURCE_RTR,
+    /// VRPs from this cache are in use, whether or not `serial` is still valid.
+    pub data_loaded: bool = false,
+    /// A query is out and its End of Data has not arrived.
+    pub awaiting: bool = false,
+    /// Serial number announced during a transfer.
+    pub notified: Option<u32> = .None,
 }
 
 pub fn RtrSession.new() -> RtrSession {
@@ -258,6 +268,7 @@ fn rtr_bytes(version: u8, pdu: RtrPdu) -> Vec<u8> {
 
 /// The query to send when a transport (re)connects or the refresh timer fires.
 pub fn RtrSession.query(mut s: RtrSession) -> Vec<u8> {
+    s.awaiting = true
     if s.has_data {
         rtr_bytes(s.version, .SerialQuery { session_id: s.session_id, serial: s.serial })
     } else {
@@ -269,6 +280,8 @@ pub fn RtrSession.query(mut s: RtrSession) -> Vec<u8> {
 /// Called when the transport drops mid-transfer: discard partial state.
 pub fn RtrSession.on_disconnected(mut s: RtrSession) {
     s.in_transfer = false
+    s.awaiting = false
+    s.notified = .None
     s.add_v4.clear()
     s.withdraw_v4.clear()
     s.add_v6.clear()
@@ -277,24 +290,44 @@ pub fn RtrSession.on_disconnected(mut s: RtrSession) {
 
 /// RFC 8210 §6: the cache data expires `expire_s` after the last End of Data.
 pub fn RtrSession.is_expired(s: RtrSession, now_ms: u64) -> bool {
-    s.has_data && now_ms > s.last_eod_ms + s.expire_s.to_u64() * 1_000u64
+    s.data_loaded && now_ms > s.last_eod_ms + s.expire_s.to_u64() * 1_000u64
+}
+
+/// The Session ID changed: everything from this cache is void (RFC 8210 §5.1).
+fn RtrSession.on_corrupt(mut s: RtrSession, text: str) -> Vec<RtrAction> {
+    s.on_disconnected()
+    s.has_data = false
+    s.data_loaded = false
+    s.last_error = text.clone()
+    [
+        .Send(rtr_bytes(s.version, .ErrorReport { code: 0u16, text: text.clone() })),
+        .Flush,
+        .Close { reason: text.clone() },
+    ]
+}
+
+/// Timer value from a cache, limited to the range of RFC 8210 §6. Zero means the default.
+fn rtr_timer(value: u32, default_s: u32, max_s: u32) -> u32 {
+    if value == 0u32 { default_s } else { std.num.min(value, max_s) }
 }
 
 /// Drive the session with one decoded PDU.
 pub fn RtrSession.on_pdu(mut s: RtrSession, pdu: RtrPdu, now_ms: u64) -> Vec<RtrAction> {
     let out: Vec<RtrAction> = []
     match pdu {
-        .SerialNotify { .. } => {
-            if !s.in_transfer {
+        .SerialNotify { session_id, serial } => {
+            if s.has_data && session_id != s.session_id {
+                return s.on_corrupt("session ID changed from ${s.session_id} to $session_id")
+            }
+            if s.awaiting {
+                s.notified = .Some(serial)
+            } else {
                 out.push(.Send(s.query()))
             }
         },
         .CacheResponse { session_id } => {
             if s.has_data && session_id != s.session_id && !s.reset_pending {
-                // Session ID changed under us: start from scratch.
-                s.has_data = false
-                out.push(.Send(s.query()))
-                return out
+                return s.on_corrupt("session ID changed from ${s.session_id} to $session_id")
             }
             s.session_id = session_id
             s.in_transfer = true
@@ -309,7 +342,7 @@ pub fn RtrSession.on_pdu(mut s: RtrSession, pdu: RtrPdu, now_ms: u64) -> Vec<Rtr
                     prefix: Prefix { addr: mask_ipv4(addr, prefix_len), len: prefix_len },
                     max_len,
                     asn,
-                    source: ROA_SOURCE_RTR,
+                    source: s.source,
                 }
                 if announce { s.add_v4.push(roa) } else { s.withdraw_v4.push(roa) }
             }
@@ -320,7 +353,7 @@ pub fn RtrSession.on_pdu(mut s: RtrSession, pdu: RtrPdu, now_ms: u64) -> Vec<Rtr
                     prefix: Ipv6Prefix { addr: mask_ipv6(addr, prefix_len), len: prefix_len },
                     max_len,
                     asn,
-                    source: ROA_SOURCE_RTR,
+                    source: s.source,
                 }
                 if announce { s.add_v6.push(roa6) } else { s.withdraw_v6.push(roa6) }
             }
@@ -329,13 +362,18 @@ pub fn RtrSession.on_pdu(mut s: RtrSession, pdu: RtrPdu, now_ms: u64) -> Vec<Rtr
             if !s.in_transfer {
                 return out
             }
+            if session_id != s.session_id {
+                return s.on_corrupt("End of Data for session $session_id in session ${s.session_id}")
+            }
             s.in_transfer = false
-            s.session_id = session_id
+            s.awaiting = false
+            s.data_loaded = true
             s.serial = serial
             s.has_data = true
-            s.refresh_s = if refresh == 0u32 { 3600u32 } else { refresh }
-            s.retry_s = if retry == 0u32 { 600u32 } else { retry }
-            s.expire_s = if expire == 0u32 { 7200u32 } else { expire }
+            s.refresh_s = rtr_timer(refresh, 3600u32, 86_400u32)
+            s.retry_s = rtr_timer(retry, 600u32, 7_200u32)
+            // A value below the allowed minimum is honored: data MUST NOT be kept longer than told.
+            s.expire_s = rtr_timer(expire, 7200u32, 172_800u32)
             s.last_eod_ms = now_ms
             let reset: bool = s.reset_pending
             s.reset_pending = false
@@ -346,6 +384,12 @@ pub fn RtrSession.on_pdu(mut s: RtrSession, pdu: RtrPdu, now_ms: u64) -> Vec<Rtr
                 add_v6: std.mem.take(mut s.add_v6),
                 withdraw_v6: std.mem.take(mut s.withdraw_v6),
             })
+            if s.notified is .Some(n) {
+                s.notified = .None
+                if n != serial {
+                    out.push(.Send(s.query()))
+                }
+            }
         },
         .CacheReset => {
             s.has_data = false
@@ -357,7 +401,10 @@ pub fn RtrSession.on_pdu(mut s: RtrSession, pdu: RtrPdu, now_ms: u64) -> Vec<Rtr
                 s.version = 0u8
             }
             s.last_error = "cache error $code: $text"
+            // Only a version downgrade may be tried right away (RFC 8210 §6).
+            let failed: bool = s.awaiting && code != 4u16
             s.on_disconnected()
+            s.awaiting = failed
             out.push(.Close { reason: s.last_error.clone() })
         },
         .SerialQuery { .. } | .ResetQuery => {

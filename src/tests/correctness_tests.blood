@@ -330,6 +330,7 @@ test "second restart before End-of-RIB drops routes that were never refreshed" {
     let p1: Prefix = parse_prefix("203.0.113.0/24")?
     let p2: Prefix = parse_prefix("198.51.100.0/24")?
     let open: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, a, .Some(60u16), false, false)
+    open.set_gr_forwarding(GR_UNICAST)
     assert d.add_peer(PeerConfig {
         peer_ip: a, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x",
         gr_enabled: true, gr_restart_time: 60u16,

@@ -1,0 +1,831 @@
+/// Shared pieces for the non-unicast address families: family registry, canonical NLRI, route
+/// distinguishers, MPLS labels, and byte/text helpers. The per-family codecs live in
+/// `vpn.blood`, `evpn.blood`, `flowspec.blood`, and `bgpls.blood`.
+namespace bloodybgp
+
+pub const AFI_L2VPN: u16 = 25u16
+pub const AFI_BGP_LS: u16 = 16388u16
+pub const SAFI_EVPN: u8 = 70u8
+pub const SAFI_BGP_LS: u8 = 71u8
+pub const SAFI_MPLS_VPN: u8 = 128u8
+pub const SAFI_FLOWSPEC: u8 = 133u8
+
+// Path attributes the new families care about.
+pub const ATTR_AGGREGATOR: u8 = 7u8
+pub const ATTR_AS4_PATH: u8 = 17u8
+pub const ATTR_AS4_AGGREGATOR: u8 = 18u8
+pub const ATTR_PMSI_TUNNEL: u8 = 22u8
+pub const ATTR_IPV6_EXT_COMMUNITIES: u8 = 25u8
+pub const ATTR_BGP_LS: u8 = 29u8
+pub const ATTR_PREFIX_SID: u8 = 40u8
+
+// Compact family ids. `0` means "not one of the new families" (unicast or unknown).
+pub const FAM_NONE: u8 = 0u8
+pub const FAM_VPNV4: u8 = 1u8
+pub const FAM_VPNV6: u8 = 2u8
+pub const FAM_EVPN: u8 = 3u8
+pub const FAM_FLOWSPEC4: u8 = 4u8
+pub const FAM_FLOWSPEC6: u8 = 5u8
+pub const FAM_BGPLS: u8 = 6u8
+pub const FAM_COUNT: u8 = 6u8
+
+/// Bit of a family id inside a family mask.
+pub fn family_bit(family: u8) -> u16 {
+    if family == FAM_NONE || family > FAM_COUNT { 0u16 } else { 1u16 << family.to_u16() }
+}
+
+pub fn family_from_afi_safi(afi: u16, safi: u8) -> u8 {
+    if safi == SAFI_MPLS_VPN && afi == AFI_IPV4 {
+        FAM_VPNV4
+    } else if safi == SAFI_MPLS_VPN && afi == AFI_IPV6 {
+        FAM_VPNV6
+    } else if safi == SAFI_EVPN && afi == AFI_L2VPN {
+        FAM_EVPN
+    } else if safi == SAFI_FLOWSPEC && afi == AFI_IPV4 {
+        FAM_FLOWSPEC4
+    } else if safi == SAFI_FLOWSPEC && afi == AFI_IPV6 {
+        FAM_FLOWSPEC6
+    } else if safi == SAFI_BGP_LS && afi == AFI_BGP_LS {
+        FAM_BGPLS
+    } else {
+        FAM_NONE
+    }
+}
+
+pub fn family_afi(family: u8) -> u16 {
+    if family == FAM_VPNV4 || family == FAM_FLOWSPEC4 {
+        AFI_IPV4
+    } else if family == FAM_VPNV6 || family == FAM_FLOWSPEC6 {
+        AFI_IPV6
+    } else if family == FAM_EVPN {
+        AFI_L2VPN
+    } else if family == FAM_BGPLS {
+        AFI_BGP_LS
+    } else {
+        0u16
+    }
+}
+
+pub fn family_safi(family: u8) -> u8 {
+    if family == FAM_VPNV4 || family == FAM_VPNV6 {
+        SAFI_MPLS_VPN
+    } else if family == FAM_EVPN {
+        SAFI_EVPN
+    } else if family == FAM_FLOWSPEC4 || family == FAM_FLOWSPEC6 {
+        SAFI_FLOWSPEC
+    } else if family == FAM_BGPLS {
+        SAFI_BGP_LS
+    } else {
+        0u8
+    }
+}
+
+/// Canonical family name used in config, API, and CLI.
+pub fn family_name(family: u8) -> str {
+    if family == FAM_VPNV4 {
+        "l3vpn-ipv4-unicast"
+    } else if family == FAM_VPNV6 {
+        "l3vpn-ipv6-unicast"
+    } else if family == FAM_EVPN {
+        "l2vpn-evpn"
+    } else if family == FAM_FLOWSPEC4 {
+        "ipv4-flowspec"
+    } else if family == FAM_FLOWSPEC6 {
+        "ipv6-flowspec"
+    } else if family == FAM_BGPLS {
+        "ls"
+    } else {
+        "unknown"
+    }
+}
+
+/// Family id for a name or alias; `FAM_NONE` when it is not one of the new families.
+pub fn family_from_name(s: str) -> u8 {
+    if s == "l3vpn-ipv4-unicast" || s == "vpnv4" || s == "vpn-ipv4" {
+        FAM_VPNV4
+    } else if s == "l3vpn-ipv6-unicast" || s == "vpnv6" || s == "vpn-ipv6" {
+        FAM_VPNV6
+    } else if s == "l2vpn-evpn" || s == "evpn" {
+        FAM_EVPN
+    } else if s == "ipv4-flowspec" || s == "flowspec" || s == "flowspec4" {
+        FAM_FLOWSPEC4
+    } else if s == "ipv6-flowspec" || s == "flowspec6" {
+        FAM_FLOWSPEC6
+    } else if s == "ls" || s == "bgp-ls" || s == "bgpls" {
+        FAM_BGPLS
+    } else {
+        FAM_NONE
+    }
+}
+
+/// Parse a peer's `families` list into a mask. Unicast names are accepted and change nothing:
+/// IPv4 and IPv6 unicast are always negotiated.
+pub fn parse_families(names: Vec<str>) -> u16 fails { std.Malformed } {
+    let mask: u16 = 0u16
+    for i in 0u64..names.len() {
+        let n: str = names[i].clone()
+        if n == "ipv4-unicast" || n == "ipv6-unicast" || n == "ipv4" || n == "ipv6" {
+            continue
+        }
+        let f: u8 = family_from_name(n)
+        if f == FAM_NONE {
+            fail std.Malformed { at: i }
+        }
+        mask = mask | family_bit(f)
+    }
+    mask
+}
+
+pub fn family_mask_names(mask: u16) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1u64..=FAM_COUNT.to_u64() {
+        let f: u8 = i.to_u8()
+        if (mask & family_bit(f)) != 0u16 {
+            out.push(family_name(f))
+        }
+    }
+    out
+}
+
+pub fn family_is_flowspec(family: u8) -> bool {
+    family == FAM_FLOWSPEC4 || family == FAM_FLOWSPEC6
+}
+
+pub fn family_is_vpn(family: u8) -> bool {
+    family == FAM_VPNV4 || family == FAM_VPNV6
+}
+
+/// Families the OPEN message's Multiprotocol capabilities announce, as a mask.
+pub fn OpenMessage.family_mask(m: OpenMessage) -> u16 {
+    let mask: u16 = 0u16
+    for cap in m.capabilities {
+        if cap is .MultiProtocol { afi, safi } {
+            mask = mask | family_bit(family_from_afi_safi(afi, safi))
+        }
+    }
+    mask
+}
+
+/// Mask bits for IPv4 and IPv6 unicast, next to the [[family_bit]] ones, in Graceful Restart masks.
+pub const GR_V4_UNICAST: u16 = 0x4000u16
+pub const GR_V6_UNICAST: u16 = 0x8000u16
+pub const GR_UNICAST: u16 = 0xc000u16
+
+fn gr_bit(a: GrAfiState) -> u16 {
+    if a.safi == SAFI_UNICAST && a.afi == AFI_IPV4 {
+        GR_V4_UNICAST
+    } else if a.safi == SAFI_UNICAST && a.afi == AFI_IPV6 {
+        GR_V6_UNICAST
+    } else {
+        family_bit(family_from_afi_safi(a.afi, a.safi))
+    }
+}
+
+/// Families in the OPEN message's Graceful Restart capability: all that are listed, and those with
+/// the Forwarding State bit. Of several instances only the last counts (RFC 4724 §3).
+pub fn OpenMessage.gr_family_masks(m: OpenMessage) -> (u16, u16) {
+    let listed: u16 = 0u16
+    let forwarding: u16 = 0u16
+    for cap in m.capabilities {
+        if cap is .GracefulRestart { afis, .. } {
+            listed = 0u16
+            forwarding = 0u16
+            for a in afis {
+                listed = listed | gr_bit(a)
+                if (a.flags & GR_FLAG_FORWARDING) != 0u8 {
+                    forwarding = forwarding | gr_bit(a)
+                }
+            }
+        }
+    }
+    (listed, forwarding)
+}
+
+/// Restart State bit of the Graceful Restart capability (RFC 4724 §3), within its four flag bits.
+pub const GR_FLAG_RESTARTING: u8 = 0x8u8
+
+/// `true` if the sender says it has restarted.
+pub fn OpenMessage.gr_restarting(m: OpenMessage) -> bool {
+    let on: bool = false
+    for cap in m.capabilities {
+        if cap is .GracefulRestart { restart_flags, .. } {
+            on = (restart_flags & GR_FLAG_RESTARTING) != 0u8
+        }
+    }
+    on
+}
+
+/// Set the Restart State bit.
+pub fn OpenMessage.set_gr_restarting(mut m: OpenMessage) {
+    let caps: Vec<Capability> = []
+    for cap in m.capabilities {
+        if cap is .GracefulRestart { restart_flags, restart_time, afis } {
+            caps.push(.GracefulRestart { restart_flags: restart_flags | GR_FLAG_RESTARTING, restart_time, afis: afis.clone() })
+        } else {
+            caps.push(cap.clone())
+        }
+    }
+    m.capabilities = caps
+}
+
+/// Set the Forwarding State bit of the families in `mask`, and clear it for the others.
+pub fn OpenMessage.set_gr_forwarding(mut m: OpenMessage, mask: u16) {
+    let caps: Vec<Capability> = []
+    for cap in m.capabilities {
+        if cap is .GracefulRestart { restart_flags, restart_time, afis } {
+            let list: Vec<GrAfiState> = []
+            for a in afis {
+                let flags: u8 = if (gr_bit(a) & mask) != 0u16 { GR_FLAG_FORWARDING } else { 0u8 }
+                list.push(GrAfiState { afi: a.afi, safi: a.safi, flags })
+            }
+            caps.push(.GracefulRestart { restart_flags, restart_time, afis: list })
+        } else {
+            caps.push(cap.clone())
+        }
+    }
+    m.capabilities = caps
+}
+
+/// Add the configured families to an OPEN message (Multiprotocol and Graceful Restart entries).
+pub fn OpenMessage.add_families(mut m: OpenMessage, mask: u16) {
+    if mask == 0u16 {
+        return
+    }
+    let entries: Vec<GrAfiState> = []
+    for i in 1u64..=FAM_COUNT.to_u64() {
+        let f: u8 = i.to_u8()
+        if (mask & family_bit(f)) != 0u16 {
+            m.capabilities.push(.MultiProtocol { afi: family_afi(f), safi: family_safi(f) })
+            entries.push(GrAfiState { afi: family_afi(f), safi: family_safi(f), flags: 0u8 })
+        }
+    }
+    let caps: Vec<Capability> = []
+    for cap in m.capabilities {
+        if cap is .GracefulRestart { restart_flags, restart_time, afis } {
+            let all: Vec<GrAfiState> = afis.clone()
+            for e in entries {
+                all.push(e)
+            }
+            caps.push(.GracefulRestart { restart_flags, restart_time, afis: all })
+        } else {
+            caps.push(cap.clone())
+        }
+    }
+    m.capabilities = caps
+}
+
+/// One route of a non-unicast family.
+/// `raw` is the full wire NLRI (including any length or type octets); `key` is the part that
+/// identifies the route, so two NLRI with equal `family` and `key` replace each other.
+@derive(Eq, Show)
+pub struct FamilyNlri {
+    pub family: u8,
+    pub key: Vec<u8>,
+    pub raw: Vec<u8>,
+}
+
+/// Table key: family octet followed by the canonical route key.
+pub fn FamilyNlri.table_key(n: FamilyNlri) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n.key.len() + 1u64)
+    out.push(n.family)
+    for b in n.key {
+        out.push(b)
+    }
+    out
+}
+
+/// The NLRI as it must appear in MP_UNREACH_NLRI. VPN routes carry the RFC 8277 §2.4
+/// "withdraw" label; every other family repeats the announced NLRI.
+pub fn FamilyNlri.for_withdraw(n: FamilyNlri) -> FamilyNlri {
+    if !family_is_vpn(n.family) || n.key.len() < 9u64 {
+        return n.clone()
+    }
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n.key.len() + 3u64)
+    raw.push((n.key[8u64].to_u64() + 88u64).to_u8())
+    raw.push(0x80u8)
+    raw.push(0u8)
+    raw.push(0u8)
+    for i in 0u64..8u64 {
+        raw.push(n.key[i])
+    }
+    for i in 9u64..n.key.len() {
+        raw.push(n.key[i])
+    }
+    FamilyNlri { family: n.family, key: n.key.clone(), raw }
+}
+
+/// Human-readable NLRI, unique per route inside its family.
+pub fn FamilyNlri.to_text(n: FamilyNlri) -> str {
+    if family_is_vpn(n.family) {
+        if (try VpnNlri.from_nlri(n)) is .Ok(v) {
+            return v.to_text()
+        }
+    } else if n.family == FAM_EVPN {
+        if (try EvpnRoute.from_nlri(n)) is .Ok(v) {
+            return v.to_text()
+        }
+    } else if family_is_flowspec(n.family) {
+        if (try FlowspecNlri.from_nlri(n)) is .Ok(v) {
+            return v.to_text()
+        }
+    } else if n.family == FAM_BGPLS {
+        if (try LsNlri.from_nlri(n)) is .Ok(v) {
+            return v.to_text()
+        }
+    }
+    "0x${std.enc.hex_str(n.raw.view_of())}"
+}
+
+/// Result of decoding the NLRI field of one MP attribute.
+/// `routes` parsed cleanly. `withdraw` holds NLRI whose route key is known but whose remaining
+/// fields are unusable, so an earlier route with that key must go (RFC 7606 treat-as-withdraw).
+/// `dropped` counts delimited NLRI that identify no valid route (RFC 7606 §5.4 NLRI discard).
+@derive(Eq, Show)
+pub struct FamilyNlriList {
+    pub routes: Vec<FamilyNlri> = [],
+    pub withdraw: Vec<FamilyNlri> = [],
+    pub dropped: u64 = 0u64,
+}
+
+/// Decode the NLRI field of MP_REACH_NLRI (`withdrawing == false`) or MP_UNREACH_NLRI.
+/// Fails when the field cannot be split into NLRI, which RFC 7606 §5.3 answers with a session reset.
+/// `_single_label` has no effect any more: a VPN route always has exactly one label.
+pub fn decode_family_nlri(
+    family: u8,
+    data: [u8],
+    withdrawing: bool,
+    _single_label: bool,
+) -> FamilyNlriList fails { DecodeError } {
+    let out: FamilyNlriList = FamilyNlriList {}
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    while r.remaining() > 0u64 {
+        if family_is_vpn(family) {
+            out.routes.push(decode_vpn_nlri(family, mut r)?)
+        } else if family == FAM_EVPN {
+            decode_evpn_nlri(mut r, withdrawing, mut out)?
+        } else if family_is_flowspec(family) {
+            decode_flowspec_nlri(family, mut r, mut out)?
+        } else if family == FAM_BGPLS {
+            decode_ls_nlri(mut r, mut out)?
+        } else {
+            fail DecodeError.BadUpdate { subcode: 9u8 }
+        }
+    }
+    out
+}
+
+/// Second half of UPDATE decoding for MP_REACH_NLRI of a new family, once every attribute is known.
+/// `val` is the attribute value, already known to hold a complete next hop and reserved octet.
+fn finish_family_reach(
+    family: u8,
+    val: Vec<u8>,
+    dropped_withdrawals: bool,
+    mut attrs: Vec<PathAttr>,
+) fails { DecodeError } {
+    let dropped: bool = dropped_withdrawals
+    if family != FAM_NONE {
+        let nh_end: u64 = 4u64 + val[3u64].to_u64()
+        let nh: Vec<u8> = decode_family_next_hop(family, val.view_of()[4u64..nh_end])?
+        let list: FamilyNlriList = decode_family_nlri(family, val.view_of()[nh_end + 1u64..val.len()], false, false)?
+        dropped = dropped || list.dropped > 0u64
+        if !list.withdraw.is_empty() {
+            // One MP_UNREACH_NLRI per family, so a mirrored copy of the UPDATE stays valid.
+            let gone: Vec<FamilyNlri> = list.withdraw.clone()
+            let rest: Vec<PathAttr> = []
+            for a in attrs {
+                if a is .MpUnreachFamily { family: f, withdrawn } && f == family {
+                    for n in withdrawn {
+                        gone.push(n.clone())
+                    }
+                } else {
+                    rest.push(a.clone())
+                }
+            }
+            rest.push(.MpUnreachFamily { family, withdrawn: gone })
+            attrs = rest
+        }
+        attrs.push(.MpReachFamily { family, next_hop: nh, nlri: list.routes })
+    }
+    if dropped {
+        // An empty reach entry changes nothing, and keeps the UPDATE from looking like End-of-RIB.
+        attrs.push(.MpReachFamily { family: FAM_NONE, next_hop: [], nlri: [] })
+    }
+}
+
+/// Check and normalise the MP_REACH next hop of a family. Route distinguishers in VPN next hops
+/// are dropped; flowspec has none. Fails on a length the family does not define.
+pub fn decode_family_next_hop(family: u8, nh: [u8]) -> Vec<u8> fails { DecodeError } {
+    let n: u64 = nh.len()
+    if family_is_flowspec(family) {
+        return []
+    }
+    if family_is_vpn(family) {
+        if n == 12u64 || n == 24u64 {
+            return nh[8u64..n].to_vec()
+        }
+        if n == 48u64 {
+            // Global plus link-local, each with its own RD (RFC 4659 §3.2.1.1).
+            let out: Vec<u8> = nh[8u64..24u64].to_vec()
+            for i in 32u64..48u64 {
+                out.push(nh[i])
+            }
+            return out
+        }
+    } else if n == 4u64 || n == 16u64 || n == 32u64 {
+        return nh.to_vec()
+    }
+    fail DecodeError.BadUpdate { subcode: 8u8 }
+}
+
+/// Append the wire form of a next hop, adding zero RDs for VPN families (RFC 4364 §4.3.2).
+pub fn push_family_next_hop(family: u8, next_hop: [u8], mut out: std.bytes.Bytes) {
+    let is_vpn: bool = family_is_vpn(family)
+    let n: u64 = next_hop.len()
+    if family_is_flowspec(family) || n > 32u64 {
+        out.push_byte(0u8)
+    } else if is_vpn && n == 32u64 {
+        out.push_byte(48u8)
+        out.push_u64_be(0u64)
+        out.push_bytes(next_hop[0u64..16u64])
+        out.push_u64_be(0u64)
+        out.push_bytes(next_hop[16u64..32u64])
+    } else if is_vpn {
+        out.push_byte((n + 8u64).to_u8())
+        out.push_u64_be(0u64)
+        out.push_bytes(next_hop)
+    } else {
+        out.push_byte(n.to_u8())
+        out.push_bytes(next_hop)
+    }
+}
+
+/// Append the value of MP_REACH_NLRI for a family.
+pub fn push_mp_reach_family(family: u8, next_hop: [u8], nlri: Vec<FamilyNlri>, mut out: std.bytes.Bytes) {
+    out.push_u16_be(family_afi(family))
+    out.push_byte(family_safi(family))
+    push_family_next_hop(family, next_hop, mut out)
+    out.push_byte(0u8)
+    for n in nlri {
+        out.push_bytes(n.raw.view_of())
+    }
+}
+
+/// Append the value of MP_UNREACH_NLRI for a family.
+pub fn push_mp_unreach_family(family: u8, withdrawn: Vec<FamilyNlri>, mut out: std.bytes.Bytes) {
+    out.push_u16_be(family_afi(family))
+    out.push_byte(family_safi(family))
+    for n in withdrawn {
+        out.push_bytes(n.raw.view_of())
+    }
+}
+
+/// End-of-RIB marker of a family (RFC 4724 §2).
+pub fn UpdateMessage.eor_family(family: u8) -> UpdateMessage {
+    UpdateMessage { withdrawn: [], attrs: [.MpUnreachFamily { family, withdrawn: [] }], nlri: [] }
+}
+
+/// Family whose End-of-RIB marker this UPDATE is, or `FAM_NONE`.
+pub fn UpdateMessage.eor_family_of(u: UpdateMessage) -> u8 {
+    if !u.withdrawn.is_empty() || !u.nlri.is_empty() || u.attrs.len() != 1u64 || !(u.rfc7606_action is .Normal) {
+        return FAM_NONE
+    }
+    match u.attrs[0u64] {
+        .MpUnreachFamily { family, withdrawn } => if withdrawn.is_empty() { family } else { FAM_NONE },
+        _ => FAM_NONE,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Route distinguisher (RFC 4364 §4.2)
+// ---------------------------------------------------------------------------------------------
+
+/// 8-byte route distinguisher in network byte order.
+@derive(Copy, Eq, Hash, Show)
+pub struct RouteDistinguisher {
+    pub raw: u64,
+}
+
+/// Type 0: 2-byte AS and 4-byte assigned number.
+pub fn RouteDistinguisher.from_as2(asn: u16, num: u32) -> RouteDistinguisher {
+    RouteDistinguisher { raw: (asn.to_u64() << 32u64) | num.to_u64() }
+}
+
+/// Type 1: IPv4 address and 2-byte assigned number.
+pub fn RouteDistinguisher.from_ipv4(ip: u32, num: u16) -> RouteDistinguisher {
+    RouteDistinguisher { raw: (1u64 << 48u64) | (ip.to_u64() << 16u64) | num.to_u64() }
+}
+
+/// Type 2: 4-byte AS and 2-byte assigned number.
+pub fn RouteDistinguisher.from_as4(asn: u32, num: u16) -> RouteDistinguisher {
+    RouteDistinguisher { raw: (2u64 << 48u64) | (asn.to_u64() << 16u64) | num.to_u64() }
+}
+
+pub fn RouteDistinguisher.to_text(rd: RouteDistinguisher) -> str {
+    let typ: u64 = rd.raw >> 48u64
+    if typ == 0u64 {
+        "${(rd.raw >> 32u64) & 0xffffu64}:${rd.raw & 0xffffffffu64}"
+    } else if typ == 1u64 {
+        "${format_ipv4(((rd.raw >> 16u64) & 0xffffffffu64).to_u32())}:${rd.raw & 0xffffu64}"
+    } else if typ == 2u64 {
+        "${(rd.raw >> 16u64) & 0xffffffffu64}:${rd.raw & 0xffffu64}"
+    } else {
+        let out: str = "0x"
+        push_hex_u64_padded(rd.raw, mut out)
+        out
+    }
+}
+
+/// Parse `ASN:N`, `A.B.C.D:N`, or `0x` plus 16 hex digits. An AS above 65535 selects type 2.
+pub fn parse_rd(s: str) -> RouteDistinguisher fails { std.Malformed } {
+    if s.starts_with("0x") {
+        if s.len() != 18u64 {
+            fail std.Malformed { at: 0u64 }
+        }
+        return RouteDistinguisher { raw: parse_hex_u64(s[2u64..18u64])? }
+    }
+    let parts: Vec<str> = s.split(":")
+    if parts.len() != 2u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    if parts[0u64].contains(".") {
+        let ip: u32 = parse_ipv4(parts[0u64])?
+        return RouteDistinguisher.from_ipv4(ip, parse_uint_max(parts[1u64], 65535u64)?.to_u16())
+    }
+    let asn: u64 = parse_uint_max(parts[0u64], 0xffffffffu64)?
+    if asn <= 65535u64 {
+        RouteDistinguisher.from_as2(asn.to_u16(), parse_uint_max(parts[1u64], 0xffffffffu64)?.to_u32())
+    } else {
+        RouteDistinguisher.from_as4(asn.to_u32(), parse_uint_max(parts[1u64], 65535u64)?.to_u16())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Byte and text helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Decimal or `0x` hexadecimal unsigned integer no larger than `max`.
+pub fn parse_uint_max(s: str, max: u64) -> u64 fails { std.Malformed } {
+    let v: u64 = if s.starts_with("0x") {
+        parse_hex_u64(s[2u64..s.len()])?
+    } else {
+        let parsed: Option<u64> = try std.num.parse_u64(s)
+        let .Some(n) = parsed else { fail std.Malformed { at: 0u64 } }
+        n
+    }
+    if v > max {
+        fail std.Malformed { at: 0u64 }
+    }
+    v
+}
+
+pub fn push_u64_bytes(v: u64, width: u64, mut out: Vec<u8>) {
+    for i in 0u64..width {
+        out.push(((v >> ((width - 1u64 - i) * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+/// Big-endian integer from at most eight bytes.
+pub fn read_uint_be(b: [u8]) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..b.len() {
+        if i < 8u64 {
+            v = (v << 8u64) | b[i].to_u64()
+        }
+    }
+    v
+}
+
+pub fn prefix_octets(bits: u64) -> u64 {
+    (bits + 7u64) / 8u64
+}
+
+/// Copy the first `prefix_octets(bits)` octets of `raw`, clearing the bits past `bits`.
+/// `raw` must hold at least that many octets.
+pub fn mask_octets(raw: [u8], bits: u64) -> Vec<u8> {
+    let n: u64 = prefix_octets(bits)
+    let out: Vec<u8> = raw[0u64..n].to_vec()
+    let spare: u64 = n * 8u64 - bits
+    if n > 0u64 && spare > 0u64 {
+        let last: u8 = out[n - 1u64]
+        out[n - 1u64] = ((last.to_u64() >> spare) << spare).to_u8()
+    }
+    out
+}
+
+/// Text of a possibly truncated address: `v6` selects the family and missing octets are zero.
+pub fn format_addr_octets(v6: bool, raw: [u8]) -> str {
+    let total: u64 = if v6 { 16u64 } else { 4u64 }
+    let full: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0u64..total {
+        full.push(if i < raw.len() { raw[i] } else { 0u8 })
+    }
+    if v6 {
+        match (try Ipv6Addr.from_bytes(full.view_of())) {
+            .Ok(a) => format_ipv6(a),
+            .Err(_) => "::",
+        }
+    } else {
+        format_ipv4(read_uint_be(full.view_of()).to_u32())
+    }
+}
+
+/// Text of a next hop as stored in the table: empty for flowspec, `global%link-local` pairs show
+/// only the global address.
+pub fn format_next_hop_octets(nh: [u8]) -> str {
+    if nh.len() == 4u64 {
+        format_addr_octets(false, nh)
+    } else if nh.len() == 16u64 {
+        format_addr_octets(true, nh)
+    } else if nh.len() == 32u64 {
+        format_addr_octets(true, nh[0u64..16u64])
+    } else {
+        ""
+    }
+}
+
+/// Octets (4 or 16) of an IPv4 or IPv6 address.
+pub fn parse_ip_octets(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s.contains(":") {
+        return parse_ipv6(s)?.to_bytes()
+    }
+    let out: Vec<u8> = []
+    push_u64_bytes(parse_ipv4(s)?.to_u64(), 4u64, mut out)
+    out
+}
+
+/// Parse `address/len` into masked prefix octets, the length, and whether it is IPv6.
+pub fn parse_prefix_octets(s: str) -> (Vec<u8>, u8, bool) fails { std.Malformed } {
+    if s.contains(":") {
+        let p: Ipv6Prefix = parse_ipv6_prefix(s)?
+        (mask_octets(p.addr.to_bytes().view_of(), p.len.to_u64()), p.len, true)
+    } else {
+        let p: Prefix = parse_prefix(s)?
+        let full: Vec<u8> = []
+        push_u64_bytes(p.addr.to_u64(), 4u64, mut full)
+        (mask_octets(full.view_of(), p.len.to_u64()), p.len, false)
+    }
+}
+
+/// Colon-separated hex octets, as in MAC addresses and Ethernet segment identifiers.
+pub fn format_colon_hex(raw: [u8]) -> str {
+    let out: str = ""
+    for i in 0u64..raw.len() {
+        if i > 0u64 {
+            out.push(":")
+        }
+        out.push(std.enc.hex_str(raw[i..i + 1u64]))
+    }
+    out
+}
+
+pub fn parse_colon_hex(s: str, count: u64) -> Vec<u8> fails { std.Malformed } {
+    let parts: Vec<str> = s.split(":")
+    if parts.len() != count {
+        fail std.Malformed { at: 0u64 }
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..count {
+        if parts[i].is_empty() || parts[i].len() > 2u64 {
+            fail std.Malformed { at: i }
+        }
+        out.push(parse_hex_u64(parts[i])?.to_u8())
+    }
+    out
+}
+
+pub fn parse_hex_bytes(s: str) -> Vec<u8> fails { std.Malformed } {
+    let body: str = if s.starts_with("0x") { s[2u64..s.len()].clone() } else { s.clone() }
+    std.enc.hex_decode_vec(body)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attribute contents
+// ---------------------------------------------------------------------------------------------
+
+/// Leading octets of a prefix as a unicast prefix; missing octets are zero.
+fn octets_to_v4_prefix(octets: [u8], len: u8) -> Prefix {
+    let full: Vec<u8> = octets.to_vec()
+    if full.len() < 4u64 {
+        full.resize_u8(4u64, 0u8)
+    }
+    Prefix { addr: read_uint_be(full.view_of()[0u64..4u64]).to_u32(), len }
+}
+
+fn octets_to_v6_prefix(octets: [u8], len: u8) -> Ipv6Prefix {
+    let full: Vec<u8> = octets.to_vec()
+    if full.len() < 16u64 {
+        full.resize_u8(16u64, 0u8)
+    }
+    let addr: Ipv6Addr = Ipv6Addr { hi: read_uint_be(full.view_of()[0u64..8u64]), lo: read_uint_be(full.view_of()[8u64..16u64]) }
+    Ipv6Prefix { addr, len }
+}
+
+/// PMSI Tunnel attribute with a defined tunnel type and an identifier of that type (RFC 6514 §5).
+fn pmsi_tunnel_ok(b: [u8]) -> bool {
+    if b.len() < 5u64 {
+        return false
+    }
+    let t: u8 = b[1u64]
+    let id: [u8] = b[5u64..b.len()]
+    let n: u64 = id.len()
+    if t == 0u8 {
+        return n == 0u64
+    }
+    if t == 1u8 {
+        // RSVP-TE P2MP LSP: extended tunnel id, reserved, tunnel id, P2MP id.
+        return n == 12u64 || n == 24u64
+    }
+    if t == 2u8 || t == 7u8 {
+        return mldp_fec_ok(id)
+    }
+    if t >= 3u8 && t <= 5u8 {
+        // PIM: source or root address, and group.
+        return n == 8u64 || n == 32u64
+    }
+    if t == 6u8 {
+        return n == 4u64 || n == 16u64
+    }
+    // Types registered after RFC 6514, the experimental ones, and composite tunnels (RFC 8317: high
+    // bit plus a tunnel type) have identifiers this speaker does not know, so it cannot call them
+    // malformed.
+    t == 8u8 || (t >= 10u8 && t <= 13u8) || (t >= 0x7bu8 && t <= 0x7eu8)
+        || (t > 0x80u8 && t <= 0x8du8) || (t >= 0xfbu8 && t <= 0xfeu8)
+}
+
+/// One mLDP P2MP or MP2MP FEC element: type, address family, root address, opaque value (RFC 6388).
+fn mldp_fec_ok(id: [u8]) -> bool {
+    if id.len() < 6u64 {
+        return false
+    }
+    let addr_len: u64 = id[3u64].to_u64()
+    let opaque_at: u64 = 4u64 + addr_len + 2u64
+    if (addr_len != 4u64 && addr_len != 16u64) || id.len() < opaque_at {
+        return false
+    }
+    id.len() == opaque_at + read_uint_be(id[opaque_at - 2u64..opaque_at])
+}
+
+@derive(Copy, Eq, Show)
+enum PrefixSidCheck {
+    Good,
+    /// Malformed outside the SRv6 services: the attribute is ignored (RFC 8669 §6).
+    Ignore,
+    /// A malformed SRv6 Service TLV: the routes are treated as withdrawn (RFC 9252 §7).
+    Withdraw,
+}
+
+/// Check the TLVs of a PREFIX_SID attribute. Unknown types are never malformed.
+fn check_prefix_sid(b: [u8]) -> PrefixSidCheck {
+    let at: u64 = 0u64
+    let verdict: PrefixSidCheck = if b.len() < 3u64 { .Ignore } else { .Good }
+    while at < b.len() {
+        let service: bool = b[at] == 5u8 || b[at] == 6u8
+        let .Some(end) = sid_tlv_end(b, at) else {
+            return if service { .Withdraw } else { .Ignore }
+        }
+        if service && !srv6_service_ok(b[at + 3u64..end]) {
+            return .Withdraw
+        }
+        // Label-Index is 7 octets, Originator SRGB 2 plus a multiple of 6.
+        let n: u64 = end - at - 3u64
+        if (b[at] == 1u8 && n != 7u64) || (b[at] == 3u8 && (n < 8u64 || (n - 2u64) % 6u64 != 0u64)) {
+            verdict = .Ignore
+        }
+        at = end
+    }
+    verdict
+}
+
+/// End of the TLV at `at` (one type octet, two length octets), or `None` when it is cut off.
+fn sid_tlv_end(b: [u8], at: u64) -> Option<u64> {
+    if at + 3u64 > b.len() {
+        return .None
+    }
+    let end: u64 = at + 3u64 + read_uint_be(b[at + 1u64..at + 3u64])
+    if end > b.len() { .None } else { .Some(end) }
+}
+
+/// Value of an SRv6 L3 or L2 Service TLV: a reserved octet, then sub-TLVs (RFC 9252 §2, §3).
+fn srv6_service_ok(v: [u8]) -> bool {
+    if v.is_empty() {
+        return false
+    }
+    let at: u64 = 1u64
+    while at < v.len() {
+        let .Some(end) = sid_tlv_end(v, at) else { return false }
+        if v[at] == 1u8 {
+            // SRv6 SID Information: 21 fixed octets, then sub-sub-TLVs.
+            let info: [u8] = v[at + 3u64..end]
+            if info.len() < 21u64 {
+                return false
+            }
+            let j: u64 = 21u64
+            while j < info.len() {
+                let .Some(next) = sid_tlv_end(info, j) else { return false }
+                j = next
+            }
+        }
+        at = end
+    }
+    true
+}

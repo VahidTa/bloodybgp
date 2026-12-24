@@ -29,6 +29,21 @@ fn env_u16(name: str, default_val: u16) -> u16 needs { std.sys.Env } {
     }
 }
 
+/// An IPv6 address needs brackets in front of a port number.
+fn host_in_url(addr: str) -> str {
+    if addr.contains(":") { "[$addr]" } else { addr.clone() }
+}
+
+/// Port of the gRPC API: unlike the other ports, `0` is allowed and disables it.
+fn env_grpc_port(default_val: u16) -> Result<u16, str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("BLOODYBGP_GRPC_PORT") else { return .Ok(default_val) }
+    let parsed: Option<u16> = try std.num.parse_u16(raw)
+    match parsed {
+        .Some(v) => .Ok(v),
+        .None => .Err("BLOODYBGP_GRPC_PORT must be a port number, or 0 to disable the gRPC API"),
+    }
+}
+
 fn env_ipv4(name: str, default_ip: str) -> u32 needs { std.sys.Env } {
     let raw: str = std.sys.Env.var(name) ?? default_ip
     try {
@@ -44,6 +59,23 @@ fn env_ipv4(name: str, default_ip: str) -> u32 needs { std.sys.Env } {
     }
 }
 
+/// `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; anything else is an error, because guessing could
+/// switch a protection off.
+fn env_flag(name: str) -> Result<Option<bool>, str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .Ok(.None) }
+    parse_env_flag(name, raw)
+}
+
+fn parse_env_flag(name: str, raw: str) -> Result<Option<bool>, str> {
+    if raw == "1" || raw == "true" || raw == "yes" || raw == "on" {
+        return .Ok(.Some(true))
+    }
+    if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
+        return .Ok(.Some(false))
+    }
+    if raw.is_empty() { .Ok(.None) } else { .Err("$name must be true or false") }
+}
+
 fn find_config_path() -> Option<str> needs { std.sys.Env } {
     let args: Vec<str> = std.os.args()
     let i: u64 = 0u64
@@ -57,8 +89,16 @@ fn find_config_path() -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var("BLOODYBGP_CONFIG")
 }
 
+/// `-r` / `--graceful-restart`, the same option as in GoBGP and RustyBGP.
+fn graceful_restart_arg() -> bool needs { std.sys.Env } {
+    for a in std.os.args() {
+        if a == "-r" || a == "--graceful-restart" { return true }
+    }
+    false
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, std.tasks.PoolTasks } {
         let cfg_path_opt: Option<str> = find_config_path()
         let loaded_cfg: Option<DaemonConfig> = .None
         if cfg_path_opt is .Some(path) {
@@ -114,14 +154,55 @@ pub fn main() -> u8 {
                 return 1u8
             },
         }
-        let http_bind: std.sys.SocketAddr = try {
-            parse_ip_socket_addr(listen_addr, http_port)?
-        } catch {
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("bloodybgp: invalid listen address: $listen_addr")
+
+        // API listeners. Both use the same token, and neither may be reachable without one.
+        let file_cfg: GlobalConfigDto = match loaded_cfg {
+            .Some(c) => c.global.clone(),
+            .None => GlobalConfigDto { local_as, router_id: format_ipv4(router_id) },
+        }
+        let http_addr_set: str = std.sys.Env.var("BLOODYBGP_HTTP_LISTEN") ?? file_cfg.http_listen_addr
+        let http_addr: str = if http_addr_set.is_empty() { listen_addr.clone() } else { http_addr_set.clone() }
+        let grpc_addr: str = std.sys.Env.var("BLOODYBGP_GRPC_LISTEN") ?? file_cfg.grpc_listen_addr
+        let grpc_port: u16 = match env_grpc_port(file_cfg.grpc_port) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodybgp: $msg")
                 return 1u8
             },
         }
+        let auth: ApiAuth = match load_api_auth(file_cfg.api_token, file_cfg.api_token_file) {
+            .Ok(a) => a,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodybgp: $msg")
+                return 1u8
+            },
+        }
+        let http_bind: std.sys.SocketAddr = try {
+            parse_ip_socket_addr(http_addr, http_port)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodybgp: invalid HTTP listen address: $http_addr")
+                return 1u8
+            },
+        }
+        let grpc_bind: std.sys.SocketAddr = try {
+            parse_ip_socket_addr(grpc_addr, grpc_port)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodybgp: invalid gRPC listen address: $grpc_addr")
+                return 1u8
+            },
+        }
+        if check_api_listener("HTTP", http_bind, "$http_addr:$http_port", "BLOODYBGP_HTTP_LISTEN", auth) is .Err(msg) {
+            std.sys.Stdio.eprintln("bloodybgp: $msg")
+            return 1u8
+        }
+        if grpc_port != 0u16 && check_api_listener("gRPC", grpc_bind, "$grpc_addr:$grpc_port", "BLOODYBGP_GRPC_LISTEN", auth) is .Err(msg) {
+            std.sys.Stdio.eprintln("bloodybgp: $msg")
+            return 1u8
+        }
+        let tls_cert: str = std.sys.Env.var("BLOODYBGP_GRPC_TLS_CERT") ?? file_cfg.grpc_tls_cert
+        let tls_key: str = std.sys.Env.var("BLOODYBGP_GRPC_TLS_KEY") ?? file_cfg.grpc_tls_key
 
         let cfg: LocalConfig = LocalConfig {
             local_as,
@@ -134,12 +215,44 @@ pub fn main() -> u8 {
         if cfg_path_opt is .Some(p) {
             initial_state.config_path = .Some(p.clone())
         }
+        initial_state.api = ApiSettings {
+            http_listen_addr: http_addr_set.clone(),
+            grpc_listen_addr: grpc_addr.clone(),
+            grpc_port,
+            grpc_tls_cert: tls_cert.clone(),
+            grpc_tls_key: tls_key.clone(),
+            token_set: auth.is_required(),
+            token_file: std.sys.Env.var("BLOODYBGP_API_TOKEN_FILE") ?? file_cfg.api_token_file,
+        }
+        match env_flag("BLOODYBGP_EBGP_REQUIRES_POLICY") {
+            .Ok(v) => {
+                initial_state.ebgp_policy_env = v
+                initial_state.ebgp_requires_policy = v ?? EBGP_REQUIRES_POLICY_DEFAULT
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodybgp: $msg")
+                return 1u8
+            },
+        }
+        match env_flag("BLOODYBGP_GRACEFUL_RESTART") {
+            .Ok(v) => {
+                initial_state.graceful_restart_set = if graceful_restart_arg() { .Some(true) } else { v }
+                initial_state.graceful_restart = initial_state.graceful_restart_set ?? false
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodybgp: $msg")
+                return 1u8
+            },
+        }
         if loaded_cfg is .Some(dc) {
             let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
             if apply_daemon_config(mut initial_state, dc, now_ms) is .Err(msg) {
                 std.sys.Stdio.eprintln("bloodybgp: invalid config: $msg")
                 return 1u8
             }
+        }
+        if initial_state.graceful_restart {
+            initial_state.begin_restart()
         }
         let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move initial_state)
 
@@ -164,11 +277,21 @@ pub fn main() -> u8 {
         let http_listener: std.os.Fd = match http_listener_res {
             .Ok(fd) => fd,
             .Err(err) => {
-                std.sys.Stdio.eprintln("bloodybgp: failed to bind HTTP $listen_addr:$http_port: ${std.text.show(err)}")
+                std.sys.Stdio.eprintln("bloodybgp: failed to bind HTTP $http_addr:$http_port: ${std.text.show(err)}")
                 return 1u8
             },
         }
         defer std.sys.Net.close_quiet(move http_listener)
+
+        let grpc_opened: Result<GrpcListen, str> = open_grpc_listener(grpc_bind, "$grpc_addr:$grpc_port", grpc_port != 0u16, tls_cert, tls_key)
+        let grpc_listen: GrpcListen = match move grpc_opened {
+            .Ok(g) => g,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodybgp: $msg")
+                return 1u8
+            },
+        }
+        defer GrpcListen.close(move grpc_listen)
 
         let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
             std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
@@ -179,8 +302,20 @@ pub fn main() -> u8 {
         }
 
         std.sys.Stdio.eprintln("bloodybgp AS$local_as (router-id ${format_ipv4(router_id)})")
-        std.sys.Stdio.eprintln("  BGP-4 TCP:   $listen_addr:$bgp_port")
-        std.sys.Stdio.eprintln("  Control API: http://$listen_addr:$http_port")
+        std.sys.Stdio.eprintln("  BGP-4 TCP:   ${host_in_url(listen_addr)}:$bgp_port")
+        std.sys.Stdio.eprintln("  Control API: http://${host_in_url(http_addr)}:$http_port")
+        let auth_note: str = if auth.is_required() { "token required" } else { "no token, loopback only" }
+        if grpc_port != 0u16 {
+            let tls_note: str = if tls_cert.is_empty() { "cleartext" } else { "TLS" }
+            std.sys.Stdio.eprintln("  gRPC API:    ${host_in_url(grpc_addr)}:$grpc_port ($tls_note)")
+            if auth.is_required() && tls_cert.is_empty() && !is_loopback_addr(grpc_bind) {
+                std.sys.Stdio.eprintln("  warning: the gRPC API sends its token unencrypted over the network; set BLOODYBGP_GRPC_TLS_CERT and BLOODYBGP_GRPC_TLS_KEY")
+            }
+        }
+        std.sys.Stdio.eprintln("  API access:  $auth_note")
+        if auth.is_required() && !is_loopback_addr(http_bind) {
+            std.sys.Stdio.eprintln("  warning: the HTTP API has no TLS and sends its token unencrypted; put a TLS proxy in front of it, or bind it to loopback")
+        }
 
         let exit_code: u8 = 0u8
         let api_store: std.sync.Shared<std.sync.Mutex<DaemonState>> = store.share()
@@ -188,7 +323,13 @@ pub fn main() -> u8 {
             let bgp_task = fork {
                 run_bgp_engine(store.share(), listener, 10i64)
             }
-            provide { ApiApp(move api_store) } {
+            let log_task = fork {
+                run_log_printer(store.share())
+            }
+            let grpc_task = fork {
+                run_grpc_server(store.share(), grpc_listen, auth)
+            }
+            provide { AuthApiApp(auth, move api_store) } {
                 let served: u8 = match move sig_watcher_opt {
                     .Some(sw) => {
                         let res: u8 = try {
@@ -223,6 +364,8 @@ pub fn main() -> u8 {
                 }
                 exit_code = served
             }
+            std.tasks.Task.cancel(move grpc_task)
+            std.tasks.Task.cancel(move log_task)
             let shut_ms: u64 = std.sys.Clock.now() / 1_000_000u64
             std.sync.Shared.with_mutex(store, { mut d =>
                 d.begin_graceful_shutdown(shut_ms)

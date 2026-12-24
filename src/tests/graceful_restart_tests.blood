@@ -1,0 +1,199 @@
+/// Graceful Restart (RFC 4724) as the receiving speaker: what is kept, for how long, and what our own
+/// capability says.
+namespace bloodybgp
+
+/// OPEN of AS 65002 with a 60 s restart time, listing both unicast families, F bits as given.
+fn gr_open(ip: u32, forwarding: u16) -> OpenMessage {
+    let o: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, ip, .Some(60u16), false, false)
+    o.set_gr_forwarding(forwarding)
+    o
+}
+
+fn gr_connect(mut d: DaemonState, ip: u32, open: OpenMessage, now: u64) {
+    let _ = d.on_peer_connected(ip, now)
+    let _ = d.on_peer_message(ip, .Open(open.clone()), now)
+    let _ = d.on_peer_message(ip, .Keepalive, now)
+}
+
+/// Daemon with one peer that announced 203.0.113.0/24 and 2001:db8::/32 at 1 s.
+fn gr_daemon() -> (DaemonState, u32) fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig {
+        peer_ip: a, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x",
+        gr_enabled: true, gr_restart_time: 60u16,
+    })
+    // F is clear in a first OPEN; that must not stop the routes from being kept later.
+    gr_connect(mut d, a, gr_open(a, 0u16), 1_000u64)
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 1_010u64)
+    let _ = d.on_peer_message(a, .Update(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+        .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: parse_ipv6("2001:db8::2")?.to_bytes(), nlri: [parse_ipv6_prefix("2001:db8::/32")?] },
+    ] }), 1_011u64)
+    assert gr_counts(d) == (1u64, 1u64)
+    (d, a)
+}
+
+fn gr_counts(d: DaemonState) -> (u64, u64) {
+    (d.rib.prefix_count(), d.rib.v6_prefix_count())
+}
+
+test "GR: a peer that did not preserve forwarding state loses its stale routes at once" {
+    let (d, a): (DaemonState, u32) = gr_daemon()?
+    d.on_peer_disconnected(a, 2_000u64)
+    assert gr_counts(d) == (1u64, 1u64)
+    // F=1 for IPv6 only.
+    gr_connect(mut d, a, gr_open(a, GR_V6_UNICAST), 3_000u64)
+    assert gr_counts(d) == (0u64, 1u64)
+    assert d.peers[0u64].gr_active
+
+    // Family missing from the capability, and the capability missing altogether.
+    let (e, _): (DaemonState, u32) = gr_daemon()?
+    e.on_peer_disconnected(a, 2_000u64)
+    let partial: OpenMessage = gr_open(a, 0u16)
+    let caps: Vec<Capability> = []
+    for c in partial.capabilities {
+        if c is .GracefulRestart { .. } {
+            caps.push(.GracefulRestart { restart_flags: 0u8, restart_time: 60u16, afis: [
+                GrAfiState { afi: AFI_IPV4, safi: SAFI_UNICAST, flags: GR_FLAG_FORWARDING },
+            ] })
+        } else {
+            caps.push(c.clone())
+        }
+    }
+    partial.capabilities = caps
+    gr_connect(mut e, a, partial, 3_000u64)
+    assert gr_counts(e) == (1u64, 0u64)
+    let _ = e.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 3_010u64)
+    e.on_peer_disconnected(a, 4_000u64)
+    assert gr_counts(e) == (1u64, 0u64)
+    gr_connect(mut e, a, OpenMessage.new(65002u32, 90u16, a), 5_000u64)
+    assert gr_counts(e) == (0u64, 0u64)
+    assert !e.peers[0u64].gr_active
+}
+
+test "GR: the restart timer ends with the new session, End-of-RIB has its own limit" {
+    let (d, a): (DaemonState, u32) = gr_daemon()?
+    d.on_peer_disconnected(a, 2_000u64)
+    d.sweep_expired_gr(61_999u64)
+    assert gr_counts(d) == (1u64, 1u64)
+    gr_connect(mut d, a, gr_open(a, GR_UNICAST), 61_999u64)
+    // Restart time is over, but the peer is back and still sending.
+    d.sweep_expired_gr(62_000u64)
+    d.sweep_expired_gr(200_000u64)
+    assert gr_counts(d) == (1u64, 1u64)
+    // Each family has its own marker.
+    let _ = d.on_peer_message(a, .Update(UpdateMessage.eor_v4()), 200_001u64)
+    assert gr_counts(d) == (0u64, 1u64)
+    d.sweep_expired_gr(61_999u64 + GR_END_OF_RIB_MS - 1u64)
+    assert gr_counts(d) == (0u64, 1u64)
+    d.sweep_expired_gr(61_999u64 + GR_END_OF_RIB_MS)
+    assert gr_counts(d) == (0u64, 0u64)
+    assert !d.peers[0u64].gr_active
+
+    // No new session within the restart time.
+    let (e, _): (DaemonState, u32) = gr_daemon()?
+    e.on_peer_disconnected(a, 2_000u64)
+    e.sweep_expired_gr(62_000u64)
+    assert gr_counts(e) == (0u64, 0u64)
+}
+
+test "GR: a NOTIFICATION in either direction ends the session the normal way" {
+    // Received.
+    let (d, a): (DaemonState, u32) = gr_daemon()?
+    let _ = d.on_peer_message(a, .Notification(NotificationMessage { code: ERR_CEASE, subcode: 4u8, data: [] }), 2_000u64)
+    assert gr_counts(d) == (0u64, 0u64)
+    assert !d.peers[0u64].gr_active
+    // Sent, because the hold timer expired.
+    let (e, _): (DaemonState, u32) = gr_daemon()?
+    let (out, closing, _): (Vec<BgpMessage>, bool, bool) = e.on_peer_timer_tick(a, 100_000u64, 1_011u64, 1_011u64)
+    assert closing
+    assert out[0u64] is .Notification(_)
+    assert gr_counts(e) == (0u64, 0u64)
+    // Sent, because of a malformed message.
+    let (f, _): (DaemonState, u32) = gr_daemon()?
+    let _ = f.on_peer_decode_error(a, .BadUpdate { subcode: 1u8 }, 2_000u64)
+    assert gr_counts(f) == (0u64, 0u64)
+    // The loss of the connection that follows does not bring them back.
+    f.on_peer_disconnected(a, 2_001u64)
+    assert !f.peers[0u64].gr_active
+}
+
+test "GR: a refused reconnect attempt leaves kept routes and their deadline alone" {
+    let (d, a): (DaemonState, u32) = gr_daemon()?
+    d.on_peer_disconnected(a, 2_000u64)
+    let _ = d.on_peer_connected(a, 3_000u64)
+    let _ = d.on_peer_message(a, .Notification(NotificationMessage { code: ERR_CEASE, subcode: 7u8, data: [] }), 3_001u64)
+    assert gr_counts(d) == (1u64, 1u64)
+    assert d.peers[0u64].gr_deadline_ms == 62_000u64
+    // Unless the operator stops the peer.
+    assert d.disable_peer(a, 4_000u64)
+    assert gr_counts(d) == (0u64, 0u64)
+    let (e, _): (DaemonState, u32) = gr_daemon()?
+    assert e.disable_peer(a, 4_000u64)
+    assert gr_counts(e) == (0u64, 0u64)
+}
+
+fn gr_sent_flags(msgs: Vec<BgpMessage>) -> (u8, Vec<u8>) {
+    for m in msgs {
+        if m is .Open(o) {
+            for c in o.capabilities {
+                if c is .GracefulRestart { restart_flags, afis, .. } {
+                    let flags: Vec<u8> = []
+                    for x in afis {
+                        flags.push(x.flags)
+                    }
+                    return (restart_flags, flags)
+                }
+            }
+        }
+    }
+    (0xffu8, [])
+}
+
+test "GR: our Forwarding State bit is set only after an earlier session of this process" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let cfg: PeerConfig = fam_peer_cfg(a, 65002u32)
+    cfg.families = family_bit(FAM_VPNV4) | family_bit(FAM_EVPN)
+    assert d.add_peer(cfg)
+    assert gr_sent_flags(d.on_peer_connected(a, 1u64)) == (0u8, [0u8, 0u8, 0u8, 0u8])
+    // An attempt that never got established proves nothing.
+    d.on_peer_disconnected(a, 2u64)
+    assert gr_sent_flags(d.on_peer_connected(a, 3u64)) == (0u8, [0u8, 0u8, 0u8, 0u8])
+    let _ = d.on_peer_message(a, .Open(fam_open_msg(a, 65002u32, family_bit(FAM_VPNV4))), 4u64)
+    let _ = d.on_peer_message(a, .Keepalive, 5u64)
+    d.on_peer_disconnected(a, 6u64)
+    // IPv4, IPv6 and VPNv4 were in use, EVPN was not. The Restart State bit stays clear.
+    assert gr_sent_flags(d.on_peer_connected(a, 7u64)) == (0u8, [0x80u8, 0x80u8, 0x80u8, 0u8])
+}
+
+test "GR: a second connection of an established peer replaces the first (RFC 4724 section 5)" {
+    let (d, a): (DaemonState, u32) = gr_daemon()?
+    let old: u64 = d.current_session(a)
+    // The bare connection changes nothing; its OPEN decides.
+    assert d.accept_incoming_addr(.V4(a), 2_000u64) is .CollisionCandidate { .. }
+    assert d.current_session(a) == old
+    assert d.judge_candidate(a, a, d.restartable_session(a), 0u64) == .Promote
+    // Promotion treats the old connection as lost, so routes are kept.
+    d.on_session_disconnected(a, old, 2_000u64)
+    assert gr_counts(d) == (1u64, 1u64)
+    assert d.peers[0u64].gr_active
+    let _ = d.on_peer_connected(a, 2_001u64)
+    // The end of the old connection is no news.
+    d.on_session_disconnected(a, old, 2_001u64)
+    let _ = d.on_peer_message(a, .Open(gr_open(a, GR_UNICAST)), 2_002u64)
+    let _ = d.on_peer_message(a, .Keepalive, 2_003u64)
+    assert d.status().established_count == 1u64
+    assert gr_counts(d) == (1u64, 1u64)
+}
+
+test "GR: only the last instance of the capability counts" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let o: OpenMessage = gr_open(a, GR_UNICAST)
+    o.capabilities.push(.GracefulRestart { restart_flags: 0u8, restart_time: 7u16, afis: [
+        GrAfiState { afi: AFI_IPV4, safi: SAFI_UNICAST, flags: 0u8 },
+    ] })
+    assert o.gr_restart_time() == .Some(7u16)
+    assert o.gr_family_masks() == (GR_V4_UNICAST, 0u16)
+}

@@ -1,0 +1,364 @@
+/// EVPN NLRI, AFI 25 SAFI 70: route types 1-5 (RFC 7432, RFC 9136). NLRI of other types are
+/// discarded (RFC 7606 §5.4).
+namespace bloodybgp
+
+pub const EVPN_ETHERNET_AD: u8 = 1u8
+pub const EVPN_MAC_IP: u8 = 2u8
+pub const EVPN_MULTICAST: u8 = 3u8
+pub const EVPN_ETHERNET_SEGMENT: u8 = 4u8
+pub const EVPN_IP_PREFIX: u8 = 5u8
+
+/// Decoded EVPN route. `esi` is 10 octets, `mac` 6, IP fields 0 (absent), 4, or 16 octets.
+/// Labels are the whole 24-bit field: a VNI as is, or an MPLS label shifted left by four bits.
+@derive(Eq, Show)
+pub enum EvpnRoute {
+    EthernetAd { rd: RouteDistinguisher, esi: Vec<u8>, etag: u32, label: u32 },
+    MacIp {
+        rd: RouteDistinguisher,
+        esi: Vec<u8>,
+        etag: u32,
+        mac: Vec<u8>,
+        ip: Vec<u8>,
+        label1: u32,
+        label2: Option<u32>,
+    },
+    Multicast { rd: RouteDistinguisher, etag: u32, ip: Vec<u8> },
+    EthernetSegment { rd: RouteDistinguisher, esi: Vec<u8>, ip: Vec<u8> },
+    IpPrefix {
+        rd: RouteDistinguisher,
+        esi: Vec<u8>,
+        etag: u32,
+        /// Masked prefix octets, only as many as `len` needs.
+        prefix: Vec<u8>,
+        len: u8,
+        /// 4 or 16 octets; its size gives the address family. All zero when unused.
+        gateway: Vec<u8>,
+        label: u32,
+    },
+    /// Never produced by the decoder.
+    Unknown { route_type: u8, data: Vec<u8> },
+}
+
+pub fn EvpnRoute.route_type(e: EvpnRoute) -> u8 {
+    match e {
+        .EthernetAd { .. } => EVPN_ETHERNET_AD,
+        .MacIp { .. } => EVPN_MAC_IP,
+        .Multicast { .. } => EVPN_MULTICAST,
+        .EthernetSegment { .. } => EVPN_ETHERNET_SEGMENT,
+        .IpPrefix { .. } => EVPN_IP_PREFIX,
+        .Unknown { route_type, .. } => route_type,
+    }
+}
+
+pub fn evpn_route_type_name(t: u8) -> str {
+    match t {
+        1u8 => "ethernet-ad",
+        2u8 => "mac-ip",
+        3u8 => "multicast",
+        4u8 => "ethernet-segment",
+        5u8 => "ip-prefix",
+        _ => "unknown",
+    }
+}
+
+fn push_all(src: [u8], mut out: Vec<u8>) {
+    for b in src {
+        out.push(b)
+    }
+}
+
+fn octets_all_zero(b: [u8]) -> bool {
+    for x in b {
+        if x != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_ip_octets(ip: Vec<u8>, allow_empty: bool) -> bool {
+    ip.len() == 4u64 || ip.len() == 16u64 || (allow_empty && ip.is_empty())
+}
+
+/// Check field sizes. Call before [[EvpnRoute.to_nlri]] on a route built by hand.
+pub fn EvpnRoute.is_valid(e: EvpnRoute) -> bool {
+    let max_label: u32 = 0xffffffu32
+    match e {
+        .EthernetAd { esi, label, .. } => esi.len() == 10u64 && label <= max_label,
+        .MacIp { esi, mac, ip, label1, label2, .. } => {
+            esi.len() == 10u64
+                && mac.len() == 6u64
+                && valid_ip_octets(ip, true)
+                && label1 <= max_label
+                && (label2 ?? 0u32) <= max_label
+        },
+        .Multicast { ip, .. } => valid_ip_octets(ip, false),
+        .EthernetSegment { esi, ip, .. } => esi.len() == 10u64 && valid_ip_octets(ip, false),
+        .IpPrefix { esi, prefix, len, gateway, label, .. } => {
+            esi.len() == 10u64
+                && valid_ip_octets(gateway, false)
+                && len.to_u64() <= gateway.len() * 8u64
+                && prefix.len() == prefix_octets(len.to_u64())
+                && label <= max_label
+        },
+        .Unknown { route_type, data } => (route_type == 0u8 || route_type > 5u8) && data.len() <= 255u64,
+    }
+}
+
+/// Encode to canonical NLRI. The key leaves out labels, and for types 2 and 5 the ESI
+/// (RFC 7432 §7, RFC 9136 §3.1).
+pub fn EvpnRoute.to_nlri(e: EvpnRoute) -> FamilyNlri {
+    let body: Vec<u8> = []
+    let key: Vec<u8> = []
+    key.push(e.route_type())
+    match e {
+        .EthernetAd { rd, esi, etag, label } => {
+            push_u64_bytes(rd.raw, 8u64, mut body)
+            push_all(esi.view_of(), mut body)
+            push_u64_bytes(etag.to_u64(), 4u64, mut body)
+            push_all(body.view_of(), mut key)
+            push_u64_bytes(label.to_u64(), 3u64, mut body)
+        },
+        .MacIp { rd, esi, etag, mac, ip, label1, label2 } => {
+            push_u64_bytes(rd.raw, 8u64, mut body)
+            push_all(esi.view_of(), mut body)
+            push_u64_bytes(etag.to_u64(), 4u64, mut body)
+            body.push(48u8)
+            push_all(mac.view_of(), mut body)
+            body.push((ip.len() * 8u64).to_u8())
+            push_all(ip.view_of(), mut body)
+            evpn_mac_ip_key(body.view_of(), mut key)
+            push_u64_bytes(label1.to_u64(), 3u64, mut body)
+            if label2 is .Some(l2) {
+                push_u64_bytes(l2.to_u64(), 3u64, mut body)
+            }
+        },
+        .Multicast { rd, etag, ip } => {
+            push_u64_bytes(rd.raw, 8u64, mut body)
+            push_u64_bytes(etag.to_u64(), 4u64, mut body)
+            body.push((ip.len() * 8u64).to_u8())
+            push_all(ip.view_of(), mut body)
+            push_all(body.view_of(), mut key)
+        },
+        .EthernetSegment { rd, esi, ip } => {
+            push_u64_bytes(rd.raw, 8u64, mut body)
+            push_all(esi.view_of(), mut body)
+            body.push((ip.len() * 8u64).to_u8())
+            push_all(ip.view_of(), mut body)
+            push_all(body.view_of(), mut key)
+        },
+        .IpPrefix { rd, esi, etag, prefix, len, gateway, label } => {
+            push_u64_bytes(rd.raw, 8u64, mut body)
+            push_all(esi.view_of(), mut body)
+            push_u64_bytes(etag.to_u64(), 4u64, mut body)
+            body.push(len)
+            push_all(prefix.view_of(), mut body)
+            for _ in prefix.len()..gateway.len() {
+                body.push(0u8)
+            }
+            evpn_ip_prefix_key(body.view_of(), mut key)
+            push_all(gateway.view_of(), mut body)
+            push_u64_bytes(label.to_u64(), 3u64, mut body)
+        },
+        .Unknown { data, .. } => {
+            push_all(data.view_of(), mut body)
+            push_all(data.view_of(), mut key)
+        },
+    }
+    let raw: Vec<u8> = Vec.with_capacity<u8>(body.len() + 2u64)
+    raw.push(e.route_type())
+    raw.push(body.len().to_u8())
+    push_all(body.view_of(), mut raw)
+    FamilyNlri { family: FAM_EVPN, key, raw }
+}
+
+/// Type 2 key: RD, Ethernet tag, MAC length and MAC, IP length and IP. `body` ends after the IP.
+fn evpn_mac_ip_key(body: [u8], mut key: Vec<u8>) {
+    push_all(body[0u64..8u64], mut key)
+    push_all(body[18u64..body.len()], mut key)
+}
+
+/// Type 5 key: RD, Ethernet tag, prefix length and prefix. `body` ends after the prefix.
+fn evpn_ip_prefix_key(body: [u8], mut key: Vec<u8>) {
+    push_all(body[0u64..8u64], mut key)
+    push_all(body[18u64..body.len()], mut key)
+}
+
+enum EvpnParse {
+    /// Every field is usable.
+    Good(EvpnRoute),
+    /// The key fields are sound, the rest is not.
+    KeyOnly(EvpnRoute),
+    Bad,
+}
+
+fn evpn_ip_len_ok(bits: u64, allow_zero: bool) -> bool {
+    bits == 32u64 || bits == 128u64 || (allow_zero && bits == 0u64)
+}
+
+fn parse_evpn_body(route_type: u8, b: [u8]) -> EvpnParse {
+    let n: u64 = b.len()
+    if route_type == 0u8 || route_type > EVPN_IP_PREFIX {
+        return .Bad
+    }
+    if n < 8u64 {
+        return .Bad
+    }
+    let rd: RouteDistinguisher = RouteDistinguisher { raw: read_uint_be(b[0u64..8u64]) }
+    if route_type == EVPN_ETHERNET_AD {
+        if n < 22u64 {
+            return .Bad
+        }
+        let good: bool = n == 25u64
+        let route: EvpnRoute = .EthernetAd {
+            rd,
+            esi: b[8u64..18u64].to_vec(),
+            etag: read_uint_be(b[18u64..22u64]).to_u32(),
+            label: if good { read_uint_be(b[22u64..25u64]).to_u32() } else { 0u32 },
+        }
+        return if good { .Good(move route) } else { .KeyOnly(move route) }
+    }
+    if route_type == EVPN_MAC_IP {
+        if n < 30u64 || b[22u64] != 48u8 {
+            return .Bad
+        }
+        let ip_bits: u64 = b[29u64].to_u64()
+        let ip_end: u64 = 30u64 + ip_bits / 8u64
+        if !evpn_ip_len_ok(ip_bits, true) || n < ip_end {
+            return .Bad
+        }
+        let good: bool = n == ip_end + 3u64 || n == ip_end + 6u64
+        let route: EvpnRoute = .MacIp {
+            rd,
+            esi: b[8u64..18u64].to_vec(),
+            etag: read_uint_be(b[18u64..22u64]).to_u32(),
+            mac: b[23u64..29u64].to_vec(),
+            ip: b[30u64..ip_end].to_vec(),
+            label1: if good { read_uint_be(b[ip_end..ip_end + 3u64]).to_u32() } else { 0u32 },
+            label2: if n == ip_end + 6u64 {
+                .Some(read_uint_be(b[ip_end + 3u64..ip_end + 6u64]).to_u32())
+            } else {
+                .None
+            },
+        }
+        return if good { .Good(move route) } else { .KeyOnly(move route) }
+    }
+    if route_type == EVPN_MULTICAST {
+        if n < 13u64 {
+            return .Bad
+        }
+        let ip_bits: u64 = b[12u64].to_u64()
+        if !evpn_ip_len_ok(ip_bits, false) || n != 13u64 + ip_bits / 8u64 {
+            return .Bad
+        }
+        return .Good(.Multicast {
+            rd,
+            etag: read_uint_be(b[8u64..12u64]).to_u32(),
+            ip: b[13u64..n].to_vec(),
+        })
+    }
+    if route_type == EVPN_ETHERNET_SEGMENT {
+        if n < 19u64 {
+            return .Bad
+        }
+        let ip_bits: u64 = b[18u64].to_u64()
+        if !evpn_ip_len_ok(ip_bits, false) || n != 19u64 + ip_bits / 8u64 {
+            return .Bad
+        }
+        return .Good(.EthernetSegment { rd, esi: b[8u64..18u64].to_vec(), ip: b[19u64..n].to_vec() })
+    }
+    // Type 5: the NLRI is 34 octets for IPv4 and 58 for IPv6 (RFC 9136 §3.1).
+    let width: u64 = if n == 34u64 {
+        4u64
+    } else if n == 58u64 {
+        16u64
+    } else {
+        return .Bad
+    }
+    let plen: u8 = b[22u64]
+    if plen.to_u64() > width * 8u64 {
+        return .Bad
+    }
+    let esi: Vec<u8> = b[8u64..18u64].to_vec()
+    let gateway: Vec<u8> = b[23u64 + width..23u64 + 2u64 * width].to_vec()
+    let label: u32 = read_uint_be(b[23u64 + 2u64 * width..n]).to_u32()
+    // An ESI and a gateway address exclude each other (RFC 9136 §3.2).
+    let both: bool = !octets_all_zero(esi.view_of()) && !octets_all_zero(gateway.view_of())
+    let route: EvpnRoute = .IpPrefix {
+        rd,
+        esi,
+        etag: read_uint_be(b[18u64..22u64]).to_u32(),
+        prefix: mask_octets(b[23u64..23u64 + width], plen.to_u64()),
+        len: plen,
+        gateway,
+        label,
+    }
+    if both { .KeyOnly(move route) } else { .Good(move route) }
+}
+
+pub fn EvpnRoute.from_nlri(n: FamilyNlri) -> EvpnRoute fails { std.Malformed } {
+    if n.family != FAM_EVPN || n.raw.len() < 2u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    match parse_evpn_body(n.raw[0u64], n.raw.view_of()[2u64..n.raw.len()]) {
+        .Good(e) => e.clone(),
+        .KeyOnly(e) => e.clone(),
+        .Bad => fail std.Malformed { at: 2u64 },
+    }
+}
+
+fn decode_evpn_nlri(mut r: std.bytes.Reader, withdrawing: bool, mut out: FamilyNlriList) fails { DecodeError } {
+    let .Some(route_type) = r.u8() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    let .Some(len) = r.u8() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    let .Some(body) = r.take(len.to_u64()) else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    match parse_evpn_body(route_type, body) {
+        .Good(e) => out.routes.push(e.to_nlri()),
+        .KeyOnly(e) => {
+            // Only the key matters in a withdrawal.
+            if withdrawing {
+                out.routes.push(e.to_nlri())
+            } else {
+                out.withdraw.push(e.to_nlri())
+            }
+        },
+        .Bad => out.dropped += 1u64,
+    }
+}
+
+/// Type 5 route that names no way to forward: label 0 without a gateway, ESI, or Router's MAC
+/// (RFC 9136 §3.2 asks for treat-as-withdraw).
+pub fn evpn_prefix_route_unusable(n: FamilyNlri, has_router_mac: bool) -> bool {
+    if n.family != FAM_EVPN || has_router_mac {
+        return false
+    }
+    if (try EvpnRoute.from_nlri(n)) is .Ok(e) {
+        if e is .IpPrefix { esi, gateway, label, .. } {
+            return label == 0u32 && octets_all_zero(esi.view_of()) && octets_all_zero(gateway.view_of())
+        }
+    }
+    false
+}
+
+/// GoBGP-style text, for example `[type:mac-ip][rd:65000:1][etag:0][mac:aa:bb:cc:dd:ee:ff][ip:10.0.0.1]`.
+/// Shows the key fields only, so it is unique per route.
+pub fn EvpnRoute.to_text(e: EvpnRoute) -> str {
+    let kind: str = evpn_route_type_name(e.route_type())
+    match e {
+        .EthernetAd { rd, esi, etag, .. } => {
+            "[type:$kind][rd:${rd.to_text()}][esi:${format_colon_hex(esi.view_of())}][etag:$etag]"
+        },
+        .MacIp { rd, etag, mac, ip, .. } => {
+            "[type:$kind][rd:${rd.to_text()}][etag:$etag][mac:${format_colon_hex(mac.view_of())}][ip:${format_next_hop_octets(ip.view_of())}]"
+        },
+        .Multicast { rd, etag, ip } => {
+            "[type:$kind][rd:${rd.to_text()}][etag:$etag][ip:${format_next_hop_octets(ip.view_of())}]"
+        },
+        .EthernetSegment { rd, esi, ip } => {
+            "[type:$kind][rd:${rd.to_text()}][esi:${format_colon_hex(esi.view_of())}][ip:${format_next_hop_octets(ip.view_of())}]"
+        },
+        .IpPrefix { rd, etag, prefix, len, gateway, .. } => {
+            "[type:$kind][rd:${rd.to_text()}][etag:$etag][prefix:${format_addr_octets(gateway.len() == 16u64, prefix.view_of())}/$len]"
+        },
+        .Unknown { route_type, data } => "[type:$route_type][data:${std.enc.hex_str(data.view_of())}]",
+    }
+}

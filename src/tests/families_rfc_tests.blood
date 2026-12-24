@@ -1,0 +1,292 @@
+/// RFC conformance of the non-unicast families and of Graceful Restart: error handling, attribute
+/// propagation, forwarding-state bits, and MAC mobility.
+namespace bloodybgp
+
+/// Relay one VPNv4 route with an extra attribute from AS 65002 to AS 65003. Returns whether the
+/// route was announced, and the value of attribute `code` as announced (empty when absent).
+fn rfc_relay(attr: PathAttr, code: u8, ibgp: bool, prefix_sid: bool) -> (bool, str) fails { std.Malformed, DecodeError } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    for (p, asn) in [(a, 65002u32), (b, 65003u32)] {
+        let use_as: u32 = if ibgp { 65001u32 } else { asn }
+        let c: PeerConfig = fam_peer_cfg(p, use_as)
+        c.rr_client = ibgp
+        c.prefix_sid = prefix_sid
+        assert d.add_peer(c)
+        let _ = fam_up(mut d, p, use_as, ALL_FAMILIES, 1u64)
+    }
+    let u: UpdateMessage = fam_round_trip(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [attr.clone()])?)?
+    let _ = d.on_peer_message(a, .Update(u), 10u64)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    for m in out {
+        if m is .Update(x) {
+            for y in x.attrs {
+                if y is .Unknown { code: c, data, .. } && c == code {
+                    return (true, std.enc.hex_str(data.view_of()))
+                }
+            }
+            return (true, "")
+        }
+    }
+    (false, "")
+}
+
+fn rfc_opt(code: u8, hex: str) -> PathAttr fails { std.Malformed } {
+    .Unknown { flags: 0xc0u8, code, data: parse_hex_bytes(hex)? }
+}
+
+test "RFC 7606 section 3(c): wrong flags on known optional transitive attributes withdraw the route" {
+    let bodies: Vec<(u8, str)> = [
+        (7u8, "0000fdea0a000001"), (22u8, "00060000010a000001"), (25u8, "000220010db80000000000000000000000010064"),
+        (40u8, "0100070000000000000a"),
+    ]
+    for (code, hex) in bodies {
+        for flags in [0x80u8, 0x40u8, 0x00u8] {
+            let bad: PathAttr = .Unknown { flags, code, data: parse_hex_bytes(hex)? }
+            let (sent, _): (bool, str) = rfc_relay(bad, code, true, true)?
+            assert !sent
+        }
+        let (sent, v): (bool, str) = rfc_relay(rfc_opt(code, hex)?, code, true, true)?
+        assert sent
+        assert v == hex
+    }
+    // The same rule for a unicast route.
+    let u: UpdateMessage = UpdateMessage { withdrawn: [], nlri: [parse_prefix("10.0.0.0/8")?], attrs: [
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(1u32),
+        .Unknown { flags: 0x80u8, code: 7u8, data: parse_hex_bytes("0000fdea0a000001")? },
+    ] }
+    assert fam_round_trip(u)?.rfc7606_action == .TreatAsWithdraw
+    // The BGP-LS attribute stays "attribute discard" (RFC 9552 section 8.2.2).
+    let (ls, lv): (bool, str) = rfc_relay(rfc_opt(29u8, "0402000161")?, 29u8, true, false)?
+    assert ls
+    assert lv == ""
+}
+
+test "RFC 7606 section 7: empty community and cluster lists withdraw the route" {
+    let empties: Vec<PathAttr> = [.Communities([]), .ExtCommunities([]), .LargeCommunities([])]
+    for a in empties {
+        let (sent, _): (bool, str) = rfc_relay(a, 0u8, false, false)?
+        assert !sent
+        let (sent2, _): (bool, str) = rfc_relay(a, 0u8, true, false)?
+        assert !sent2
+    }
+    // CLUSTER_LIST: withdraw from an internal peer, attribute discard from an external one (7.10).
+    let u: UpdateMessage = fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [.ClusterList([])])?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message_with_opts(.Update(u), fam_wire_opts(), mut buf)
+    for external in [false, true] {
+        let o: WireOpts = fam_wire_opts()
+        o.external = external
+        let (m, _): (BgpMessage, u64) = decode_message_with_opts(buf.view_of(), o)?
+        match m {
+            .Update(x) => assert (x.rfc7606_action == .TreatAsWithdraw) == !external,
+            _ => assert false,
+        }
+    }
+}
+
+test "IPv6 extended communities (code 25): length and transitivity" {
+    let good: str = "000220010db80000000000000000000000010064"
+    let local: str = "400220010db80000000000000000000000010065"
+    let (s1, v1): (bool, str) = rfc_relay(rfc_opt(25u8, "$good$local")?, 25u8, false, false)?
+    assert s1
+    assert v1 == good
+    let (s2, v2): (bool, str) = rfc_relay(rfc_opt(25u8, "$good$local")?, 25u8, true, false)?
+    assert s2
+    assert v2 == "$good$local"
+    // Only non-transitive ones: the attribute disappears, the route does not.
+    let (s3, v3): (bool, str) = rfc_relay(rfc_opt(25u8, local)?, 25u8, false, false)?
+    assert s3
+    assert v3 == ""
+    for bad in ["", "00", "000220010db800000000000000000000000100", "${good}00"] {
+        let (s, _): (bool, str) = rfc_relay(rfc_opt(25u8, bad)?, 25u8, false, false)?
+        assert !s
+    }
+}
+
+test "PMSI Tunnel attribute content (RFC 6514 section 5)" {
+    // No tunnel, ingress replication v4 and v6, PIM-SSM, RSVP-TE P2MP, mLDP P2MP.
+    for good in ["0000000001", "00060000010a000001", "000600000120010db8000000000000000000000001", "00030000010a000001e8010101",
+        "000100000100000001000000020a000001", "00020000010600010 40a0000010003010000".replace(" ", "")] {
+        let (s, v): (bool, str) = rfc_relay(rfc_opt(22u8, good)?, 22u8, false, false)?
+        assert s
+        assert v == good
+    }
+    // Too short, undefined type, wrong endpoint size, trailing octet on "no tunnel", short PIM and
+    // RSVP-TE identifiers, mLDP address length and opaque length past the end.
+    for bad in ["", "00060000", "00c80000010a", "00060000010a0000", "000000000100", "00030000010a000001", "00010000010000",
+        "00020000010600010 90a0000010003010000".replace(" ", ""), "00020000010600010 40a0000010009010000".replace(" ", "")] {
+        let (s, _): (bool, str) = rfc_relay(rfc_opt(22u8, bad)?, 22u8, false, false)?
+        assert !s
+    }
+}
+
+test "Prefix-SID crosses an eBGP session only when configured (RFC 8669)" {
+    let label_index: str = "0100070000000000000a"
+    let (s1, v1): (bool, str) = rfc_relay(rfc_opt(40u8, label_index)?, 40u8, false, false)?
+    assert s1
+    assert v1 == ""
+    let (s2, v2): (bool, str) = rfc_relay(rfc_opt(40u8, label_index)?, 40u8, false, true)?
+    assert s2
+    assert v2 == label_index
+    let (s3, v3): (bool, str) = rfc_relay(rfc_opt(40u8, label_index)?, 40u8, true, false)?
+    assert s3
+    assert v3 == label_index
+}
+
+test "malformed SRv6 Service TLVs withdraw the route (RFC 9252 section 7)" {
+    // SRv6 L3 Service TLV: reserved, then SID Information (type 1) with 21 octets of value.
+    let sid: str = "00fc00000000010000000000000000000000001300"
+    let good: str = "05001900010015$sid"
+    let with_struct: str = "05002200010 01e${sid}0100062010100010 40".replace(" ", "")
+    for g in [good, with_struct, "05000100", "0600020009", "7f000101"] {
+        let (s, v): (bool, str) = rfc_relay(rfc_opt(40u8, g)?, 40u8, true, false)?
+        // `0600020009` ends inside a sub-TLV header.
+        assert s == (g != "0600020009")
+        if s { assert v == g }
+    }
+    // Empty service TLV, TLV past the attribute, short SID Information, sub-TLV and
+    // sub-sub-TLV past their parents.
+    for bad in ["050000", "0500220001", "0500180001001400fc000000000100000000000000000000000013", "05001900010016$sid", "05001d00010019${sid}01000920"] {
+        let (s, _): (bool, str) = rfc_relay(rfc_opt(40u8, bad)?, 40u8, true, false)?
+        assert !s
+    }
+    // Not looked at where the attribute is not accepted.
+    let (ignored, v): (bool, str) = rfc_relay(rfc_opt(40u8, "050000")?, 40u8, false, false)?
+    assert ignored
+    assert v == ""
+}
+
+// --- MAC mobility ------------------------------------------------------------------------------
+
+fn rfc_mac(mobility: str, esi: str, nh: u8, local_pref: u32) -> UpdateMessage fails { std.Malformed } {
+    let n: FamilyNlri = EvpnRoute.MacIp {
+        rd: parse_rd("65001:1")?, esi: parse_hex_bytes(esi)?, etag: 0u32,
+        mac: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8], ip: [], label1: 100u32, label2: .None,
+    }.to_nlri()
+    let attrs: Vec<PathAttr> = [
+        .MpReachFamily { family: FAM_EVPN, next_hop: [192u8, 0u8, 2u8, nh], nlri: [n] },
+        .Origin(.Igp), .AsPath([]), .LocalPref(local_pref),
+    ]
+    if !mobility.is_empty() {
+        attrs.push(.ExtCommunities([parse_family_ext_community("mac-mobility:$mobility")?]))
+    }
+    UpdateMessage { withdrawn: [], nlri: [], attrs }
+}
+
+/// Last next-hop octet of the best route after two clients announce the same MAC.
+fn rfc_mac_winner(first: UpdateMessage, second: UpdateMessage) -> (u8, u64) fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    for p in [a, b] {
+        let c: PeerConfig = fam_peer_cfg(p, 65001u32)
+        c.rr_client = true
+        assert d.add_peer(c)
+        let _ = fam_up(mut d, p, 65001u32, ALL_FAMILIES, 1u64)
+    }
+    let _ = d.on_peer_message(a, .Update(first.clone()), 10u64)
+    let _ = fam_sent(mut d, a)
+    let _ = d.on_peer_message(b, .Update(second.clone()), 11u64)
+    let (to_a, _): (Vec<str>, Vec<str>) = fam_sent(mut d, a)
+    (d.family_routes(FAM_EVPN)[0u64].next_hop[3u64], to_a.len())
+}
+
+test "EVPN MAC mobility decides the best path (RFC 7432 section 15)" {
+    let z: str = "00000000000000000000"
+    let e1: str = "01aabbccddeeff000100"
+    let e2: str = "01aabbccddeeff000200"
+    // A higher sequence number wins, even against LOCAL_PREF, and the old PE is told.
+    assert rfc_mac_winner(rfc_mac("", z, 2u8, 200u32)?, rfc_mac("5", z, 3u8, 100u32)?)? == (3u8, 1u64)
+    assert rfc_mac_winner(rfc_mac("5", z, 2u8, 100u32)?, rfc_mac("4", z, 3u8, 200u32)?)? == (2u8, 0u64)
+    // No community means sequence 0.
+    assert rfc_mac_winner(rfc_mac("0", z, 2u8, 100u32)?, rfc_mac("", z, 3u8, 200u32)?)? == (3u8, 1u64)
+    // Sequence numbers wrap around.
+    assert rfc_mac_winner(rfc_mac("4294967295", z, 2u8, 100u32)?, rfc_mac("1", z, 3u8, 100u32)?)? == (3u8, 1u64)
+    // A static address does not move.
+    assert rfc_mac_winner(rfc_mac("0:sticky", z, 2u8, 100u32)?, rfc_mac("9", z, 3u8, 200u32)?)? == (2u8, 0u64)
+    // Same sequence number: the lowest PE address if the segments differ, the usual steps if not.
+    assert rfc_mac_winner(rfc_mac("5", e1, 9u8, 200u32)?, rfc_mac("5", e2, 3u8, 100u32)?)? == (3u8, 1u64)
+    assert rfc_mac_winner(rfc_mac("5", e1, 9u8, 200u32)?, rfc_mac("5", e1, 3u8, 100u32)?)? == (9u8, 0u64)
+}
+
+// --- Next hop towards eBGP ----------------------------------------------------------------------
+
+/// Next hops announced to an eBGP peer for a VPN route, an EVPN route and a BGP-LS route.
+fn rfc_next_hops(mode: NextHopMode, ibgp: bool) -> Vec<str> fails { std.Malformed, DecodeError } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    let c: PeerConfig = fam_peer_cfg(b, if ibgp { 65001u32 } else { 65003u32 })
+    c.next_hop = mode
+    assert d.add_peer(c)
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, if ibgp { 65001u32 } else { 65003u32 }, ALL_FAMILIES, 5u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?), 10u64)
+    let _ = d.on_peer_message(a, .Update(fam_decode(VEC_EVPN)?), 11u64)
+    let _ = d.on_peer_message(a, .Update(fam_decode(VEC_LS)?), 12u64)
+    let out: Vec<str> = []
+    for f in [FAM_VPNV4, FAM_EVPN, FAM_BGPLS] {
+        out.push(format_next_hop_octets(d.family_adj_out(b, f)[0u64].next_hop.view_of()))
+    }
+    out
+}
+
+test "next hop towards eBGP: per-family default and per-peer setting" {
+    assert rfc_next_hops(.Default, false)? == ["192.0.2.1", "192.0.2.1", "1.1.1.1"]
+    assert rfc_next_hops(.Unchanged, false)? == ["192.0.2.1", "192.0.2.1", "192.0.2.1"]
+    assert rfc_next_hops(.SelfAddress, false)? == ["1.1.1.1", "1.1.1.1", "1.1.1.1"]
+    // iBGP never changes it.
+    assert rfc_next_hops(.SelfAddress, true)? == ["192.0.2.1", "192.0.2.1", "192.0.2.1"]
+}
+
+test "peer settings prefix_sid and next_hop: configuration, export, reload" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let cfg: DaemonConfig = DaemonConfig { peers: [
+        AddPeerRequest { peer_ip: "10.0.0.2", remote_as: 65002u32, families: ["evpn", "vpnv4"], prefix_sid: true, next_hop: "self" },
+        AddPeerRequest { peer_ip: "10.0.0.3", remote_as: 65003u32, families: ["vpnv4"] },
+    ] }
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+    let out: DaemonConfig = export_daemon_config(d)
+    assert out.peers[0u64].prefix_sid
+    assert out.peers[0u64].next_hop == "self"
+    assert !out.peers[1u64].prefix_sid
+    assert out.peers[1u64].next_hop == ""
+    cfg.peers[0u64].next_hop = "me"
+    assert apply_daemon_config(mut d, cfg, 2u64) is .Err(_)
+    // A reload that changes the setting re-advertises on a running session.
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 3u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 3u64)
+    let _ = d.on_peer_message(b, .Update(fam_vpn_update([65003u32], "10.1.0.0/16", 5u32, [])?), 4u64)
+    let _ = fam_sent(mut d, a)
+    assert format_next_hop_octets(d.family_adj_out(a, FAM_VPNV4)[0u64].next_hop.view_of()) == "1.1.1.1"
+    cfg.peers[0u64].next_hop = "unchanged"
+    assert apply_daemon_config(mut d, cfg, 5u64) is .Ok(_)
+    let (again, _): (Vec<str>, Vec<str>) = fam_sent(mut d, a)
+    assert again.len() == 1u64
+    assert format_next_hop_octets(d.family_adj_out(a, FAM_VPNV4)[0u64].next_hop.view_of()) == "192.0.2.1"
+}
+
+test "originating: one VPN label, and a PMSI tunnel on EVPN type 3 (RFC 8277, RFC 7432 section 11.2)" {
+    let two: FamilyRouteRequest = FamilyRouteRequest { rd: "65001:1", prefix: "10.0.0.0/8", labels: [100u32, 200u32], next_hop: "192.0.2.1" }
+    assert family_path_from_request(FAM_VPNV4, two, 1u64) is .Err(_)
+    two.labels = [100u32]
+    assert family_path_from_request(FAM_VPNV4, two, 1u64) is .Ok(_)
+    let imet: FamilyRouteRequest = FamilyRouteRequest { route_type: "multicast", rd: "65001:1", ip: "192.0.2.1", next_hop: "192.0.2.1" }
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    match family_path_from_request(FAM_EVPN, imet, 1u64) {
+        .Ok(p) => assert d.inject_family_route(p.clone()) is .Err(_),
+        .Err(_) => (),
+    }
+    assert d.fam_rib.is_empty()
+    imet.pmsi_label = .Some(1000u32)
+    match family_path_from_request(FAM_EVPN, imet, 1u64) {
+        .Ok(p) => assert d.inject_family_route(p.clone()) is .Ok(_),
+        .Err(_) => assert false,
+    }
+    assert d.family_routes(FAM_EVPN).len() == 1u64
+}

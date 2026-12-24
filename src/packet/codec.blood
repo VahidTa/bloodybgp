@@ -687,6 +687,9 @@ pub struct AsPathSegment {
     pub asns: Vec<u32>,
 }
 
+/// "Forwarding State" bit of [[GrAfiState]] flags.
+pub const GR_FLAG_FORWARDING: u8 = 0x80u8
+
 /// Graceful Restart per-AFI/SAFI state tuple (RFC 4724 §3).
 @derive(Copy, Eq, Show)
 pub struct GrAfiState {
@@ -720,6 +723,10 @@ pub struct WireOpts {
     pub four_byte_as: bool = true,
     pub add_path_v4: bool = false,
     pub add_path_v6: bool = false,
+    /// Negotiated non-unicast families, as a [[family_bit]] mask.
+    pub families: u16 = 0u16,
+    /// The peer is in another AS, so attributes that belong inside one AS are discarded.
+    pub external: bool = false,
 }
 
 /// BGP OPEN message (RFC 4271 §4.2).
@@ -759,6 +766,20 @@ pub fn OpenMessage.supports_ipv6(m: OpenMessage) -> bool {
     false
 }
 
+/// IPv4 unicast was offered, or no Multiprotocol capability was sent at all (plain BGP-4).
+pub fn OpenMessage.supports_ipv4(m: OpenMessage) -> bool {
+    let any_mp: bool = false
+    for cap in m.capabilities {
+        if cap is .MultiProtocol { afi, safi } {
+            if afi == AFI_IPV4 && safi == SAFI_UNICAST {
+                return true
+            }
+            any_mp = true
+        }
+    }
+    !any_mp
+}
+
 pub fn OpenMessage.supports_route_refresh(m: OpenMessage) -> bool {
     for cap in m.capabilities {
         if cap is .RouteRefresh {
@@ -769,12 +790,14 @@ pub fn OpenMessage.supports_route_refresh(m: OpenMessage) -> bool {
 }
 
 pub fn OpenMessage.gr_restart_time(m: OpenMessage) -> Option<u16> {
+    // Only the last instance counts (RFC 4724 §3).
+    let found: Option<u16> = .None
     for cap in m.capabilities {
         if cap is .GracefulRestart { restart_time, .. } {
-            return .Some(restart_time)
+            found = .Some(restart_time)
         }
     }
-    .None
+    found
 }
 
 pub fn OpenMessage.add_path_flags(m: OpenMessage, afi: u16, safi: u8) -> u8 {
@@ -843,6 +866,9 @@ pub fn OpenMessage.new(local_as: u32, hold_time: u16, bgp_id: u32) -> OpenMessag
 pub enum UpdateAction {
     Normal,
     TreatAsWithdraw,
+    /// Unrecognized well-known attribute, the only one in `attrs`: the session must be reset
+    /// (RFC 4271 §6.3).
+    SessionReset,
 }
 
 /// BGP path attribute (RFC 4271 §5.1, RFC 4360, RFC 4456, RFC 4760, RFC 8092).
@@ -862,6 +888,9 @@ pub enum PathAttr {
     ExtCommunities(Vec<ExtCommunity>),
     LargeCommunities(Vec<LargeCommunity>),
     Unknown { flags: u8, code: u8, data: Vec<u8> },
+    /// MP_REACH_NLRI and MP_UNREACH_NLRI of a negotiated non-unicast family (see `nlri.blood`).
+    MpReachFamily { family: u8, next_hop: Vec<u8>, nlri: Vec<FamilyNlri> },
+    MpUnreachFamily { family: u8, withdrawn: Vec<FamilyNlri> },
 }
 
 /// BGP UPDATE message (RFC 4271 §4.3, RFC 7606, RFC 7911).
@@ -893,11 +922,15 @@ pub fn UpdateMessage.eor_v6() -> UpdateMessage {
 }
 
 pub fn UpdateMessage.is_eor_v4(u: UpdateMessage) -> bool {
+    // An UPDATE left empty by RFC 7606 error handling is not a marker.
     u.withdrawn.is_empty() && u.attrs.is_empty() && u.nlri.is_empty()
+        && u.rfc7606_action is .Normal && u.discarded_attrs == 0u8
 }
 
 pub fn UpdateMessage.is_eor_v6(u: UpdateMessage) -> bool {
-    if !u.withdrawn.is_empty() || !u.nlri.is_empty() || u.attrs.len() != 1u64 {
+    if !u.withdrawn.is_empty() || !u.nlri.is_empty() || u.attrs.len() != 1u64
+        || u.discarded_attrs != 0u8 || !(u.rfc7606_action is .Normal)
+    {
         return false
     }
     match u.attrs[0u64] {
@@ -941,6 +974,7 @@ pub enum DecodeError {
     UnknownType { msg_type: u8 },
     BadOpen { subcode: u8 },
     BadUpdate { subcode: u8 },
+    /// A malformed NOTIFICATION. RFC 4271 §6.4: it must not be answered with another one.
     Truncated,
 }
 
@@ -955,12 +989,12 @@ fn push_prefix(p: Prefix, mut out: std.bytes.Bytes) {
 }
 
 fn decode_prefix(mut r: std.bytes.Reader) -> Prefix fails { DecodeError } {
-    let .Some(plen) = r.u8() else { fail DecodeError.Truncated }
+    let .Some(plen) = r.u8() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
     if plen > 32u8 {
         fail DecodeError.BadUpdate { subcode: 10u8 }
     }
     let nbytes: u64 = ((plen.to_u64() + 7u64) / 8u64)
-    let .Some(raw) = r.take(nbytes) else { fail DecodeError.Truncated }
+    let .Some(raw) = r.take(nbytes) else { fail DecodeError.BadUpdate { subcode: 10u8 } }
     let addr: u32 = 0u32
     for i in 0u64..nbytes {
         let shift: u32 = ((3u64 - i) * 8u64).to_u32()
@@ -985,12 +1019,12 @@ fn push_ipv6_prefix(p: Ipv6Prefix, mut out: std.bytes.Bytes) {
 }
 
 fn decode_ipv6_prefix(mut r: std.bytes.Reader) -> Ipv6Prefix fails { DecodeError } {
-    let .Some(plen) = r.u8() else { fail DecodeError.Truncated }
+    let .Some(plen) = r.u8() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
     if plen > 128u8 {
         fail DecodeError.BadUpdate { subcode: 10u8 }
     }
     let nbytes: u64 = (plen.to_u64() + 7u64) / 8u64
-    let .Some(raw) = r.take(nbytes) else { fail DecodeError.Truncated }
+    let .Some(raw) = r.take(nbytes) else { fail DecodeError.BadUpdate { subcode: 10u8 } }
     let hi: u64 = 0u64
     let lo: u64 = 0u64
     for i in 0u64..nbytes {
@@ -1153,8 +1187,27 @@ fn encode_attr(
             }
         },
         .Unknown { flags, code, data } => {
+            if code == ATTR_AGGREGATOR && !four_byte_as && data.len() == 8u64 {
+                push_two_byte_aggregator(flags, data, mut out)
+                return
+            }
             push_attr_header(flags, code, data.len(), mut out)
             out.push_bytes(data.view_of())
+        },
+        .MpReachFamily { family, next_hop, nlri } => {
+            if family == FAM_NONE {
+                return
+            }
+            let val: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_mp_reach_family(family, next_hop.view_of(), nlri, mut val)
+            push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, val.len(), mut out)
+            out.push_bytes(val.view_of())
+        },
+        .MpUnreachFamily { family, withdrawn } => {
+            let val: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_mp_unreach_family(family, withdrawn, mut val)
+            push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MP_UNREACH_NLRI, val.len(), mut out)
+            out.push_bytes(val.view_of())
         },
     }
 }
@@ -1261,6 +1314,9 @@ pub fn encode_message_with_opts(msg: BgpMessage, opts: WireOpts, mut out: std.by
             for attr in upd.attrs {
                 encode_attr(attr, opts, upd.mp_reach_path_ids, upd.mp_unreach_path_ids, mut out)
             }
+            if !opts.four_byte_as {
+                push_as4_attrs(upd.attrs, mut out)
+            }
             let alen: u64 = out.len() - (alen_at + 2u64)
             out.put_u16_be(alen_at, alen.to_u16())
 
@@ -1298,27 +1354,31 @@ pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.By
 
 fn decode_open(body: [u8]) -> OpenMessage fails { DecodeError } {
     let r: std.bytes.Reader = std.bytes.Reader.new(body)
-    let .Some(version) = r.u8() else { fail DecodeError.Truncated }
-    let .Some(my_as) = r.u16_be() else { fail DecodeError.Truncated }
-    let .Some(hold_time) = r.u16_be() else { fail DecodeError.Truncated }
-    let .Some(bgp_id) = r.u32_be() else { fail DecodeError.Truncated }
-    let .Some(opt_len) = r.u8() else { fail DecodeError.Truncated }
+    let .Some(version) = r.u8() else { fail DecodeError.BadOpen { subcode: 0u8 } }
+    let .Some(my_as) = r.u16_be() else { fail DecodeError.BadOpen { subcode: 0u8 } }
+    let .Some(hold_time) = r.u16_be() else { fail DecodeError.BadOpen { subcode: 0u8 } }
+    let .Some(bgp_id) = r.u32_be() else { fail DecodeError.BadOpen { subcode: 0u8 } }
+    let .Some(opt_len) = r.u8() else { fail DecodeError.BadOpen { subcode: 0u8 } }
     if r.remaining() != opt_len.to_u64() {
         fail DecodeError.BadOpen { subcode: 0u8 }
     }
-    let .Some(opt_bytes) = r.take(opt_len.to_u64()) else { fail DecodeError.Truncated }
+    let .Some(opt_bytes) = r.take(opt_len.to_u64()) else { fail DecodeError.BadOpen { subcode: 0u8 } }
     let caps: Vec<Capability> = []
     let opr: std.bytes.Reader = std.bytes.Reader.new(opt_bytes)
     while opr.remaining() > 0u64 {
-        let .Some(param_type) = opr.u8() else { fail DecodeError.Truncated }
-        let .Some(param_len) = opr.u8() else { fail DecodeError.Truncated }
-        let .Some(param_val) = opr.take(param_len.to_u64()) else { fail DecodeError.Truncated }
+        let .Some(param_type) = opr.u8() else { fail DecodeError.BadOpen { subcode: 0u8 } }
+        let .Some(param_len) = opr.u8() else { fail DecodeError.BadOpen { subcode: 0u8 } }
+        let .Some(param_val) = opr.take(param_len.to_u64()) else { fail DecodeError.BadOpen { subcode: 0u8 } }
+        if param_type != OPT_PARAM_CAPABILITY {
+            // RFC 4271 §6.2: Unsupported Optional Parameter.
+            fail DecodeError.BadOpen { subcode: 4u8 }
+        }
         if param_type == OPT_PARAM_CAPABILITY {
             let cr: std.bytes.Reader = std.bytes.Reader.new(param_val)
             while cr.remaining() > 0u64 {
-                let .Some(code) = cr.u8() else { fail DecodeError.Truncated }
-                let .Some(clen) = cr.u8() else { fail DecodeError.Truncated }
-                let .Some(cval) = cr.take(clen.to_u64()) else { fail DecodeError.Truncated }
+                let .Some(code) = cr.u8() else { fail DecodeError.BadOpen { subcode: 0u8 } }
+                let .Some(clen) = cr.u8() else { fail DecodeError.BadOpen { subcode: 0u8 } }
+                let .Some(cval) = cr.take(clen.to_u64()) else { fail DecodeError.BadOpen { subcode: 0u8 } }
                 if code == CAP_MULTI_PROTOCOL && cval.len() == 4u64 {
                     let mr: std.bytes.Reader = std.bytes.Reader.new(cval)
                     let afi: u16 = mr.u16_be() ?? 0u16
@@ -1370,16 +1430,19 @@ fn decode_as_path(val: [u8], four_byte_as: bool) -> Vec<AsPathSegment> fails { D
     while r.remaining() > 0u64 {
         let .Some(seg_type) = r.u8() else { fail DecodeError.BadUpdate { subcode: 11u8 } }
         let .Some(count) = r.u8() else { fail DecodeError.BadUpdate { subcode: 11u8 } }
-        if seg_type != AS_SET && seg_type != AS_SEQUENCE {
+        // An empty segment (RFC 7606 §7.2) and AS 0 (RFC 7607 §2) are malformed too.
+        if (seg_type != AS_SET && seg_type != AS_SEQUENCE) || count == 0u8 {
             fail DecodeError.BadUpdate { subcode: 11u8 }
         }
         let asns: Vec<u32> = Vec.with_capacity<u32>(count.to_u64())
         for _ in 0u64..count.to_u64() {
             if width == 4u64 {
                 let .Some(a) = r.u32_be() else { fail DecodeError.BadUpdate { subcode: 11u8 } }
+                if a == 0u32 { fail DecodeError.BadUpdate { subcode: 11u8 } }
                 asns.push(a)
             } else {
                 let .Some(a) = r.u16_be() else { fail DecodeError.BadUpdate { subcode: 11u8 } }
+                if a == 0u16 { fail DecodeError.BadUpdate { subcode: 11u8 } }
                 asns.push(a.to_u32())
             }
         }
@@ -1392,7 +1455,7 @@ fn canonical_attr_flags(code: u8) -> Option<u8> {
     match code {
         1u8 | 2u8 | 3u8 | 5u8 | 6u8 => .Some(ATTR_FLAG_TRANSITIVE),
         4u8 | 9u8 | 10u8 | 14u8 | 15u8 => .Some(ATTR_FLAG_OPTIONAL),
-        8u8 | 16u8 | 32u8 => .Some(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE),
+        7u8 | 8u8 | 16u8 | 22u8 | 25u8 | 32u8 | 40u8 => .Some(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE),
         _ => .None,
     }
 }
@@ -1427,6 +1490,12 @@ fn convert_to_treat_as_withdraw(
             .MpUnreachNlri { afi, safi, withdrawn: v6_wd } => {
                 out_attrs.push(.MpUnreachNlri { afi, safi, withdrawn: v6_wd })
             },
+            .MpReachFamily { family, nlri: fam_nlri, .. } => {
+                out_attrs.push(.MpUnreachFamily { family, withdrawn: fam_nlri })
+            },
+            .MpUnreachFamily { family, withdrawn: fam_wd } => {
+                out_attrs.push(.MpUnreachFamily { family, withdrawn: fam_wd })
+            },
             _ => (),
         }
     }
@@ -1449,21 +1518,21 @@ fn convert_to_treat_as_withdraw(
 fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeError } {
     let four_byte_as: bool = opts.four_byte_as
     let r: std.bytes.Reader = std.bytes.Reader.new(body)
-    let .Some(wlen) = r.u16_be() else { fail DecodeError.Truncated }
-    let .Some(wbytes) = r.take(wlen.to_u64()) else { fail DecodeError.Truncated }
+    let .Some(wlen) = r.u16_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+    let .Some(wbytes) = r.take(wlen.to_u64()) else { fail DecodeError.BadUpdate { subcode: 1u8 } }
     let withdrawn: Vec<Prefix> = []
     let withdrawn_path_ids: Vec<u32> = []
     let wr: std.bytes.Reader = std.bytes.Reader.new(wbytes)
     while wr.remaining() > 0u64 {
         if opts.add_path_v4 {
-            let .Some(pid) = wr.u32_be() else { fail DecodeError.Truncated }
+            let .Some(pid) = wr.u32_be() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
             withdrawn_path_ids.push(pid)
         }
         withdrawn.push(decode_prefix(mut wr)?)
     }
 
-    let .Some(alen) = r.u16_be() else { fail DecodeError.Truncated }
-    let .Some(abytes) = r.take(alen.to_u64()) else { fail DecodeError.Truncated }
+    let .Some(alen) = r.u16_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+    let .Some(abytes) = r.take(alen.to_u64()) else { fail DecodeError.BadUpdate { subcode: 1u8 } }
     let attrs: Vec<PathAttr> = []
     let mp_reach_path_ids: Vec<u32> = []
     let mp_unreach_path_ids: Vec<u32> = []
@@ -1474,6 +1543,11 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
     let seen_hi: Vec<u8> = []
     let treat_as_withdraw: bool = false
     let discarded_attrs: u8 = 0u8
+    let fam_reach: u8 = FAM_NONE
+    let fam_reach_val: Vec<u8> = []
+    let fam_dropped: bool = false
+    let mp_reach_nlri: bool = false
+    let as4_seen: bool = false
 
     while ar.remaining() > 0u64 {
         let .Some(flags) = ar.u8() else {
@@ -1487,13 +1561,13 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
         let attr_len: u64 = if (flags & ATTR_FLAG_EXTENDED) != 0u8 {
             let .Some(n) = ar.u16_be() else {
                 treat_as_withdraw = true
-                break
+                    break
             }
             n.to_u64()
         } else {
             let .Some(n) = ar.u8() else {
                 treat_as_withdraw = true
-                break
+                    break
             }
             n.to_u64()
         }
@@ -1528,7 +1602,13 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             if code == ATTR_MP_REACH_NLRI || code == ATTR_MP_UNREACH_NLRI {
                 fail DecodeError.BadUpdate { subcode: 1u8 }
             }
-            discarded_attrs = discarded_attrs + 1u8
+            discarded_attrs = std.num.min(discarded_attrs, 254u8) + 1u8
+            continue
+        }
+
+        if opts.external && (code == ATTR_LOCAL_PREF || code == ATTR_ORIGINATOR_ID || code == ATTR_CLUSTER_LIST) {
+            // RFC 7606 §7.5, §7.9, §7.10: discard these from an external peer, well-formed or not.
+            discarded_attrs = std.num.min(discarded_attrs, 254u8) + 1u8
             continue
         }
 
@@ -1586,12 +1666,12 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
         } else if code == ATTR_ATOMIC_AGGREGATE {
             if val.len() != 0u64 {
                 // RFC 7606 §7.7: discard malformed ATOMIC_AGGREGATE
-                discarded_attrs = discarded_attrs + 1u8
+                discarded_attrs = std.num.min(discarded_attrs, 254u8) + 1u8
                 continue
             }
             attrs.push(.AtomicAggregate)
         } else if code == ATTR_COMMUNITIES {
-            if (val.len() % 4u64) != 0u64 {
+            if val.is_empty() || (val.len() % 4u64) != 0u64 {
                 treat_as_withdraw = true
                 continue
             }
@@ -1611,8 +1691,13 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             let id: u32 = ordr.u32_be() ?? 0u32
             attrs.push(.OriginatorId(id))
         } else if code == ATTR_CLUSTER_LIST {
-            if (val.len() % 4u64) != 0u64 {
-                treat_as_withdraw = true
+            if val.is_empty() || (val.len() % 4u64) != 0u64 {
+                // Only an internal peer's CLUSTER_LIST matters (RFC 7606 §7.10).
+                if opts.external {
+                    discarded_attrs = std.num.min(discarded_attrs, 254u8) + 1u8
+                } else {
+                    treat_as_withdraw = true
+                }
                 continue
             }
             let clr: std.bytes.Reader = std.bytes.Reader.new(val)
@@ -1630,6 +1715,16 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             let .Some(nh_raw) = mpr.take(nh_len.to_u64()) else { fail DecodeError.BadUpdate { subcode: 1u8 } }
             let nh_vec: Vec<u8> = nh_raw.to_vec()
             let .Some(_) = mpr.u8() else { fail DecodeError.BadUpdate { subcode: 1u8 } } // reserved
+            mp_reach_nlri = mpr.remaining() > 0u64
+            if opts.families != 0u16 {
+                let fam: u8 = family_from_afi_safi(afi, safi)
+                if (opts.families & family_bit(fam)) != 0u16 {
+                    // Parsed after the loop, together with what it does to withdrawals.
+                    fam_reach = fam
+                    fam_reach_val = val.to_vec()
+                    continue
+                }
+            }
             let mp_nlri: Vec<Ipv6Prefix> = []
             if afi == AFI_IPV6 && safi == SAFI_UNICAST {
                 if nh_len != 16u8 && nh_len != 32u8 {
@@ -1648,6 +1743,16 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             let mpu: std.bytes.Reader = std.bytes.Reader.new(val)
             let .Some(afi) = mpu.u16_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
             let .Some(safi) = mpu.u8() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+            if opts.families != 0u16 {
+                let fam: u8 = family_from_afi_safi(afi, safi)
+                if (opts.families & family_bit(fam)) != 0u16 {
+                    let list: FamilyNlriList = decode_family_nlri(fam, val[mpu.pos()..val.len()], true, false)?
+                    // Keep "only malformed NLRI" apart from an End-of-RIB marker.
+                    fam_dropped = fam_dropped || list.dropped > 0u64
+                    attrs.push(.MpUnreachFamily { family: fam, withdrawn: list.routes })
+                    continue
+                }
+            }
             let mp_wd: Vec<Ipv6Prefix> = []
             if afi == AFI_IPV6 && safi == SAFI_UNICAST {
                 while mpu.remaining() > 0u64 {
@@ -1660,7 +1765,7 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             }
             attrs.push(.MpUnreachNlri { afi, safi, withdrawn: mp_wd })
         } else if code == ATTR_EXT_COMMUNITIES {
-            if (val.len() % 8u64) != 0u64 {
+            if val.is_empty() || (val.len() % 8u64) != 0u64 {
                 treat_as_withdraw = true
                 continue
             }
@@ -1672,7 +1777,7 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             }
             attrs.push(.ExtCommunities(move ecs))
         } else if code == ATTR_LARGE_COMMUNITIES {
-            if (val.len() % 12u64) != 0u64 {
+            if val.is_empty() || (val.len() % 12u64) != 0u64 {
                 treat_as_withdraw = true
                 continue
             }
@@ -1685,25 +1790,59 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
                 lcs.push(LargeCommunity { global_admin: ga, local_data1: d1, local_data2: d2 })
             }
             attrs.push(.LargeCommunities(move lcs))
+        } else if code == ATTR_IPV6_EXT_COMMUNITIES && (val.is_empty() || (val.len() % 20u64) != 0u64) {
+            treat_as_withdraw = true
+        } else if code == ATTR_AGGREGATOR {
+            match normalize_aggregator(flags, val, four_byte_as) {
+                .Some(a) => attrs.push(a),
+                .None => discarded_attrs = std.num.min(discarded_attrs, 254u8) + 1u8, // RFC 7606 §7.7
+            }
+        } else if code == ATTR_AS4_PATH || code == ATTR_AS4_AGGREGATOR {
+            // RFC 6793 §4.1, §6: only meaningful from a 2-byte speaker; discarded when malformed.
+            if four_byte_as {
+                discarded_attrs = std.num.min(discarded_attrs, 254u8) + 1u8
+            } else {
+                as4_seen = true
+            }
         } else {
+            if (flags & ATTR_FLAG_OPTIONAL) == 0u8 && !is_known_optional_attr(code) {
+                // RFC 4271 §6.3: Unrecognized Well-known Attribute, with the attribute as data.
+                return UpdateMessage {
+                    withdrawn: [], attrs: [.Unknown { flags, code, data: val.to_vec() }], nlri: [], rfc7606_action: .SessionReset,
+                }
+            }
             attrs.push(.Unknown { flags, code, data: val.to_vec() })
         }
+    }
+    if as4_seen {
+        discarded_attrs = std.num.min(discarded_attrs, 253u8) + merge_as4_attrs(abytes, mut attrs)
     }
 
     let nlri: Vec<Prefix> = []
     let nlri_path_ids: Vec<u32> = []
     while r.remaining() > 0u64 {
         if opts.add_path_v4 {
-            let .Some(pid) = r.u32_be() else { fail DecodeError.Truncated }
+            let .Some(pid) = r.u32_be() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
             nlri_path_ids.push(pid)
         }
         nlri.push(decode_prefix(mut r)?)
+    }
+    if opts.families != 0u16 {
+        finish_family_reach(fam_reach, fam_reach_val, fam_dropped, mut attrs)?
+    }
+    if treat_as_withdraw && nlri.is_empty() && !mp_reach_nlri {
+        // RFC 7606 §5.2: with a malformed attribute and no reachable NLRI we cannot trust that the
+        // NLRI were found, so the session must be reset.
+        fail DecodeError.BadUpdate { subcode: 1u8 }
     }
     // Missing well-known mandatory attributes (RFC 7606 §3(d)): ORIGIN and AS_PATH for any
     // reachable NLRI, plus NEXT_HOP when IPv4 NLRI is present.
     let has_mp_nlri: bool = false
     for attr in attrs {
         if attr is .MpReachNlri { nlri: v6_nlri, .. } && !v6_nlri.is_empty() {
+            has_mp_nlri = true
+        }
+        if attr is .MpReachFamily { nlri: fam_nlri, .. } && !fam_nlri.is_empty() {
             has_mp_nlri = true
         }
     }
@@ -1788,6 +1927,10 @@ pub fn decode_message_with_opts(buf: [u8], opts: WireOpts) -> (BgpMessage, u64) 
         fail DecodeError.Incomplete
     }
     let body: [u8] = buf[BGP_HEADER_LEN..msg_len]
+    // Smallest OPEN and UPDATE (RFC 4271 §6.1).
+    if (msg_type == MSG_OPEN && msg_len < 29u64) || (msg_type == MSG_UPDATE && msg_len < 23u64) {
+        fail DecodeError.BadLength { len: len_u16 }
+    }
     let msg: BgpMessage = match msg_type {
         1u8 => .Open(decode_open(body)?),
         2u8 => .Update(decode_update(body, opts)?),

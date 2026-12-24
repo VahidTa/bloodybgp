@@ -1,0 +1,578 @@
+/// Shared helpers and family-independent tests of the non-unicast families: negotiation, table
+/// behaviour, sessions, policies, configuration and the control API.
+namespace bloodybgp
+
+fn fam_all_names() -> Vec<str> {
+    ["l3vpn-ipv4-unicast", "l3vpn-ipv6-unicast", "l2vpn-evpn", "ipv4-flowspec", "ipv6-flowspec", "ls"]
+}
+
+fn fam_wire_opts() -> WireOpts {
+    WireOpts { families: ALL_FAMILIES }
+}
+
+/// Decode one UPDATE given as hex wire octets.
+fn fam_decode(hex: str) -> UpdateMessage fails { std.Malformed, DecodeError } {
+    let raw: Vec<u8> = parse_hex_bytes(hex)?
+    let (msg, used): (BgpMessage, u64) = decode_message_with_opts(raw.view_of(), fam_wire_opts())?
+    assert used == raw.len()
+    match msg {
+        .Update(u) => u.clone(),
+        _ => UpdateMessage { withdrawn: [], attrs: [], nlri: [] },
+    }
+}
+
+fn fam_reach_of(u: UpdateMessage) -> (Vec<u8>, Vec<FamilyNlri>) {
+    for a in u.attrs {
+        if a is .MpReachFamily { next_hop, nlri, .. } {
+            return (next_hop.clone(), nlri.clone())
+        }
+    }
+    ([], [])
+}
+
+fn fam_unreach_of(u: UpdateMessage) -> Vec<FamilyNlri> {
+    for a in u.attrs {
+        if a is .MpUnreachFamily { withdrawn, .. } {
+            return withdrawn.clone()
+        }
+    }
+    []
+}
+
+/// Encode then decode an UPDATE.
+fn fam_round_trip(u: UpdateMessage) -> UpdateMessage fails { DecodeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message_with_opts(.Update(u.clone()), fam_wire_opts(), mut buf)
+    let (msg, _): (BgpMessage, u64) = decode_message_with_opts(buf.view_of(), fam_wire_opts())?
+    match msg {
+        .Update(v) => v.clone(),
+        _ => UpdateMessage { withdrawn: [], attrs: [], nlri: [] },
+    }
+}
+
+fn fam_peer_cfg(ip: u32, asn: u32) -> PeerConfig {
+    PeerConfig {
+        peer_ip: ip, peer_port: 1790u16, remote_as: asn, hold_time: 90u16, passive: true, description: "f",
+        gr_enabled: true, gr_restart_time: 60u16, families: ALL_FAMILIES,
+    }
+}
+
+fn fam_open_msg(ip: u32, asn: u32, families: u16) -> OpenMessage {
+    let o: OpenMessage = OpenMessage.new_with_caps(asn, 90u16, ip, .Some(60u16), false, false)
+    o.add_families(families)
+    o.set_gr_forwarding(ALL_FAMILIES)
+    o
+}
+
+/// Bring a configured peer up; returns what the daemon sent once established.
+fn fam_up(mut d: DaemonState, ip: u32, asn: u32, families: u16, now: u64) -> Vec<BgpMessage> {
+    let _ = d.on_peer_connected(ip, now)
+    let _ = d.on_peer_message(ip, .Open(fam_open_msg(ip, asn, families)), now + 1u64)
+    let out: Vec<BgpMessage> = d.on_peer_message(ip, .Keepalive, now + 2u64)
+    let (more, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(ip)
+    for m in more {
+        out.push(m.clone())
+    }
+    out
+}
+
+/// Family UPDATEs queued for a peer, split into announced and withdrawn NLRI texts.
+fn fam_sent(mut d: DaemonState, ip: u32) -> (Vec<str>, Vec<str>) {
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(ip)
+    let up: Vec<str> = []
+    let down: Vec<str> = []
+    for m in out {
+        if m is .Update(u) {
+            let (_, reach): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+            for n in reach {
+                up.push(n.to_text())
+            }
+            for n in fam_unreach_of(u) {
+                down.push(n.to_text())
+            }
+        }
+    }
+    (up, down)
+}
+
+fn fam_vpn_nlri(rd: str, prefix: str, label: u32) -> FamilyNlri fails { std.Malformed } {
+    VpnNlri.new(parse_rd(rd)?, prefix, [label])?.to_nlri()
+}
+
+fn fam_vpn_update(as_path: Vec<u32>, prefix: str, label: u32, extra: Vec<PathAttr>) -> UpdateMessage fails { std.Malformed } {
+    let attrs: Vec<PathAttr> = [
+        .MpReachFamily { family: FAM_VPNV4, next_hop: [192u8, 0u8, 2u8, 1u8], nlri: [fam_vpn_nlri("65000:1", prefix, label)?] },
+        .Origin(.Igp),
+        .AsPath(if as_path.is_empty() { [] } else { [AsPathSegment { is_set: false, asns: as_path.clone() }] }),
+        .LocalPref(100u32),
+    ]
+    for a in extra {
+        attrs.push(a.clone())
+    }
+    UpdateMessage { withdrawn: [], attrs, nlri: [] }
+}
+
+/// Feed every truncation and many single-octet corruptions of an UPDATE through the decoder, and
+/// through a daemon with a second peer when it decodes. The property is "never trap"; a route
+/// that comes out must also survive being shown, re-encoded and decoded.
+fn fam_abuse(hex: str) fails { std.Malformed } {
+    let good: Vec<u8> = parse_hex_bytes(hex)?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let _ = d.add_peer(fam_peer_cfg(a, 65002u32))
+    let _ = d.add_peer(fam_peer_cfg(b, 65003u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 10u64)
+    let masks: Vec<u8> = [0x01u8, 0x08u8, 0x80u8, 0xffu8]
+    for cut in 23u64..good.len() {
+        // Keep the message framing consistent, so the damage reaches the attribute parser.
+        let m: Vec<u8> = good[0u64..cut].to_vec()
+        m[16u64] = (cut / 256u64).to_u8()
+        m[17u64] = (cut % 256u64).to_u8()
+        m[21u64] = ((cut - 23u64) / 256u64).to_u8()
+        m[22u64] = ((cut - 23u64) % 256u64).to_u8()
+        fam_feed(mut d, a, m)
+    }
+    for i in 19u64..good.len() {
+        for x in masks {
+            let m: Vec<u8> = good.clone()
+            m[i] = m[i] ^ x
+            fam_feed(mut d, a, m)
+        }
+    }
+    assert d.peers.len() == 2u64
+}
+
+fn fam_feed(mut d: DaemonState, from: u32, raw: Vec<u8>) {
+    let res: Option<(BgpMessage, u64)> = try decode_message_with_opts(raw.view_of(), fam_wire_opts())
+    let .Some((msg, used)) = res else { return }
+    assert used <= raw.len()
+    let _ = d.on_peer_message(from, msg.clone(), 100u64)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(d.peers[1u64].config.peer_ip)
+    for m in out {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_message_with_opts(m, fam_wire_opts(), mut buf)
+        assert buf.len() <= BGP_MAX_MSG_LEN
+        let again: Option<(BgpMessage, u64)> = try decode_message_with_opts(buf.view_of(), fam_wire_opts())
+        assert again is .Some(_)
+    }
+    for f in 1u8..=FAM_COUNT {
+        let paths: Vec<FamilyPath> = d.family_adj_in(from, f)
+        assert d.family_views(paths).len() == paths.len()
+    }
+    // Start the next case with an empty table, so the cost does not grow with every survivor.
+    d.drop_family_routes(from)
+    let _ = d.drain_peer_outbox(d.peers[1u64].config.peer_ip)
+}
+
+test "family names map to ids and back" {
+    for n in fam_all_names() {
+        let id: u8 = family_from_name(n)
+        assert id != FAM_NONE
+        assert family_name(id) == n
+        assert family_from_afi_safi(family_afi(id), family_safi(id)) == id
+    }
+    assert family_from_name("evpn") == FAM_EVPN
+    assert family_from_name("nonsense") == FAM_NONE
+    assert (try parse_families(["l2vpn-evpn", "bogus"])) is .Err(_)
+    assert parse_families(["ipv4-unicast"])? == 0u16
+}
+
+test "families are off by default and only negotiated when both sides enable them" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let cfg: PeerConfig = fam_peer_cfg(a, 65002u32)
+    cfg.families = 0u16
+    assert d.add_peer(cfg)
+    let first: Vec<BgpMessage> = d.on_peer_connected(a, 1u64)
+    match first[0u64] {
+        .Open(o) => assert o.family_mask() == 0u16,
+        _ => assert false,
+    }
+    let _ = d.on_peer_message(a, .Open(fam_open_msg(a, 65002u32, ALL_FAMILIES)), 2u64)
+    let _ = d.on_peer_message(a, .Keepalive, 3u64)
+    assert d.peers[0u64].fsm.neg_families == 0u16
+    // An UPDATE for a family that was not negotiated is not imported.
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?), 4u64)
+    assert d.fam_rib.is_empty()
+
+    let e: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert e.add_peer(fam_peer_cfg(a, 65002u32))
+    let out: Vec<BgpMessage> = fam_up(mut e, a, 65002u32, family_bit(FAM_EVPN) | family_bit(FAM_VPNV4), 1u64)
+    assert e.peers[0u64].fsm.neg_families == family_bit(FAM_EVPN) | family_bit(FAM_VPNV4)
+    // One End-of-RIB marker per negotiated family.
+    let eors: Vec<u8> = []
+    for m in out {
+        if m is .Update(u) && u.eor_family_of() != FAM_NONE {
+            eors.push(u.eor_family_of())
+        }
+    }
+    assert eors.len() == 2u64
+    assert eors.contains(FAM_EVPN) && eors.contains(FAM_VPNV4)
+}
+
+test "decoding without the family negotiated leaves the old behaviour alone" {
+    let raw: Vec<u8> = parse_hex_bytes(VEC_VPNV4)?
+    let (msg, _): (BgpMessage, u64) = decode_message_with_opts(raw.view_of(), WireOpts {})?
+    match msg {
+        .Update(u) => {
+            let (_, n): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+            assert n.is_empty()
+        },
+        _ => assert false,
+    }
+}
+
+test "family table: relay, replacement, suppression, loops, withdrawal" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    assert d.add_peer(fam_peer_cfg(b, 65003u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 10u64)
+    let u: UpdateMessage = fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?
+    let _ = d.on_peer_message(a, .Update(u.clone()), 20u64)
+    let (up1, down1): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert up1 == ["65000:1:10.1.0.0/16"]
+    assert down1.is_empty()
+    // Split horizon.
+    let (back, _): (Vec<str>, Vec<str>) = fam_sent(mut d, a)
+    assert back.is_empty()
+    // The same route again is not re-advertised.
+    let _ = d.on_peer_message(a, .Update(u.clone()), 21u64)
+    let (up2, down2): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert up2.is_empty() && down2.is_empty()
+    // A new label replaces the route in place: the label is not part of the key.
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 6u32, [])?), 22u64)
+    let (up3, _): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert up3.len() == 1u64
+    assert d.family_routes(FAM_VPNV4).len() == 1u64
+    assert VpnNlri.from_nlri(d.family_routes(FAM_VPNV4)[0u64].nlri)?.labels == [6u32]
+    // eBGP export: own AS prepended, no LOCAL_PREF, next hop kept.
+    let adv: Vec<FamilyPath> = d.family_adj_out(b, FAM_VPNV4)
+    assert adv.len() == 1u64
+    assert adv[0u64].as_path == [AsPathSegment { is_set: false, asns: [65001u32, 65002u32] }]
+    assert adv[0u64].next_hop == [192u8, 0u8, 2u8, 1u8]
+    // A replacement that is rejected (AS loop) withdraws the previous route.
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32, 65001u32], "10.1.0.0/16", 6u32, [])?), 23u64)
+    let (up4, down4): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert up4.is_empty()
+    assert down4 == ["65000:1:10.1.0.0/16"]
+    assert d.fam_rib.is_empty()
+    // Explicit withdrawal, with the label a withdrawal carries.
+    let _ = d.on_peer_message(a, .Update(u.clone()), 24u64)
+    let _ = fam_sent(mut d, b)
+    let wd: UpdateMessage = build_family_withdraw(fam_vpn_nlri("65000:1", "10.1.0.0/16", 5u32)?)
+    let _ = d.on_peer_message(a, .Update(fam_round_trip(wd)?), 25u64)
+    let (_, down5): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert down5.len() == 1u64
+    // Removing the peer withdraws what it sent.
+    let _ = d.on_peer_message(a, .Update(u.clone()), 26u64)
+    let _ = fam_sent(mut d, b)
+    assert d.remove_peer(a)
+    let (_, down6): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    assert down6.len() == 1u64
+    assert d.fam_rib.is_empty()
+}
+
+test "family routes: route reflection rules and loop attributes" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let client: u32 = parse_ipv4("10.0.0.2")?
+    let n1: u32 = parse_ipv4("10.0.0.3")?
+    let n2: u32 = parse_ipv4("10.0.0.4")?
+    let cc: PeerConfig = fam_peer_cfg(client, 65001u32)
+    cc.rr_client = true
+    assert d.add_peer(cc)
+    assert d.add_peer(fam_peer_cfg(n1, 65001u32))
+    assert d.add_peer(fam_peer_cfg(n2, 65001u32))
+    let _ = fam_up(mut d, client, 65001u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, n1, 65001u32, ALL_FAMILIES, 10u64)
+    let _ = fam_up(mut d, n2, 65001u32, ALL_FAMILIES, 20u64)
+    // Non-client to client only.
+    let _ = d.on_peer_message(n1, .Update(fam_vpn_update([], "10.1.0.0/16", 5u32, [])?), 30u64)
+    let (to_c, _): (Vec<str>, Vec<str>) = fam_sent(mut d, client)
+    let (to_n2, _): (Vec<str>, Vec<str>) = fam_sent(mut d, n2)
+    assert to_c.len() == 1u64
+    assert to_n2.is_empty()
+    let r: FamilyPath = d.family_adj_out(client, FAM_VPNV4)[0u64].clone()
+    assert r.originator_id == .Some(n1)
+    assert r.cluster_list == [d.local.router_id]
+    assert r.next_hop == [192u8, 0u8, 2u8, 1u8]
+    // Client to everyone else.
+    let _ = d.on_peer_message(client, .Update(fam_vpn_update([], "10.2.0.0/16", 5u32, [])?), 31u64)
+    let (c1, _): (Vec<str>, Vec<str>) = fam_sent(mut d, n1)
+    let (c2, _): (Vec<str>, Vec<str>) = fam_sent(mut d, n2)
+    assert c1.len() == 1u64 && c2.len() == 1u64
+    // Our own ORIGINATOR_ID or CLUSTER_ID coming back is dropped.
+    let me: u32 = d.local.router_id
+    let _ = d.on_peer_message(n1, .Update(fam_vpn_update([], "10.3.0.0/16", 5u32, [.OriginatorId(me)])?), 32u64)
+    let _ = d.on_peer_message(n1, .Update(fam_vpn_update([], "10.4.0.0/16", 5u32, [.ClusterList([9u32, me])])?), 33u64)
+    assert d.family_routes(FAM_VPNV4).len() == 2u64
+}
+
+test "family routes: well-known communities and non-transitive extended communities" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let e: u32 = parse_ipv4("10.0.0.3")?
+    let i: u32 = parse_ipv4("10.0.0.4")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    assert d.add_peer(fam_peer_cfg(e, 65003u32))
+    assert d.add_peer(fam_peer_cfg(i, 65001u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, e, 65003u32, ALL_FAMILIES, 10u64)
+    let _ = fam_up(mut d, i, 65001u32, ALL_FAMILIES, 20u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [.Communities([0xffffff01u32])])?), 30u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.2.0.0/16", 5u32, [.Communities([0xffffff02u32])])?), 31u64)
+    let (e1, _): (Vec<str>, Vec<str>) = fam_sent(mut d, e)
+    let (i1, _): (Vec<str>, Vec<str>) = fam_sent(mut d, i)
+    assert e1.is_empty()
+    assert i1 == ["65000:1:10.1.0.0/16"]
+    let transitive: ExtCommunity = ExtCommunity { raw: 0x0002fde900000064u64 }
+    let local_only: ExtCommunity = ExtCommunity { raw: 0x4002fde900000064u64 }
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.3.0.0/16", 5u32, [.ExtCommunities([transitive, local_only])])?), 32u64)
+    assert d.family_adj_out(e, FAM_VPNV4)[0u64].ext_communities == [transitive]
+}
+
+test "family routes: Graceful Restart staleness, End-of-RIB and expiry per family" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let evpn: UpdateMessage = fam_decode(VEC_EVPN)?
+    let v1: UpdateMessage = fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?
+    let v2: UpdateMessage = fam_vpn_update([65002u32], "10.2.0.0/16", 5u32, [])?
+    let _ = d.on_peer_message(a, .Update(evpn.clone()), 10u64)
+    let _ = d.on_peer_message(a, .Update(v1.clone()), 11u64)
+    let _ = d.on_peer_message(a, .Update(v2.clone()), 12u64)
+    d.on_peer_disconnected(a, 1_000u64)
+    assert d.family_routes(FAM_VPNV4).len() == 2u64
+    for p in d.family_routes(FAM_VPNV4) {
+        assert p.stale
+    }
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 2_000u64)
+    let _ = d.on_peer_message(a, .Update(v1.clone()), 2_010u64)
+    let _ = d.on_peer_message(a, .Update(UpdateMessage.eor_family(FAM_VPNV4)), 2_011u64)
+    // VPNv4 is swept, EVPN still waits for its own marker.
+    assert d.family_routes(FAM_VPNV4).len() == 1u64
+    assert !d.family_routes(FAM_VPNV4)[0u64].stale
+    assert d.family_routes(FAM_EVPN).len() == 6u64
+    // The 60 s restart timer stopped when the session came back; the wait for End-of-RIB is longer.
+    d.sweep_expired_gr(61_000u64)
+    assert d.family_routes(FAM_EVPN).len() == 6u64
+    d.sweep_expired_gr(2_002u64 + GR_END_OF_RIB_MS)
+    assert d.family_routes(FAM_EVPN).is_empty()
+    assert d.family_routes(FAM_VPNV4).len() == 1u64
+}
+
+test "family routes: a peer that comes back without a family loses its stale routes" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?), 11u64)
+    d.on_peer_disconnected(a, 1_000u64)
+    assert d.family_routes(FAM_VPNV4).len() == 1u64
+    let _ = fam_up(mut d, a, 65002u32, family_bit(FAM_EVPN), 2_000u64)
+    assert d.fam_rib.is_empty()
+}
+
+test "family routes: without Graceful Restart a lost session removes them" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let cfg: PeerConfig = fam_peer_cfg(a, 65002u32)
+    cfg.gr_enabled = false
+    assert d.add_peer(cfg)
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?), 11u64)
+    assert !d.fam_rib.is_empty()
+    d.on_peer_disconnected(a, 1_000u64)
+    assert d.fam_rib.is_empty()
+}
+
+test "family routes: route refresh resends one family only" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    assert d.add_peer(fam_peer_cfg(a, 65002u32))
+    assert d.add_peer(fam_peer_cfg(b, 65003u32))
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 5u64)
+    let _ = d.on_peer_message(a, .Update(fam_decode(VEC_EVPN)?), 10u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?), 11u64)
+    let _ = fam_sent(mut d, b)
+    let out: Vec<BgpMessage> = d.on_peer_message(b, .RouteRefresh(RouteRefreshMessage { afi: 1u16, safi: 128u8 }), 12u64)
+    let vpn: u64 = 0u64
+    let other: u64 = 0u64
+    for m in out {
+        if m is .Update(u) {
+            let (_, ns): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+            for n in ns {
+                if n.family == FAM_VPNV4 { vpn += 1u64 } else { other += 1u64 }
+            }
+        }
+    }
+    assert vpn == 1u64
+    assert other == 0u64
+}
+
+test "family routes count towards max-prefix" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let cfg: PeerConfig = fam_peer_cfg(a, 65002u32)
+    cfg.max_prefixes = 2u64
+    cfg.gr_enabled = false
+    assert d.add_peer(cfg)
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?), 11u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.2.0.0/16", 5u32, [])?), 12u64)
+    assert d.peers[0u64].fsm.state is .Established
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.3.0.0/16", 5u32, [])?), 13u64)
+    assert !(d.peers[0u64].fsm.state is .Established)
+    assert d.fam_rib.is_empty()
+}
+
+test "family routes: policies filter by family, community and VPN prefix" {
+    let cfg: DaemonConfig = std.json.decode<DaemonConfig>(r#"{
+      "global":{"local_as":65001,"router_id":"1.1.1.1"},
+      "prefix_sets":[{"name":"ps","v4":[{"prefix":"10.1.0.0/16","min_len":16,"max_len":32}]}],
+      "policies":[
+        {"name":"no-evpn","statements":[
+          {"name":"a","conditions":[{"kind":"family","family":"l2vpn-evpn"}],"disposition":"reject"},
+          {"name":"b","conditions":[{"kind":"community","communities":["65002:1"]}],"disposition":"reject"},
+          {"name":"c","disposition":"accept"}]},
+        {"name":"by-prefix","statements":[
+          {"name":"a","conditions":[{"kind":"prefix_set","prefix_set":"ps"}],"disposition":"accept"}]}],
+      "peers":[
+        {"peer_ip":"10.0.0.2","remote_as":65002,"families":["vpnv4","evpn"],"import_policies":["no-evpn"]},
+        {"peer_ip":"10.0.0.3","remote_as":65003,"families":["vpnv4","evpn"],"export_policies":["by-prefix"],"default_export_accept":false}]}"#)?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let _ = fam_up(mut d, a, 65002u32, ALL_FAMILIES, 1u64)
+    let _ = fam_up(mut d, b, 65003u32, ALL_FAMILIES, 5u64)
+    let _ = d.on_peer_message(a, .Update(fam_decode(VEC_EVPN)?), 10u64)
+    assert d.family_routes(FAM_EVPN).is_empty()
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [])?), 11u64)
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.2.0.0/16", 5u32, [.Communities([0xfdea0001u32])])?), 12u64)
+    assert d.family_routes(FAM_VPNV4).len() == 1u64
+    // The prefix set is matched against the customer prefix, like GoBGP does.
+    assert d.family_adj_out(b, FAM_VPNV4).len() == 1u64
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.3.0.0/16", 5u32, [])?), 13u64)
+    assert d.family_routes(FAM_VPNV4).len() == 2u64
+    assert d.family_adj_out(b, FAM_VPNV4).len() == 1u64
+}
+
+test "family routes: a prefix condition never matches NLRI without a single prefix" {
+    let cfg: DaemonConfig = std.json.decode<DaemonConfig>(r#"{
+      "global":{"local_as":65001,"router_id":"1.1.1.1"},
+      "prefix_sets":[{"name":"bogons","v4":[{"prefix":"192.168.0.0/16","min_len":16,"max_len":32}]}],
+      "policies":[
+        {"name":"no-bogons","statements":[{"name":"a","conditions":[{"kind":"prefix_set","prefix_set":"bogons"}],"disposition":"reject"}]},
+        {"name":"only-bogons","statements":[{"name":"a","conditions":[{"kind":"prefix_set","prefix_set":"bogons","option":"invert"}],"disposition":"reject"}]}],
+      "peers":[
+        {"peer_ip":"10.0.0.2","remote_as":65002,"families":["vpnv4","vpnv6","evpn","ls"],"import_policies":["no-bogons"]},
+        {"peer_ip":"10.0.0.3","remote_as":65003,"families":["vpnv4","vpnv6","evpn","ls"],"import_policies":["only-bogons"]}]}"#)?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    for (p, asn) in [(a, 65002u32), (b, 65003u32)] {
+        let _ = fam_up(mut d, p, asn, ALL_FAMILIES, 1u64)
+        for hex in [VEC_EVPN, VEC_LS, VEC_VPNV6] {
+            let _ = d.on_peer_message(p, .Update(fam_decode(hex)?), 10u64)
+        }
+        let _ = d.on_peer_message(p, .Update(fam_vpn_update([asn], "10.1.0.0/16", 5u32, [])?), 11u64)
+        let _ = d.on_peer_message(p, .Update(fam_vpn_update([asn], "192.168.1.0/24", 5u32, [])?), 12u64)
+        assert d.family_adj_in(p, FAM_EVPN).len() == 6u64
+        assert !d.family_adj_in(p, FAM_BGPLS).is_empty()
+        // No IPv6 rules in the set, so it says nothing about a VPNv6 route.
+        assert d.family_adj_in(p, FAM_VPNV6).len() == 1u64
+        let vpn: Vec<FamilyPath> = d.family_adj_in(p, FAM_VPNV4)
+        assert vpn.len() == 1u64
+        assert vpn[0u64].nlri.to_text() == (if p == a { "65000:1:10.1.0.0/16" } else { "65000:1:192.168.1.0/24" })
+    }
+}
+
+test "family configuration: validation, export and reload" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let cfg: DaemonConfig = DaemonConfig { peers: [
+        AddPeerRequest { peer_ip: "10.0.0.2", remote_as: 65002u32, families: ["evpn", "flowspec"], flowspec_validate: false },
+        AddPeerRequest { peer_ip: "10.0.0.3", remote_as: 65003u32 },
+    ] }
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+    let out: DaemonConfig = export_daemon_config(d)
+    assert out.peers[0u64].families == ["l2vpn-evpn", "ipv4-flowspec"]
+    assert !out.peers[0u64].flowspec_validate
+    assert out.peers[1u64].families.is_empty()
+    assert d.peers[1u64].config.families == 0u16
+    let bad: DaemonConfig = DaemonConfig { peers: [
+        AddPeerRequest { peer_ip: "10.0.0.2", remote_as: 65002u32, families: ["evpm"] },
+    ] }
+    assert apply_daemon_config(mut d, bad, 2u64) is .Err(_)
+    assert d.peers.len() == 2u64
+}
+
+test "families over HTTP: originate, list, withdraw, errors" {
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "1.1.1.1")?)
+    let json: str = "Content-Type: application/json\r\n"
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
+        let bodies: Vec<(str, str)> = [
+            ("vpnv4", r#"{"rd":"65000:1","prefix":"10.1.0.0/16","labels":[100],"next_hop":"192.0.2.1"}"#),
+            ("vpnv6", r#"{"rd":"1.2.3.4:5","prefix":"2001:db8::/32","labels":[100],"next_hop":"2001:db8::1"}"#),
+            ("evpn", r#"{"route_type":"mac-ip","rd":"65000:1","mac":"00:11:22:33:44:55","ip":"10.0.0.1","labels":[7],"next_hop":"192.0.2.1"}"#),
+            ("ipv4-flowspec", r#"{"matches":[{"component":"destination","value":"10.0.0.0/24"},{"component":"port","value":"=80"}],"ext_communities":["discard"]}"#),
+            ("ipv6-flowspec", r#"{"matches":[{"component":"next-header","value":"=17"}],"ext_communities":["rate-bytes:0:1000"]}"#),
+            ("ls", r#"{"route_type":"node","protocol":"ospfv2","local_node":{"asn":65001,"router_id":"1.1.1.1"},"next_hop":"192.0.2.1","ls_attributes":["node-name=r1"]}"#),
+        ]
+        for (fam, body) in bodies {
+            assert http.call(http.Method.Post, "/rib?family=$fam", json, body).status == 201u16
+            let l: http.Response = http.call(http.Method.Get, "/rib?family=$fam")
+            assert l.status == 200u16
+            let views: Vec<FamilyRouteView> = std.json.decode<Vec<FamilyRouteView>>(std.bytes.to_str(l.body.as_bytes())?)?
+            assert views.len() == 1u64
+            assert views[0u64].is_local
+            // Withdraw by the hex NLRI the listing gave us.
+            let del: str = std.json.encode(FamilyRouteRequest { nlri_hex: views[0u64].nlri_hex.clone() })
+            assert http.call(http.Method.Delete, "/rib?family=$fam", json, del).status == 204u16
+            assert http.call(http.Method.Delete, "/rib?family=$fam", json, body).status == 404u16
+        }
+        assert http.call(http.Method.Get, "/rib?family=vpnv5").status == 400u16
+        assert http.call(http.Method.Get, "/rib?family=ipv4").status == 200u16
+        assert http.call(http.Method.Post, "/rib?family=vpnv4", json, r#"{"rd":"65000:1"}"#).status == 400u16
+        assert http.call(http.Method.Post, "/rib?family=vpnv4", json, r#"{"rd":"65000:1","prefix":"10.0.0.0/8","labels":[1],"next_hop":"nope"}"#).status == 400u16
+        assert http.call(http.Method.Post, "/rib?family=vpnv4", json, r#"{"nlri_hex":"zz","next_hop":"192.0.2.1"}"#).status == 400u16
+        assert http.call(http.Method.Post, "/peers", json, r#"{"peer_ip":"10.0.0.2","remote_as":65002,"families":["evpm"]}"#).status == 400u16
+        assert http.call(http.Method.Post, "/peers", json, r#"{"peer_ip":"10.0.0.2","remote_as":65002,"families":["evpn"]}"#).status == 201u16
+    }
+}
+
+test "bldctl parses family route arguments" {
+    let (f, rest): (u8, Vec<str>) = split_family_arg(["add", "-a", "evpn", "type", "mac-ip"])
+    assert f == FAM_EVPN
+    assert rest == ["add", "type", "mac-ip"]
+    let (u, _): (u8, Vec<str>) = split_family_arg(["add", "-a", "ipv6", "2001:db8::/32"])
+    assert u == FAM_NONE
+    match parse_family_route_args(["match", "port", "=80", "then", "discard", "med", "5"]) {
+        .Ok(r) => {
+            assert r.matches.len() == 1u64
+            assert r.matches[0u64].value == "=80"
+            assert r.ext_communities == ["discard"]
+            assert r.med == .Some(5u32)
+        },
+        .Err(_) => assert false,
+    }
+    match parse_family_route_args(["local-node", "as=1,area=0.0.0.1,router=1.1.1.1", "link-id", "3/4"]) {
+        .Ok(r) => {
+            assert r.link_remote_id == .Some(4u32)
+            assert r.local_node is .Some(n) && n.area_id == .Some(1u32)
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_family_route_args(["rd"]) is .Err(_)
+    assert parse_family_route_args(["match", "port"]) is .Err(_)
+    assert parse_family_route_args(["label", "x"]) is .Err(_)
+    assert parse_family_route_args(["colour", "7"]) is .Err(_)
+}

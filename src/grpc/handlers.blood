@@ -1,0 +1,616 @@
+/// Handlers for the supported RPCs other than `ListPath`, `GetTable` and `WatchEvent`.
+///
+/// Each one validates before it changes anything, and holds the daemon lock only for the change.
+namespace bloodybgp
+
+/// ROAs per message round; each is its own `ListRpkiTable` message.
+pub const GRPC_ROA_CHUNK: u64 = 256u64
+
+/// Run `r` and turn a failure back into one for the caller. `with_mutex` blocks return values only.
+fn grpc_unwrap(r: Result<(), grpc.Status>) fails { grpc.Status } {
+    match r {
+        .Ok(_) => (),
+        .Err(st) => fail st.clone(),
+    }
+}
+
+// Global ---------------------------------------------------------------------------------------
+
+fn grpc_do_start_bgp(_store: std.sync.Shared<std.sync.Mutex<DaemonState>>, _req: api.StartBgpRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    fail grpc.Status.failed_precondition("BGP is already running; its AS number and router id come from the configuration at startup")
+}
+
+fn grpc_do_get_bgp(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, _req: api.GetBgpRequest, _now_ms: u64, _wall_s: i64) -> api.GetBgpResponse fails { grpc.Status } {
+    std.sync.Shared.with_mutex(store, { d =>
+        api.GetBgpResponse {
+            global: .Some(api.Global {
+                asn: d.local.local_as,
+                router_id: format_ipv4(d.local.router_id),
+                listen_port: d.local.bgp_port.to_i32(),
+                listen_addresses: [d.local.listen_addr.clone()],
+            }),
+        }
+    })
+}
+
+// Peers ----------------------------------------------------------------------------------------
+
+fn DaemonState.grpc_check_policies(d: DaemonState, cfg: PeerConfig) fails { grpc.Status } {
+    for n in cfg.import_policies {
+        if !d.policy.has_policy(n) { fail grpc.Status.not_found("import policy $n not found") }
+    }
+    for n in cfg.export_policies {
+        if !d.policy.has_policy(n) { fail grpc.Status.not_found("export policy $n not found") }
+    }
+}
+
+fn DaemonState.grpc_need_peer(d: DaemonState, address: str) -> u64 fails { grpc.Status } {
+    if address.is_empty() {
+        fail grpc.Status.invalid_argument("address is required")
+    }
+    match d.find_peer_index_str(address) {
+        .Some(i) => i,
+        .None => fail grpc.Status.not_found("neighbor \"$address\" not found"),
+    }
+}
+
+fn grpc_no_communication(text: str) fails { grpc.Status } {
+    if !text.is_empty() {
+        fail grpc.Status.unimplemented("communication is not supported: shutdown messages (RFC 9003) are not sent")
+    }
+}
+
+fn DaemonState.grpc_add_peer(mut d: DaemonState, req: api.AddPeerRequest) fails { grpc.Status } {
+    let spec: GrpcPeerSpec = grpc_peer_from_api(req.peer, d.local.local_as, d.local.router_id, .None)?
+    d.grpc_check_policies(spec.cfg)?
+    let addr: str = spec.cfg.addr_str()
+    if !d.add_peer_with_retry(spec.cfg.clone(), spec.retry_ms) {
+        fail grpc.Status.already_exists("neighbor $addr already exists")
+    }
+}
+
+fn grpc_do_add_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddPeerRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_add_peer(req) }))?
+}
+
+fn DaemonState.grpc_delete_peer(mut d: DaemonState, address: str) fails { grpc.Status } {
+    let i: u64 = d.grpc_need_peer(address)?
+    let _ = d.remove_peer(d.peers[i].config.peer_ip)
+}
+
+fn grpc_do_delete_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeletePeerRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    if !req.interface.is_empty() {
+        fail grpc_unsupported("interface (unnumbered peering)")
+    }
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_delete_peer(req.address) }))?
+}
+
+fn grpc_do_list_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListPeerRequest, now_ms: u64, wall_s: i64) -> Vec<api.ListPeerResponse> fails { grpc.Status } {
+    let rows: Vec<GrpcPeerRow> = std.sync.Shared.with_mutex(store, { d =>
+        if req.address.is_empty() {
+            d.grpc_peer_rows(.None, req.enable_advertised)
+        } else {
+            match d.parse_peer_key(req.address) {
+                .Some(key) => d.grpc_peer_rows(.Some(key), req.enable_advertised),
+                .None => [],
+            }
+        }
+    })
+    let out: Vec<api.ListPeerResponse> = []
+    for r in rows {
+        out.push(api.ListPeerResponse { peer: .Some(grpc_peer_to_api(r, now_ms, wall_s)) })
+    }
+    out
+}
+
+/// Apply a full replacement of a peer's configuration. The session is reset only when something
+/// that is negotiated at session start changed; other changes take effect at once.
+fn DaemonState.grpc_update_peer(mut d: DaemonState, req: api.UpdatePeerRequest, now_ms: u64) -> api.UpdatePeerResponse fails { grpc.Status } {
+    let address: str = match req.peer {
+        .Some(p) => match p.conf {
+            .Some(c) => c.neighbor_address.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+    let i: u64 = d.grpc_need_peer(address)?
+    let old: PeerConfig = d.peers[i].config.clone()
+    let spec: GrpcPeerSpec = grpc_peer_from_api(req.peer, d.local.local_as, d.local.router_id, .Some(old.clone()))?
+    d.grpc_check_policies(spec.cfg)?
+    let key: u32 = old.peer_ip
+    d.peers[i].connect_retry_ms = spec.retry_ms
+    let (_, needs_soft_reset_in): (bool, bool) = d.update_peer(i, spec.cfg, req.do_soft_reset_in, now_ms)
+    // `admin_down` goes through the same functions as Enable/DisablePeer below.
+    if spec.cfg.admin_down && !old.admin_down {
+        let _ = d.disable_peer(key, now_ms)
+    } else if !spec.cfg.admin_down && old.admin_down {
+        let _ = d.enable_peer(key)
+    }
+    api.UpdatePeerResponse { needs_soft_reset_in }
+}
+
+fn grpc_do_update_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.UpdatePeerRequest, now_ms: u64, _wall_s: i64) -> api.UpdatePeerResponse fails { grpc.Status } {
+    match std.sync.Shared.with_mutex(store, { mut d => try d.grpc_update_peer(req, now_ms) }) {
+        .Ok(v) => v,
+        .Err(st) => fail st.clone(),
+    }
+}
+
+/// Neighbors an operation applies to: one address, or all of them if it is empty, as in GoBGP.
+fn DaemonState.grpc_targets(d: DaemonState, address: str) -> Vec<u32> fails { grpc.Status } {
+    if !address.is_empty() {
+        return [d.peers[d.grpc_need_peer(address)?].config.peer_ip]
+    }
+    let out: Vec<u32> = []
+    for p in d.peers { out.push(p.config.peer_ip) }
+    out
+}
+
+fn DaemonState.grpc_reset_peer(mut d: DaemonState, req: api.ResetPeerRequest, now_ms: u64) fails { grpc.Status } {
+    grpc_no_communication(req.communication)?
+    if !req.soft {
+        for key in d.grpc_targets(req.address)? { let _ = d.reset_peer(key, now_ms) }
+        return
+    }
+    let (inbound, outbound): (bool, bool) = match req.direction {
+        .In => (true, false),
+        .Out => (false, true),
+        .Both => (true, true),
+        .Unspecified => fail grpc.Status.invalid_argument("direction is required for a soft reset"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown direction $v"),
+    }
+    let keys: Vec<u32> = d.grpc_targets(if req.address == "all" { "" } else { req.address })?
+    // Check them all first, so that nothing is done when one of them cannot be reset.
+    let targets: Vec<u64> = []
+    for key in keys {
+        // A session that is down has nothing to exchange again; that is not an error.
+        if d.find_peer_index(key) is .Some(i) && d.peers[i].fsm.state is .Established {
+            if inbound && !d.peers[i].fsm.supports_route_refresh {
+                fail grpc.Status.failed_precondition("neighbor ${d.peers[i].config.addr_str()} does not support route refresh; reset the session instead")
+            }
+            targets.push(i)
+        }
+    }
+    for i in targets { d.reapply_peer_policy(i, inbound, outbound) }
+}
+
+fn grpc_do_reset_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ResetPeerRequest, now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_reset_peer(req, now_ms) }))?
+}
+
+/// `ShutdownPeer`: send Cease/Administrative Shutdown and close. As in GoBGP the neighbor stays
+/// enabled, so the session comes back after the connect-retry time; `DisablePeer` keeps it down.
+fn DaemonState.grpc_shutdown_peer(mut d: DaemonState, address: str, now_ms: u64) fails { grpc.Status } {
+    for key in d.grpc_targets(address)? {
+        let .Some(i) = d.find_peer_index(key) else { continue }
+        if d.peers[i].config.admin_down { continue }
+        let _ = d.disable_peer(key, now_ms)
+        d.peers[i].config.admin_down = false
+        d.peers[i].next_connect_ms = now_ms + d.peers[i].connect_retry_ms
+    }
+}
+
+fn grpc_do_shutdown_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ShutdownPeerRequest, now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_no_communication(req.communication)?
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_shutdown_peer(req.address, now_ms) }))?
+}
+
+fn DaemonState.grpc_set_admin(mut d: DaemonState, address: str, up: bool, now_ms: u64) fails { grpc.Status } {
+    for key in d.grpc_targets(address)? {
+        if up {
+            let _ = d.enable_peer(key)
+        } else {
+            let _ = d.disable_peer(key, now_ms)
+        }
+    }
+}
+
+fn grpc_do_disable_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DisablePeerRequest, now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_no_communication(req.communication)?
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_set_admin(req.address, false, now_ms) }))?
+}
+
+fn grpc_do_enable_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.EnablePeerRequest, now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_set_admin(req.address, true, now_ms) }))?
+}
+
+// Paths ----------------------------------------------------------------------------------------
+
+/// `stream`: `AddPathStream` needs the table named, `AddPath` and `DeletePath` do not (as in GoBGP).
+fn grpc_check_local_table(t: api.TableType, vrf: str, stream: bool) fails { grpc.Status } {
+    if !vrf.is_empty() || t is .Vrf {
+        fail grpc.Status.unimplemented("VRFs are not supported")
+    }
+    match t {
+        .Global => (),
+        .Unspecified => if stream { fail grpc.Status.invalid_argument("table_type must be GLOBAL") },
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown table_type $v"),
+        _ => fail grpc.Status.invalid_argument("local routes can be changed only in the GLOBAL table"),
+    }
+}
+
+fn grpc_new_uuid() -> ApiUuid needs { std.sys.Random } fails { grpc.Status } {
+    let raw: Vec<u8> = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(b) => b,
+        .Err(_) => fail grpc.Status.internal("no random numbers available"),
+    }
+    // RFC 9562 version 4.
+    raw[6u64] = (raw[6u64] & 0x0Fu8) | 0x40u8
+    raw[8u64] = (raw[8u64] & 0x3Fu8) | 0x80u8
+    match ApiUuid.from_bytes(raw.view_of()) {
+        .Some(u) => u,
+        .None => fail grpc.Status.internal("no random numbers available"),
+    }
+}
+
+fn grpc_do_add_path(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddPathRequest, now_ms: u64, _wall_s: i64) -> api.AddPathResponse needs { std.sys.Random } fails { grpc.Status } {
+    grpc_check_local_table(req.table_type, req.vrf_id, false)?
+    let routes: Vec<GrpcLocalRoute> = [grpc_local_route_from_api(req.path, false)?]
+    grpc_complete_evpn(store, mut routes)?
+    let id: ApiUuid = grpc_new_uuid()?
+    let done: Result<(), str> = std.sync.Shared.with_mutex(store, { mut d =>
+        if routes[0u64].withdraw {
+            // Withdrawing a route that is not there succeeds, as in GoBGP and RustyBGP.
+            let _ = d.grpc_delete_route(routes[0u64].nlri)
+            .Ok(())
+        } else {
+            d.grpc_add_route(routes[0u64], .Some(id), now_ms)
+        }
+    })
+    if done is .Err(why) {
+        fail grpc.Status.invalid_argument(why)
+    }
+    api.AddPathResponse { uuid: id.to_bytes() }
+}
+
+/// One message of an `AddPathStream`. All its paths are checked before the first is applied.
+pub fn grpc_add_path_stream(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, payload: [u8], now_ms: u64) fails { grpc.Status } {
+    let req: api.AddPathStreamRequest = match (try api.AddPathStreamRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+        .Ok(v) => v,
+        .Err(_) => fail grpc_decode_failed(.AddPathStream),
+    }
+    if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+    grpc_check_local_table(req.table_type, req.vrf_id, true)?
+    let routes: Vec<GrpcLocalRoute> = Vec.with_capacity<GrpcLocalRoute>(req.paths.len())
+    for p in req.paths {
+        routes.push(grpc_local_route(p, false)?)
+    }
+    grpc_complete_evpn(store, mut routes)?
+    let at: u64 = 0u64
+    while at < routes.len() {
+        let end: u64 = std.num.min(at + GRPC_DELETE_CHUNK, routes.len())
+        let failed: Option<str> = std.sync.Shared.with_mutex(store, { mut d =>
+            let bad: Option<str> = .None
+            for i in at..end {
+                if routes[i].withdraw {
+                    let _ = d.grpc_delete_route(routes[i].nlri)
+                } else if d.grpc_add_route(routes[i], .None, now_ms) is .Err(why) && bad is .None {
+                    bad = .Some("${routes[i].nlri.to_text()}: $why")
+                }
+            }
+            bad
+        })
+        if failed is .Some(text) {
+            fail grpc.Status.invalid_argument(text)
+        }
+        at = end
+    }
+}
+
+fn grpc_do_delete_path(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeletePathRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_check_local_table(req.table_type, req.vrf_id, false)?
+    // A uuid wins over a path, as in GoBGP.
+    if !req.uuid.is_empty() {
+        let .Some(id) = ApiUuid.from_bytes(req.uuid.view_of()) else {
+            fail grpc.Status.invalid_argument("uuid must be 16 bytes")
+        }
+        let gone: bool = std.sync.Shared.with_mutex(store, { mut d =>
+            match d.api_uuids.find(id) {
+                .Some(n) => d.grpc_delete_route(n),
+                .None => false,
+            }
+        })
+        if !gone {
+            fail grpc.Status.not_found("there is no local route with this uuid")
+        }
+        return
+    }
+    if req.path is .Some(_) {
+        let r: GrpcLocalRoute = grpc_local_route_from_api(req.path, true)?
+        if req.family is .Some(_) && grpc_family_from_api(req.family)? != r.nlri.family() {
+            fail grpc.Status.invalid_argument("family differs from the path's family")
+        }
+        // Deleting a route that is not there succeeds, as in GoBGP and RustyBGP.
+        std.sync.Shared.with_mutex(store, { mut d =>
+            let _ = d.grpc_delete_route(r.nlri)
+        })
+        return
+    }
+    if req.family is .None {
+        grpc_delete_all_routes(store, .None)
+    } else {
+        grpc_delete_all_routes(store, .Some(grpc_family_from_api(req.family)?))
+    }
+}
+
+// Policy ---------------------------------------------------------------------------------------
+
+/// A change to the policy objects, already decoded.
+enum GrpcPolicyEdit {
+    AddSet { set: api.DefinedSet, replace: bool },
+    DeleteSet { set: api.DefinedSet, whole: bool },
+    AddStatement(api.Statement),
+    DeleteStatement { statement: api.Statement, whole: bool },
+    AddPolicy { policy: api.Policy, refer: bool },
+    DeletePolicy { policy: api.Policy, whole: bool, preserve: bool },
+}
+
+fn DaemonState.grpc_edit_policy(mut d: DaemonState, e: GrpcPolicyEdit) fails { grpc.Status } {
+    let t: GrpcPolicyTxn = d.grpc_policy_begin()
+    match e {
+        .AddSet { set, replace } => t.add_set(set, replace)?,
+        .DeleteSet { set, whole } => t.delete_set(set, whole)?,
+        .AddStatement(s) => t.add_statement(s)?,
+        .DeleteStatement { statement, whole } => t.delete_statement(statement, whole)?,
+        .AddPolicy { policy, refer } => t.add_policy(policy, refer)?,
+        .DeletePolicy { policy, whole, preserve } => t.delete_policy(policy, whole, preserve, d.grpc_policy_user(policy.name))?,
+    }
+    d.grpc_policy_commit(mut t)?
+}
+
+fn grpc_run_edit(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, e: GrpcPolicyEdit) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_edit_policy(e) }))?
+}
+
+fn grpc_policy_view(store: std.sync.Shared<std.sync.Mutex<DaemonState>>) -> GrpcPolicyTxn {
+    std.sync.Shared.with_mutex(store, { d => d.grpc_policy_begin() })
+}
+
+fn grpc_do_add_defined_set(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddDefinedSetRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let .Some(set) = req.defined_set else { fail grpc.Status.invalid_argument("defined_set is required") }
+    grpc_run_edit(store, .AddSet { set: set.clone(), replace: req.replace })?
+}
+
+fn grpc_do_delete_defined_set(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeleteDefinedSetRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let .Some(set) = req.defined_set else { fail grpc.Status.invalid_argument("defined_set is required") }
+    grpc_run_edit(store, .DeleteSet { set: set.clone(), whole: req.r#all })?
+}
+
+fn grpc_do_list_defined_set(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListDefinedSetRequest, _now_ms: u64, _wall_s: i64) -> Vec<api.ListDefinedSetResponse> fails { grpc.Status } {
+    let out: Vec<api.ListDefinedSetResponse> = []
+    for s in grpc_policy_view(store).list_sets(req.defined_type, req.name)? {
+        out.push(api.ListDefinedSetResponse { defined_set: .Some(s.clone()) })
+    }
+    out
+}
+
+fn grpc_do_add_statement(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddStatementRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let .Some(s) = req.statement else { fail grpc.Status.invalid_argument("statement is required") }
+    grpc_run_edit(store, .AddStatement(s.clone()))?
+}
+
+fn grpc_do_delete_statement(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeleteStatementRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let .Some(s) = req.statement else { fail grpc.Status.invalid_argument("statement is required") }
+    grpc_run_edit(store, .DeleteStatement { statement: s.clone(), whole: req.r#all })?
+}
+
+fn grpc_do_list_statement(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListStatementRequest, _now_ms: u64, _wall_s: i64) -> Vec<api.ListStatementResponse> fails { grpc.Status } {
+    let out: Vec<api.ListStatementResponse> = []
+    for s in grpc_policy_view(store).list_statements(req.name)? {
+        out.push(api.ListStatementResponse { statement: .Some(s.clone()) })
+    }
+    out
+}
+
+fn grpc_do_add_policy(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddPolicyRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let .Some(p) = req.policy else { fail grpc.Status.invalid_argument("policy is required") }
+    grpc_run_edit(store, .AddPolicy { policy: p.clone(), refer: req.refer_existing_statements })?
+}
+
+fn grpc_do_delete_policy(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeletePolicyRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let .Some(p) = req.policy else { fail grpc.Status.invalid_argument("policy is required") }
+    grpc_run_edit(store, .DeletePolicy { policy: p.clone(), whole: req.r#all, preserve: req.preserve_statements })?
+}
+
+fn grpc_do_list_policy(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListPolicyRequest, _now_ms: u64, _wall_s: i64) -> Vec<api.ListPolicyResponse> fails { grpc.Status } {
+    let out: Vec<api.ListPolicyResponse> = []
+    for p in grpc_policy_view(store).list_policies(req.name)? {
+        out.push(api.ListPolicyResponse { policy: .Some(p.clone()) })
+    }
+    out
+}
+
+fn grpc_do_set_policies(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.SetPoliciesRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_set_policies(req) }))?
+}
+
+fn grpc_do_add_policy_assignment(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddPolicyAssignmentRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_assign(req.assignment, .Add) }))?
+}
+
+fn grpc_do_set_policy_assignment(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.SetPolicyAssignmentRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_assign(req.assignment, .Replace) }))?
+}
+
+fn grpc_do_delete_policy_assignment(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeletePolicyAssignmentRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let op: GrpcAssignOp = if req.r#all { .Clear } else { .Remove }
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_assign(req.assignment, op) }))?
+}
+
+fn grpc_do_list_policy_assignment(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListPolicyAssignmentRequest, _now_ms: u64, _wall_s: i64) -> Vec<api.ListPolicyAssignmentResponse> fails { grpc.Status } {
+    let found: Result<Vec<api.PolicyAssignment>, grpc.Status> = std.sync.Shared.with_mutex(store, { d =>
+        try d.grpc_list_assignments(req.name, req.direction)
+    })
+    let list: Vec<api.PolicyAssignment> = match found {
+        .Ok(v) => v,
+        .Err(st) => fail st.clone(),
+    }
+    let out: Vec<api.ListPolicyAssignmentResponse> = []
+    for a in list {
+        out.push(api.ListPolicyAssignmentResponse { assignment: .Some(a.clone()) })
+    }
+    out
+}
+
+// RPKI -----------------------------------------------------------------------------------------
+
+/// Which families a filter selects. Anything but IPv4 or IPv6 unicast selects both, as in GoBGP.
+fn grpc_rpki_families(f: Option<api.Family>) -> (bool, bool) {
+    match (try grpc_family_from_api(f)) {
+        .Ok(.V4) => (true, false),
+        .Ok(.V6) => (false, true),
+        _ => (true, true),
+    }
+}
+
+fn grpc_do_add_rpki(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddRpkiRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    if req.lifetime != 0i64 {
+        fail grpc.Status.unimplemented("lifetime is not supported: the server's own expire interval (RFC 8210) is used")
+    }
+    let port: u16 = if req.port == 0u32 { 323u16 } else { grpc_u16(req.port, "port")? }
+    let _ = grpc_ip4(req.address, "address")?
+    let done: Result<RtrStatus, str> = std.sync.Shared.with_mutex(store, { mut d => d.add_rtr_server(AddRtrRequest { address: req.address.clone(), port }) })
+    if done is .Err(msg) {
+        if msg == "exists" { fail grpc.Status.already_exists("RPKI server ${req.address}:$port already exists") }
+        fail grpc.Status.invalid_argument(msg)
+    }
+}
+
+/// Find a server by address and port; port 0 matches a single server by address alone, which is how
+/// the `gobgp` CLI names it.
+fn DaemonState.grpc_need_rtr(d: DaemonState, address: str, port: u32) -> u64 fails { grpc.Status } {
+    let ip: u32 = grpc_ip4(address, "address")?
+    let hit: Option<u64> = .None
+    for i in 0u64..d.rtr_servers.len() {
+        if d.rtr_servers[i].ip == ip && (port == 0u32 || d.rtr_servers[i].port.to_u32() == port) {
+            if hit is .Some(_) { fail grpc.Status.invalid_argument("there is more than one RPKI server at $address; give the port") }
+            hit = .Some(i)
+        }
+    }
+    match hit {
+        .Some(i) => i,
+        .None => fail grpc.Status.not_found("RPKI server $address not found"),
+    }
+}
+
+fn DaemonState.grpc_delete_rtr(mut d: DaemonState, address: str, port: u32) fails { grpc.Status } {
+    let i: u64 = d.grpc_need_rtr(address, port)?
+    let _ = d.remove_rtr_server("${d.rtr_servers[i].address}:${d.rtr_servers[i].port}")
+}
+
+fn grpc_do_delete_rpki(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeleteRpkiRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_delete_rtr(req.address, req.port) }))?
+}
+
+fn DaemonState.grpc_reset_rtr(mut d: DaemonState, req: api.ResetRpkiRequest) fails { grpc.Status } {
+    let i: u64 = d.grpc_need_rtr(req.address, req.port)?
+    if !req.soft {
+        // Forget the serial number, so the next connection asks for the full table again.
+        // The source number ties this cache to its records.
+        let source: u8 = d.rtr_servers[i].session.source
+        d.rtr_servers[i].session = RtrSession.new()
+        d.rtr_servers[i].session.source = source
+    }
+    d.rtr_servers[i].next_connect_ms = 0u64
+}
+
+fn grpc_do_reset_rpki(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ResetRpkiRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_reset_rtr(req) }))?
+}
+
+fn grpc_do_list_rpki(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, _req: api.ListRpkiRequest, now_ms: u64, wall_s: i64) -> Vec<api.ListRpkiResponse> fails { grpc.Status } {
+    // GoBGP ignores the family filter here too.
+    let list: Vec<RtrStatus> = std.sync.Shared.with_mutex(store, { d => d.list_rtr_servers() })
+    let out: Vec<api.ListRpkiResponse> = []
+    for s in list {
+        let up: bool = s.state == "established"
+        let n4: u32 = std.num.min(s.roas_v4, 0xFFFF_FFFFu64).to_u32()
+        let n6: u32 = std.num.min(s.roas_v6, 0xFFFF_FFFFu64).to_u32()
+        out.push(api.ListRpkiResponse {
+            server: .Some(api.Rpki {
+                conf: .Some(api.RPKIConf { address: s.address.clone(), remote_port: s.port.to_u32() }),
+                state: .Some(api.RPKIState {
+                    up,
+                    uptime: if up && s.last_update_ms != 0u64 { .Some(grpc_timestamp(now_ms, wall_s, s.last_update_ms)) } else { .None },
+                    record_ipv4: n4,
+                    record_ipv6: n6,
+                    serial: s.serial,
+                    end_of_data: s.transfers.to_i64(),
+                }),
+            }),
+        })
+    }
+    out
+}
+
+pub fn grpc_open_roas(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListRpkiTableRequest) -> GrpcRoaCursor fails { grpc.Status } {
+    let (v4, v6): (bool, bool) = grpc_rpki_families(req.family)
+    std.sync.Shared.with_mutex(store, { d =>
+        let caches: Map<u8, api.RPKIConf> = Map.new()
+        for e in d.rtr_servers {
+            caches.insert(e.session.source, api.RPKIConf { address: e.address.clone(), remote_port: e.port.to_u32() })
+        }
+        GrpcRoaCursor { v4: if v4 { d.roas.v4.clone() } else { [] }, v6: if v6 { d.roas.v6.clone() } else { [] }, caches }
+    })
+}
+
+/// Encode the next records of a ROA listing; empty when it is finished.
+pub fn GrpcRoaCursor.next(mut c: GrpcRoaCursor) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let total: u64 = c.v4.len() + c.v6.len()
+    while c.at < total && out.len() < GRPC_ROA_CHUNK {
+        let roa: api.Roa = if c.at < c.v4.len() {
+            let r: RoaV4 = c.v4[c.at]
+            api.Roa { asn: r.asn, prefix: format_ipv4(r.prefix.addr), prefixlen: r.prefix.len.to_u32(), maxlen: r.max_len.to_u32(), conf: .Some(c.caches.lookup(r.source) ?? api.RPKIConf {}) }
+        } else {
+            let r: RoaV6 = c.v6[c.at - c.v4.len()]
+            api.Roa { asn: r.asn, prefix: format_ipv6(r.prefix.addr), prefixlen: r.prefix.len.to_u32(), maxlen: r.max_len.to_u32(), conf: .Some(c.caches.lookup(r.source) ?? api.RPKIConf {}) }
+        }
+        out.push(api.ListRpkiTableResponse.encode(api.ListRpkiTableResponse { roa: .Some(roa) }))
+        c.at += 1u64
+    }
+    out
+}
+
+// BMP ------------------------------------------------------------------------------------------
+
+fn grpc_do_add_bmp(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddBmpRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let _ = grpc_ip4(req.address, "address")?
+    let policy: str = match req.policy {
+        // GoBGP takes an unset policy as PRE.
+        .Unspecified | .Pre => "pre",
+        .Post => "post",
+        .Both => "both",
+        .Local | .All => fail grpc.Status.unimplemented("the LOCAL and ALL monitoring policies are not supported"),
+        .Unknown(v) => fail grpc.Status.invalid_argument("unknown policy $v"),
+    }
+    if req.statistics_timeout != 0i32 { fail grpc_unsupported("statistics_timeout") }
+    if !req.sys_name.is_empty() || !req.sys_descr.is_empty() { fail grpc_unsupported("sys_name and sys_descr") }
+    let port: u16 = if req.port == 0u32 { 11019u16 } else { grpc_u16(req.port, "port")? }
+    let done: Result<BmpCollectorStatus, str> = std.sync.Shared.with_mutex(store, { mut d => d.add_bmp_collector(AddBmpRequest { address: req.address.clone(), port, policy }) })
+    if done is .Err(msg) {
+        if msg == "exists" { fail grpc.Status.already_exists("BMP station ${req.address}:$port already exists") }
+        fail grpc.Status.invalid_argument(msg)
+    }
+}
+
+fn grpc_do_delete_bmp(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeleteBmpRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
+    let port: u16 = if req.port == 0u32 { 11019u16 } else { grpc_u16(req.port, "port")? }
+    let target: str = "${req.address}:$port"
+    if !std.sync.Shared.with_mutex(store, { mut d => d.remove_bmp_collector(target) }) {
+        fail grpc.Status.not_found("BMP station $target not found")
+    }
+}
+
+fn grpc_do_list_bmp(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, _req: api.ListBmpRequest, _now_ms: u64, _wall_s: i64) -> Vec<api.ListBmpResponse> fails { grpc.Status } {
+    let out: Vec<api.ListBmpResponse> = []
+    for s in std.sync.Shared.with_mutex(store, { d => d.list_bmp_collectors() }) {
+        out.push(api.ListBmpResponse {
+            station: .Some(api.ListBmpResponse_BmpStation {
+                conf: .Some(api.ListBmpResponse_BmpStation_Conf { address: s.address.clone(), port: s.port.to_u32() }),
+                state: .Some(api.ListBmpResponse_BmpStation_State {}),
+            }),
+        })
+    }
+    out
+}

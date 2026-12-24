@@ -1,0 +1,449 @@
+/// BGP-LS NLRI and attribute, AFI 16388 SAFI 71 (RFC 9552, which replaces RFC 7752).
+/// BloodyBGP is a BGP-LS propagator: it checks syntax only and keeps every TLV it does not know.
+namespace bloodybgp
+
+pub const LS_NODE: u16 = 1u16
+pub const LS_LINK: u16 = 2u16
+pub const LS_PREFIX_V4: u16 = 3u16
+pub const LS_PREFIX_V6: u16 = 4u16
+
+pub const LS_TLV_LOCAL_NODE: u16 = 256u16
+pub const LS_TLV_REMOTE_NODE: u16 = 257u16
+pub const LS_TLV_LINK_IDS: u16 = 258u16
+pub const LS_TLV_IPV4_INTERFACE: u16 = 259u16
+pub const LS_TLV_IPV4_NEIGHBOR: u16 = 260u16
+pub const LS_TLV_IPV6_INTERFACE: u16 = 261u16
+pub const LS_TLV_IPV6_NEIGHBOR: u16 = 262u16
+pub const LS_TLV_OSPF_ROUTE_TYPE: u16 = 264u16
+pub const LS_TLV_IP_REACHABILITY: u16 = 265u16
+pub const LS_TLV_AS: u16 = 512u16
+pub const LS_TLV_LS_ID: u16 = 513u16
+pub const LS_TLV_AREA_ID: u16 = 514u16
+pub const LS_TLV_IGP_ROUTER_ID: u16 = 515u16
+
+/// One type-length-value element of an NLRI or of the BGP-LS attribute.
+@derive(Eq, Show)
+pub struct LsTlv {
+    pub typ: u16,
+    pub value: Vec<u8>,
+}
+
+/// Decoded Link-State NLRI. Types 1-4 split into `protocol`, `identifier`, and `tlvs`; any other
+/// type keeps its body in `opaque`.
+@derive(Eq, Show)
+pub struct LsNlri {
+    pub nlri_type: u16,
+    pub protocol: u8 = 0u8,
+    pub identifier: u64 = 0u64,
+    pub tlvs: Vec<LsTlv> = [],
+    pub opaque: Vec<u8> = [],
+}
+
+fn ls_type_known(t: u16) -> bool {
+    t >= LS_NODE && t <= LS_PREFIX_V6
+}
+
+pub fn ls_nlri_type_name(t: u16) -> str {
+    match t {
+        1u16 => "node",
+        2u16 => "link",
+        3u16 => "prefix-v4",
+        4u16 => "prefix-v6",
+        _ => "type-$t",
+    }
+}
+
+pub fn ls_protocol_name(p: u8) -> str {
+    match p {
+        1u8 => "isis-l1",
+        2u8 => "isis-l2",
+        3u8 => "ospfv2",
+        4u8 => "direct",
+        5u8 => "static",
+        6u8 => "ospfv3",
+        7u8 => "bgp",
+        _ => "protocol-$p",
+    }
+}
+
+pub fn parse_ls_protocol(s: str) -> u8 fails { std.Malformed } {
+    for i in 1u64..=7u64 {
+        if ls_protocol_name(i.to_u8()) == s {
+            return i.to_u8()
+        }
+    }
+    parse_uint_max(s, 255u64)?.to_u8()
+}
+
+/// Split bytes into TLVs. `.None` when a length runs past the end.
+pub fn parse_ls_tlvs(b: [u8]) -> Option<Vec<LsTlv>> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(b)
+    let out: Vec<LsTlv> = []
+    while r.remaining() > 0u64 {
+        let .Some(typ) = r.u16_be() else { return .None }
+        let .Some(len) = r.u16_be() else { return .None }
+        let .Some(v) = r.take(len.to_u64()) else { return .None }
+        out.push(LsTlv { typ, value: v.to_vec() })
+    }
+    .Some(out)
+}
+
+pub fn push_ls_tlv(t: LsTlv, mut out: Vec<u8>) {
+    push_u64_bytes(t.typ.to_u64(), 2u64, mut out)
+    push_u64_bytes(t.value.len(), 2u64, mut out)
+    push_all(t.value.view_of(), mut out)
+}
+
+/// Canonical TLV order: type, then length, then value (RFC 9552 §5.1).
+pub fn cmp_ls_tlv(a: LsTlv, b: LsTlv) -> Ordering {
+    if a.typ != b.typ {
+        return cmp_u64(a.typ.to_u64(), b.typ.to_u64())
+    }
+    if a.value.len() != b.value.len() {
+        return cmp_u64(a.value.len(), b.value.len())
+    }
+    std.bytes.cmp(a.value.view_of(), b.value.view_of())
+}
+
+fn ls_tlvs_ordered(tlvs: Vec<LsTlv>, unique: bool) -> bool {
+    for i in 1u64..tlvs.len() {
+        if cmp_ls_tlv(tlvs[i - 1u64], tlvs[i]) is .Greater {
+            return false
+        }
+        if unique && tlvs[i - 1u64].typ == tlvs[i].typ {
+            return false
+        }
+    }
+    true
+}
+
+/// Syntax checks of RFC 9552 §8.2.2: TLV order, and node descriptors whose sub-TLVs fit, are
+/// ordered, and do not repeat. Meaning and presence of TLVs are left to consumers.
+fn ls_descriptors_ok(tlvs: Vec<LsTlv>) -> bool {
+    if !ls_tlvs_ordered(tlvs, false) {
+        return false
+    }
+    for t in tlvs {
+        if t.typ == LS_TLV_LOCAL_NODE || t.typ == LS_TLV_REMOTE_NODE {
+            let .Some(subs) = parse_ls_tlvs(t.value.view_of()) else { return false }
+            if !ls_tlvs_ordered(subs, true) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn parse_ls_body(nlri_type: u16, body: [u8]) -> Option<LsNlri> {
+    if !ls_type_known(nlri_type) {
+        return .Some(LsNlri { nlri_type, opaque: body.to_vec() })
+    }
+    if body.len() < 9u64 {
+        return .None
+    }
+    let .Some(tlvs) = parse_ls_tlvs(body[9u64..body.len()]) else { return .None }
+    if !ls_descriptors_ok(tlvs) {
+        return .None
+    }
+    .Some(LsNlri { nlri_type, protocol: body[0u64], identifier: read_uint_be(body[1u64..9u64]), tlvs })
+}
+
+fn ls_nlri_from_body(nlri_type: u16, body: [u8]) -> FamilyNlri {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(body.len() + 4u64)
+    push_u64_bytes(nlri_type.to_u64(), 2u64, mut raw)
+    push_u64_bytes(body.len(), 2u64, mut raw)
+    push_all(body, mut raw)
+    FamilyNlri { family: FAM_BGPLS, key: raw.clone(), raw }
+}
+
+fn decode_ls_nlri(mut r: std.bytes.Reader, mut out: FamilyNlriList) fails { DecodeError } {
+    let .Some(nlri_type) = r.u16_be() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    let .Some(len) = r.u16_be() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    let .Some(body) = r.take(len.to_u64()) else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    if parse_ls_body(nlri_type, body).is_some() {
+        out.routes.push(ls_nlri_from_body(nlri_type, body))
+    } else {
+        out.dropped += 1u64
+    }
+}
+
+pub fn LsNlri.to_nlri(n: LsNlri) -> FamilyNlri {
+    if !ls_type_known(n.nlri_type) {
+        return ls_nlri_from_body(n.nlri_type, n.opaque.view_of())
+    }
+    let body: Vec<u8> = []
+    body.push(n.protocol)
+    push_u64_bytes(n.identifier, 8u64, mut body)
+    for t in n.tlvs {
+        push_ls_tlv(t, mut body)
+    }
+    ls_nlri_from_body(n.nlri_type, body.view_of())
+}
+
+pub fn LsNlri.from_nlri(n: FamilyNlri) -> LsNlri fails { std.Malformed } {
+    if n.family != FAM_BGPLS || n.raw.len() < 4u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let t: u16 = read_uint_be(n.raw.view_of()[0u64..2u64]).to_u16()
+    let .Some(ls) = parse_ls_body(t, n.raw.view_of()[4u64..n.raw.len()]) else {
+        fail std.Malformed { at: 4u64 }
+    }
+    ls
+}
+
+/// Build a type 1-4 NLRI. TLVs are put in canonical order; fails if they still break the syntax rules.
+pub fn LsNlri.new(nlri_type: u16, protocol: u8, identifier: u64, move tlvs: Vec<LsTlv>) -> LsNlri fails { std.Malformed } {
+    tlvs.sort_by { a, b => cmp_ls_tlv(a, b) }
+    if !ls_type_known(nlri_type) || !ls_descriptors_ok(tlvs) {
+        fail std.Malformed { at: 0u64 }
+    }
+    LsNlri { nlri_type, protocol, identifier, tlvs }
+}
+
+/// Identity of a node inside its IGP domain (RFC 9552 §5.2.1).
+@derive(Eq, Show)
+pub struct LsNodeDescriptor {
+    pub asn: Option<u32> = .None,
+    pub bgp_ls_id: Option<u32> = .None,
+    pub area_id: Option<u32> = .None,
+    /// 4 octets for OSPF, 6 for IS-IS, and 7 or 8 for a pseudonode.
+    pub igp_router_id: Vec<u8> = [],
+}
+
+fn ls_u32_tlv(typ: u16, v: u32) -> LsTlv {
+    let value: Vec<u8> = []
+    push_u64_bytes(v.to_u64(), 4u64, mut value)
+    LsTlv { typ, value }
+}
+
+/// Encode as a Local (256) or Remote (257) Node Descriptors TLV.
+pub fn LsNodeDescriptor.to_tlv(d: LsNodeDescriptor, typ: u16) -> LsTlv {
+    let value: Vec<u8> = []
+    if d.asn is .Some(v) {
+        push_ls_tlv(ls_u32_tlv(LS_TLV_AS, v), mut value)
+    }
+    if d.bgp_ls_id is .Some(v) {
+        push_ls_tlv(ls_u32_tlv(LS_TLV_LS_ID, v), mut value)
+    }
+    if d.area_id is .Some(v) {
+        push_ls_tlv(ls_u32_tlv(LS_TLV_AREA_ID, v), mut value)
+    }
+    if !d.igp_router_id.is_empty() {
+        push_ls_tlv(LsTlv { typ: LS_TLV_IGP_ROUTER_ID, value: d.igp_router_id.clone() }, mut value)
+    }
+    LsTlv { typ, value }
+}
+
+/// IGP router id: `1.1.1.1` (OSPF), `0000.0000.0001` or `0000.0000.0001.02` (IS-IS), or `0x` hex.
+pub fn parse_igp_router_id(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s.starts_with("0x") {
+        return parse_hex_bytes(s)?
+    }
+    let parts: Vec<str> = s.split(".")
+    let isis: bool = (parts.len() == 3u64 || parts.len() == 4u64) && parts[0u64].len() == 4u64
+    if !isis {
+        return parse_ip_octets(s)?
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..parts.len() {
+        let width: u64 = if i < 3u64 { 2u64 } else { 1u64 }
+        if parts[i].len() != width * 2u64 {
+            fail std.Malformed { at: i }
+        }
+        push_u64_bytes(parse_hex_u64(parts[i])?, width, mut out)
+    }
+    out
+}
+
+pub fn format_igp_router_id(b: [u8]) -> str {
+    if b.len() == 4u64 {
+        return format_addr_octets(false, b)
+    }
+    let hex: str = std.enc.hex_str(b)
+    if b.len() == 6u64 || b.len() == 7u64 {
+        let out: str = "${hex[0u64..4u64]}.${hex[4u64..8u64]}.${hex[8u64..12u64]}"
+        if b.len() == 7u64 {
+            out.push(".${hex[12u64..14u64]}")
+        }
+        return out
+    }
+    "0x$hex"
+}
+
+fn ls_node_text(t: LsTlv) -> str {
+    let out: str = ""
+    let subs: Vec<LsTlv> = parse_ls_tlvs(t.value.view_of()) ?? []
+    for i in 0u64..subs.len() {
+        let s: LsTlv = subs[i].clone()
+        if i > 0u64 {
+            out.push(" ")
+        }
+        let four: bool = s.value.len() == 4u64
+        if s.typ == LS_TLV_AS && four {
+            out.push("as=${read_uint_be(s.value.view_of())}")
+        } else if s.typ == LS_TLV_LS_ID && four {
+            out.push("ls-id=${read_uint_be(s.value.view_of())}")
+        } else if s.typ == LS_TLV_AREA_ID && four {
+            out.push("area=${format_addr_octets(false, s.value.view_of())}")
+        } else if s.typ == LS_TLV_IGP_ROUTER_ID {
+            out.push("router=${format_igp_router_id(s.value.view_of())}")
+        } else {
+            out.push("${s.typ}=0x${std.enc.hex_str(s.value.view_of())}")
+        }
+    }
+    out
+}
+
+fn ls_descriptor_text(nlri_type: u16, t: LsTlv) -> str {
+    let v: [u8] = t.value.view_of()
+    if t.typ == LS_TLV_LOCAL_NODE {
+        return "local:${ls_node_text(t)}"
+    }
+    if t.typ == LS_TLV_REMOTE_NODE {
+        return "remote:${ls_node_text(t)}"
+    }
+    if t.typ == LS_TLV_LINK_IDS && v.len() == 8u64 {
+        return "link-id:${read_uint_be(v[0u64..4u64])}/${read_uint_be(v[4u64..8u64])}"
+    }
+    if t.typ == LS_TLV_IPV4_INTERFACE && v.len() == 4u64 {
+        return "interface:${format_addr_octets(false, v)}"
+    }
+    if t.typ == LS_TLV_IPV4_NEIGHBOR && v.len() == 4u64 {
+        return "neighbor:${format_addr_octets(false, v)}"
+    }
+    if t.typ == LS_TLV_IPV6_INTERFACE && v.len() == 16u64 {
+        return "interface:${format_addr_octets(true, v)}"
+    }
+    if t.typ == LS_TLV_IPV6_NEIGHBOR && v.len() == 16u64 {
+        return "neighbor:${format_addr_octets(true, v)}"
+    }
+    if t.typ == LS_TLV_IP_REACHABILITY && v.len() >= 1u64 {
+        let is_v6: bool = nlri_type == LS_PREFIX_V6
+        let max: u64 = if is_v6 { 128u64 } else { 32u64 }
+        let bits: u64 = v[0u64].to_u64()
+        if bits <= max && v.len() == 1u64 + prefix_octets(bits) {
+            return "prefix:${format_addr_octets(is_v6, v[1u64..v.len()])}/$bits"
+        }
+    }
+    "${t.typ}:0x${std.enc.hex_str(v)}"
+}
+
+/// `[node][protocol:isis-l2][id:0][local:as=65000 router=0000.0000.0001]`
+pub fn LsNlri.to_text(n: LsNlri) -> str {
+    let out: str = "[${ls_nlri_type_name(n.nlri_type)}]"
+    if !ls_type_known(n.nlri_type) {
+        out.push("[0x${std.enc.hex_str(n.opaque.view_of())}]")
+        return out
+    }
+    out.push("[protocol:${ls_protocol_name(n.protocol)}][id:${n.identifier}]")
+    for t in n.tlvs {
+        out.push("[${ls_descriptor_text(n.nlri_type, t)}]")
+    }
+    out
+}
+
+/// Whether a BGP-LS attribute splits cleanly into TLVs. Anything else is dropped as a whole
+/// (RFC 9552 §8.2.2, "Attribute Discard"); the NLRI still propagates.
+pub fn ls_attribute_ok(data: [u8]) -> bool {
+    parse_ls_tlvs(data).is_some()
+}
+
+fn ls_attr_name(t: u16) -> str {
+    match t {
+        1024u16 => "node-flags",
+        1026u16 => "node-name",
+        1027u16 => "isis-area",
+        1028u16 => "ipv4-router-id",
+        1029u16 => "ipv6-router-id",
+        1030u16 => "remote-ipv4-router-id",
+        1031u16 => "remote-ipv6-router-id",
+        1088u16 => "admin-group",
+        1089u16 => "max-link-bandwidth",
+        1090u16 => "max-reservable-bandwidth",
+        1091u16 => "unreserved-bandwidth",
+        1092u16 => "te-metric",
+        1095u16 => "igp-metric",
+        1096u16 => "srlg",
+        1098u16 => "link-name",
+        1152u16 => "igp-flags",
+        1155u16 => "prefix-metric",
+        _ => "$t",
+    }
+}
+
+fn ls_attr_type(name: str) -> u16 fails { std.Malformed } {
+    for i in 1024u64..1156u64 {
+        if ls_attr_name(i.to_u16()) == name {
+            return i.to_u16()
+        }
+    }
+    parse_uint_max(name, 65535u64)?.to_u16()
+}
+
+/// `name=value` text of one BGP-LS attribute TLV; unknown types print as `type=0xHEX`.
+pub fn ls_attr_tlv_text(t: LsTlv) -> str {
+    let v: [u8] = t.value.view_of()
+    let name: str = ls_attr_name(t.typ)
+    if t.typ == 1026u16 || t.typ == 1098u16 {
+        let printable: bool = true
+        for b in v {
+            if b < 0x20u8 || b > 0x7eu8 {
+                printable = false
+            }
+        }
+        if printable {
+            return "$name=${std.text.from_utf8_lossy(v)}"
+        }
+    }
+    if (t.typ == 1028u16 || t.typ == 1030u16) && v.len() == 4u64 {
+        return "$name=${format_addr_octets(false, v)}"
+    }
+    if (t.typ == 1029u16 || t.typ == 1031u16) && v.len() == 16u64 {
+        return "$name=${format_addr_octets(true, v)}"
+    }
+    if (t.typ == 1092u16 || t.typ == 1155u16) && v.len() == 4u64 {
+        return "$name=${read_uint_be(v)}"
+    }
+    if t.typ == 1095u16 && v.len() == 3u64 {
+        return "$name=${read_uint_be(v)}"
+    }
+    "$name=0x${std.enc.hex_str(v)}"
+}
+
+/// Parse `name=value` as printed by [[ls_attr_tlv_text]].
+pub fn parse_ls_attr_tlv(s: str) -> LsTlv fails { std.Malformed } {
+    let parts: Vec<str> = s.split("=")
+    if parts.len() < 2u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let typ: u16 = ls_attr_type(parts[0u64])?
+    let text: str = s[parts[0u64].len() + 1u64..s.len()].clone()
+    if text.starts_with("0x") {
+        return LsTlv { typ, value: parse_hex_bytes(text)? }
+    }
+    if typ == 1026u16 || typ == 1098u16 {
+        return LsTlv { typ, value: std.bytes.of_str(text) }
+    }
+    if typ >= 1028u16 && typ <= 1031u16 {
+        return LsTlv { typ, value: parse_ip_octets(text)? }
+    }
+    let width: u64 = if typ == 1095u16 {
+        3u64
+    } else if typ == 1092u16 || typ == 1155u16 {
+        4u64
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let value: Vec<u8> = []
+    push_u64_bytes(parse_uint_max(text, (1u64 << (width * 8u64)) - 1u64)?, width, mut value)
+    LsTlv { typ, value }
+}
+
+/// Encode TLVs as the value of the BGP-LS attribute.
+pub fn encode_ls_attribute(tlvs: Vec<LsTlv>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for t in tlvs {
+        push_ls_tlv(t, mut out)
+    }
+    out
+}

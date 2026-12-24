@@ -1,0 +1,6 @@
+{
+  "global": { "local_as": 65001, "router_id": "1.1.1.1", "bgp_port": 1790, "http_port": 8080 },
+  "peers": [
+    { "peer_ip": "127.0.0.1", "remote_as": 65002, "peer_port": 1791, "passive": true }
+  ]
+}

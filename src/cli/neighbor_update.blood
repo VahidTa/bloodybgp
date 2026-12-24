@@ -1,0 +1,150 @@
+/// `bldctl neighbor update`: change some settings of a neighbor and keep the others.
+namespace bloodybgp
+
+fn print_neighbor_update_usage() needs { std.sys.Stdio } {
+    out_line("  neighbor update <ip> [as <asn>] [--port P] [--hold H] [--active|--passive]")
+    out_line("               [--[no-]rr-client] [--[no-]gr] [--gr-time T] [--[no-]add-path-send]")
+    out_line("               [--[no-]add-path-recv] [--max-prefix N] [--desc TEXT]")
+    out_line("               [--families F1,F2|--no-families] [--[no-]flowspec-validation]")
+    out_line("               [--[no-]prefix-sid] [--next-hop unchanged|self]")
+    out_line("               [--password-file PATH|--no-password] [--multihop TTL|--no-multihop]")
+    out_line("               [--ttl-security MIN|--no-ttl-security]")
+    out_line("               [--import p1,p2|--no-import] [--export p1,p2|--no-export]")
+    out_line("               [--default-import accept|reject] [--default-export accept|reject]")
+}
+
+/// Options that take no value. Returns `false` for any other word.
+fn neighbor_update_flag(a: str, mut r: UpdatePeerRequest) -> bool {
+    match a {
+        "--active" => r.passive = .Some(false),
+        "--passive" => r.passive = .Some(true),
+        "--rr-client" => r.rr_client = .Some(true),
+        "--no-rr-client" => r.rr_client = .Some(false),
+        "--gr" => r.gr_enabled = .Some(true),
+        "--no-gr" => r.gr_enabled = .Some(false),
+        "--add-path-send" => r.add_path_send = .Some(true),
+        "--no-add-path-send" => r.add_path_send = .Some(false),
+        "--add-path-recv" => r.add_path_recv = .Some(true),
+        "--no-add-path-recv" => r.add_path_recv = .Some(false),
+        "--flowspec-validation" => r.flowspec_validate = .Some(true),
+        "--no-flowspec-validation" => r.flowspec_validate = .Some(false),
+        "--prefix-sid" => r.prefix_sid = .Some(true),
+        "--no-prefix-sid" => r.prefix_sid = .Some(false),
+        "--no-families" => r.families = .Some([]),
+        "--no-password" => r.auth_password = .Some(""),
+        "--no-multihop" => r.multihop_ttl = .Some(0u8),
+        "--no-ttl-security" => r.ttl_security = .Some(0u8),
+        "--no-import" => r.import_policies = .Some([]),
+        "--no-export" => r.export_policies = .Some([]),
+        _ => return false,
+    }
+    true
+}
+
+fn arg_in_range(a: str, v: str, min: u64, max: u64) -> Result<u64, str> {
+    match parse_u64_arg(v) {
+        .Some(n) if n >= min && n <= max => .Ok(n),
+        _ => .Err("$a needs a number from $min to $max"),
+    }
+}
+
+/// Options with a value. Returns an error text for a bad value or an unknown option.
+fn neighbor_update_value(a: str, v: str, mut r: UpdatePeerRequest) -> Option<str> {
+    let (min, max): (u64, u64) = match a {
+        "as" => (1u64, 4_294_967_295u64),
+        "--as" => (1u64, 4_294_967_295u64),
+        "--port" => (1u64, 65_535u64),
+        "--hold" => (0u64, 65_535u64),
+        "--gr-time" => (0u64, GR_RESTART_TIME_MAX.to_u64()),
+        "--max-prefix" => (0u64, 4_294_967_295u64),
+        "--multihop" => (1u64, 255u64),
+        "--ttl-security" => (1u64, 255u64),
+        _ => (0u64, 0u64),
+    }
+    if max > 0u64 {
+        let n: u64 = match arg_in_range(a, v, min, max) {
+            .Ok(n) => n,
+            .Err(why) => return .Some(why.clone()),
+        }
+        match a {
+            "--port" => r.peer_port = .Some(n.to_u16()),
+            "--hold" => r.hold_time = .Some(n.to_u16()),
+            "--gr-time" => r.gr_restart_time = .Some(n.to_u16()),
+            "--max-prefix" => r.max_prefixes = .Some(n),
+            "--multihop" => r.multihop_ttl = .Some(n.to_u8()),
+            "--ttl-security" => r.ttl_security = .Some(n.to_u8()),
+            _ => r.remote_as = .Some(n.to_u32()),
+        }
+        return .None
+    }
+    if a == "--default-import" || a == "--default-export" {
+        if v != "accept" && v != "reject" { return .Some("$a needs accept or reject") }
+        if a == "--default-import" { r.default_import_accept = .Some(v == "accept") } else { r.default_export_accept = .Some(v == "accept") }
+        return .None
+    }
+    match a {
+        "--desc" => r.description = .Some(v.clone()),
+        "--families" => r.families = .Some(split_csv(v)),
+        "--next-hop" => r.next_hop = .Some(v.clone()),
+        "--import" => r.import_policies = .Some(split_csv(v)),
+        "--export" => r.export_policies = .Some(split_csv(v)),
+        _ => return .Some("unknown neighbor update argument: $a"),
+    }
+    .None
+}
+
+fn handle_neighbor_update(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2u64 {
+        err_line("usage: bldctl neighbor update <ip> [options]")
+        return 2u8
+    }
+    let peer_ip: str = args[0u64].clone()
+    let r: UpdatePeerRequest = UpdatePeerRequest {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1u64
+        if neighbor_update_flag(a, mut r) { continue }
+        if i == args.len() {
+            err_line("unknown argument, or its value is missing: $a")
+            return 2u8
+        }
+        let v: str = args[i].clone()
+        i += 1u64
+        if a == "--password-file" {
+            // Read from a file: arguments are visible to every user in the process list.
+            let read: Option<str> = try std.sys.Fs.read_text(v)
+            let password: str = (read ?? "").trim_end().clone()
+            if password.is_empty() {
+                err_line("cannot read password file, or it is empty: $v")
+                return 2u8
+            }
+            r.auth_password = .Some(password)
+        } else if neighbor_update_value(a, v, mut r) is .Some(why) {
+            err_line(why)
+            return 2u8
+        }
+    }
+    let req: http.ClientRequest = http.ClientRequest.patch("$base/peers/${url_encode_query(peer_ip)}").with_json<UpdatePeerRequest>(r)
+    let (status, body): (u16, str) = match exec_req(req) {
+        .Ok(v) => v,
+        .Err(e) => {
+            err_line("connection error: $e")
+            return 1u8
+        },
+    }
+    let rc: u8 = check_http(status, body)
+    if rc != 0u8 { return rc }
+    if json_mode {
+        out_line(body)
+        return 0u8
+    }
+    out_line("updated neighbor $peer_ip")
+    if (try std.json.decode<UpdatePeerResponse>(body)) is .Ok(done) {
+        if done.session_reset { out_line("the session was reset, because the change needs a new one") }
+        if done.needs_soft_reset_in {
+            out_line("the neighbor cannot resend its routes: use 'neighbor $peer_ip reset' to apply the import policy")
+        }
+    }
+    0u8
+}

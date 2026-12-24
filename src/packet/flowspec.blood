@@ -1,0 +1,741 @@
+/// Flow specification NLRI, SAFI 133, for IPv4 (RFC 8955) and IPv6 (RFC 8956), with rule ordering
+/// and the traffic-action extended communities.
+namespace bloodybgp
+
+pub const FLOW_DST_PREFIX: u8 = 1u8
+pub const FLOW_SRC_PREFIX: u8 = 2u8
+pub const FLOW_PROTOCOL: u8 = 3u8
+pub const FLOW_PORT: u8 = 4u8
+pub const FLOW_DST_PORT: u8 = 5u8
+pub const FLOW_SRC_PORT: u8 = 6u8
+pub const FLOW_ICMP_TYPE: u8 = 7u8
+pub const FLOW_ICMP_CODE: u8 = 8u8
+pub const FLOW_TCP_FLAGS: u8 = 9u8
+pub const FLOW_PACKET_LEN: u8 = 10u8
+pub const FLOW_DSCP: u8 = 11u8
+pub const FLOW_FRAGMENT: u8 = 12u8
+pub const FLOW_LABEL: u8 = 13u8
+
+/// Longest rule body the 12-bit length can describe (RFC 8955 §4.1).
+pub const FLOWSPEC_MAX_LEN: u64 = 4095u64
+
+/// One `{operator, value}` pair. `op` uses the wire bits; the end-of-list and length bits are
+/// recomputed when encoding.
+@derive(Copy, Eq, Show)
+pub struct FlowOp {
+    pub op: u8,
+    pub value: u64,
+    /// Octets of the value on the wire: 1, 2, 4, or 8.
+    pub width: u8,
+}
+
+@derive(Eq, Show)
+pub enum FlowComponent {
+    /// Destination or source prefix. `pattern` holds bits `offset..len`, left-aligned
+    /// (`offset` is always 0 for IPv4).
+    PrefixMatch { ctype: u8, len: u8, offset: u8, pattern: Vec<u8> },
+    OpMatch { ctype: u8, ops: Vec<FlowOp> },
+}
+
+@derive(Eq, Show)
+pub struct FlowspecNlri {
+    pub is_v6: bool,
+    pub components: Vec<FlowComponent>,
+}
+
+pub fn FlowComponent.ctype(c: FlowComponent) -> u8 {
+    match c {
+        .PrefixMatch { ctype, .. } => ctype,
+        .OpMatch { ctype, .. } => ctype,
+    }
+}
+
+pub fn flow_component_name(ctype: u8) -> str {
+    match ctype {
+        1u8 => "destination",
+        2u8 => "source",
+        3u8 => "protocol",
+        4u8 => "port",
+        5u8 => "destination-port",
+        6u8 => "source-port",
+        7u8 => "icmp-type",
+        8u8 => "icmp-code",
+        9u8 => "tcp-flags",
+        10u8 => "packet-length",
+        11u8 => "dscp",
+        12u8 => "fragment",
+        13u8 => "flow-label",
+        _ => "unknown",
+    }
+}
+
+pub fn flow_component_type(name: str) -> u8 {
+    if name == "next-header" {
+        return FLOW_PROTOCOL
+    }
+    for i in 1u64..=13u64 {
+        if flow_component_name(i.to_u8()) == name {
+            return i.to_u8()
+        }
+    }
+    0u8
+}
+
+fn flow_is_bitmask(ctype: u8) -> bool {
+    ctype == FLOW_TCP_FLAGS || ctype == FLOW_FRAGMENT
+}
+
+/// Largest value width each component allows (RFC 8955 §4.2.2, RFC 8956 §3.7).
+fn flow_width_ok(ctype: u8, width: u64) -> bool {
+    if ctype == FLOW_DSCP || ctype == FLOW_FRAGMENT {
+        width == 1u64
+    } else if ctype == FLOW_TCP_FLAGS {
+        width <= 2u64
+    } else {
+        true
+    }
+}
+
+fn parse_flow_component(is_v6: bool, mut r: std.bytes.Reader) -> Option<FlowComponent> {
+    let .Some(ctype) = r.u8() else { return .None }
+    if ctype == FLOW_DST_PREFIX || ctype == FLOW_SRC_PREFIX {
+        let .Some(len) = r.u8() else { return .None }
+        let offset: u8 = 0u8
+        if is_v6 {
+            let .Some(o) = r.u8() else { return .None }
+            offset = o
+        }
+        let max: u8 = if is_v6 { 128u8 } else { 32u8 }
+        if len > max || (offset >= len && !(len == 0u8 && offset == 0u8)) {
+            return .None
+        }
+        let bits: u64 = (len - offset).to_u64()
+        let .Some(raw) = r.take(prefix_octets(bits)) else { return .None }
+        return .Some(.PrefixMatch { ctype, len, offset, pattern: mask_octets(raw, bits) })
+    }
+    let last: u8 = if is_v6 { FLOW_LABEL } else { FLOW_FRAGMENT }
+    if ctype == 0u8 || ctype > last {
+        return .None
+    }
+    let ops: Vec<FlowOp> = []
+    while true {
+        let .Some(op) = r.u8() else { return .None }
+        let width: u64 = 1u64 << ((op >> 4u8) & 3u8).to_u64()
+        if !flow_width_ok(ctype, width) {
+            return .None
+        }
+        let .Some(raw) = r.take(width) else { return .None }
+        ops.push(FlowOp { op, value: read_uint_be(raw), width: width.to_u8() })
+        if (op & 0x80u8) != 0u8 {
+            break
+        }
+    }
+    .Some(.OpMatch { ctype, ops })
+}
+
+/// Parse a rule body (without its length field). `.None` when malformed: unknown or repeated
+/// component, wrong order, or a component running past the end.
+fn parse_flowspec_body(is_v6: bool, body: [u8]) -> Option<FlowspecNlri> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(body)
+    let components: Vec<FlowComponent> = []
+    let prev: u8 = 0u8
+    while r.remaining() > 0u64 {
+        let .Some(c) = parse_flow_component(is_v6, mut r) else { return .None }
+        if c.ctype() <= prev {
+            return .None
+        }
+        prev = c.ctype()
+        components.push(c)
+    }
+    if components.is_empty() { .None } else { .Some(FlowspecNlri { is_v6, components }) }
+}
+
+fn push_flow_component(is_v6: bool, c: FlowComponent, mut out: Vec<u8>) {
+    match c {
+        .PrefixMatch { ctype, len, offset, pattern } => {
+            out.push(ctype)
+            out.push(len)
+            if is_v6 {
+                out.push(offset)
+            }
+            push_all(pattern.view_of(), mut out)
+        },
+        .OpMatch { ctype, ops } => {
+            out.push(ctype)
+            for i in 0u64..ops.len() {
+                let o: FlowOp = ops[i]
+                let len_bits: u8 = match o.width {
+                    1u8 => 0u8,
+                    2u8 => 0x10u8,
+                    4u8 => 0x20u8,
+                    _ => 0x30u8,
+                }
+                let end: u8 = if i + 1u64 == ops.len() { 0x80u8 } else { 0u8 }
+                // Drop reserved bits, and the AND bit of the first operator, which has no meaning.
+                let keep: u8 = (if flow_is_bitmask(ctype) { 0x43u8 } else { 0x47u8 }) & (if i == 0u64 { 0x0fu8 } else { 0xffu8 })
+                out.push((o.op & keep) | len_bits | end)
+                push_u64_bytes(o.value, 1u64 << (len_bits >> 4u8).to_u64(), mut out)
+            }
+        },
+    }
+}
+
+pub fn FlowspecNlri.family(f: FlowspecNlri) -> u8 {
+    if f.is_v6 { FAM_FLOWSPEC6 } else { FAM_FLOWSPEC4 }
+}
+
+/// Check component order and field sizes. Call before [[FlowspecNlri.to_nlri]] on a hand-built rule.
+pub fn FlowspecNlri.is_valid(f: FlowspecNlri) -> bool {
+    let body: Vec<u8> = []
+    for c in f.components {
+        if c is .OpMatch { ops, .. } && ops.is_empty() {
+            return false
+        }
+        push_flow_component(f.is_v6, c, mut body)
+    }
+    body.len() <= FLOWSPEC_MAX_LEN && parse_flowspec_body(f.is_v6, body.view_of()).is_some()
+}
+
+fn flowspec_nlri_from_body(family: u8, move body: Vec<u8>) -> FamilyNlri {
+    let n: u64 = body.len()
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n + 2u64)
+    if n < 240u64 {
+        raw.push(n.to_u8())
+    } else {
+        push_u64_bytes(0xf000u64 | n, 2u64, mut raw)
+    }
+    push_all(body.view_of(), mut raw)
+    FamilyNlri { family, key: body, raw }
+}
+
+pub fn FlowspecNlri.to_nlri(f: FlowspecNlri) -> FamilyNlri {
+    let body: Vec<u8> = []
+    for c in f.components {
+        push_flow_component(f.is_v6, c, mut body)
+    }
+    flowspec_nlri_from_body(f.family(), move body)
+}
+
+pub fn FlowspecNlri.from_nlri(n: FamilyNlri) -> FlowspecNlri fails { std.Malformed } {
+    if !family_is_flowspec(n.family) {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Some(f) = parse_flowspec_body(n.family == FAM_FLOWSPEC6, n.key.view_of()) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    f
+}
+
+fn decode_flowspec_nlri(family: u8, mut r: std.bytes.Reader, mut out: FamilyNlriList) fails { DecodeError } {
+    let .Some(first) = r.u8() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    let len: u64 = first.to_u64()
+    if first >= 0xf0u8 {
+        let .Some(second) = r.u8() else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+        len = ((first & 0x0fu8).to_u64() << 8u64) | second.to_u64()
+    }
+    let .Some(body) = r.take(len) else { fail DecodeError.BadUpdate { subcode: 10u8 } }
+    match parse_flowspec_body(family == FAM_FLOWSPEC6, body) {
+        // Re-encoding clears padding and reserved bits, so equal rules share one key.
+        .Some(f) => out.routes.push(f.to_nlri()),
+        .None => out.dropped += 1u64,
+    }
+}
+
+/// The rule's destination prefix as octets and length. `.None` when absent or, for IPv6, when a
+/// non-zero offset means it is not an ordinary prefix.
+pub fn FlowspecNlri.destination(f: FlowspecNlri) -> Option<(Vec<u8>, u8)> {
+    for c in f.components {
+        if c is .PrefixMatch { ctype, len, offset, pattern } && ctype == FLOW_DST_PREFIX && offset == 0u8 {
+            return .Some((pattern.clone(), len))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ordering (RFC 8955 §5.1, RFC 8956 §4)
+// ---------------------------------------------------------------------------------------------
+
+fn bit_at(b: Vec<u8>, i: u64) -> u8 {
+    let octet: u64 = i / 8u64
+    if octet >= b.len() { 0u8 } else { (b[octet] >> (7u64 - i % 8u64).to_u8()) & 1u8 }
+}
+
+fn cmp_flow_component(is_v6: bool, a: FlowComponent, b: FlowComponent) -> Ordering {
+    if a is .PrefixMatch { len: la, offset: oa, pattern: pa, .. } {
+        if b is .PrefixMatch { len: lb, offset: ob, pattern: pb, .. } {
+            if oa != ob {
+                return cmp_u64(oa.to_u64(), ob.to_u64())
+            }
+            let common: u64 = std.num.min(la, lb).to_u64() - oa.to_u64()
+            for i in 0u64..common {
+                let x: u8 = bit_at(pa, i)
+                let y: u8 = bit_at(pb, i)
+                if x != y {
+                    return cmp_u64(x.to_u64(), y.to_u64())
+                }
+            }
+            // The longer (more specific) prefix comes first.
+            return cmp_u64(lb.to_u64(), la.to_u64())
+        }
+    }
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    push_flow_component(is_v6, a, mut x)
+    push_flow_component(is_v6, b, mut y)
+    let common: u64 = std.num.min(x.len(), y.len())
+    let head: Ordering = std.bytes.cmp(x.view_of()[0u64..common], y.view_of()[0u64..common])
+    if !(head is .Equal) {
+        return head
+    }
+    // On a shared prefix the longer string has precedence.
+    cmp_u64(y.len(), x.len())
+}
+
+/// `.Less` means `a` is applied before `b`.
+pub fn compare_flowspec(a: FlowspecNlri, b: FlowspecNlri) -> Ordering {
+    let shared: u64 = std.num.min(a.components.len(), b.components.len())
+    for i in 0u64..shared {
+        let ta: u8 = a.components[i].ctype()
+        let tb: u8 = b.components[i].ctype()
+        if ta != tb {
+            return cmp_u64(ta.to_u64(), tb.to_u64())
+        }
+        let c: Ordering = cmp_flow_component(a.is_v6, a.components[i], b.components[i])
+        if !(c is .Equal) {
+            return c
+        }
+    }
+    // The rule with more components is more specific and comes first.
+    cmp_u64(b.components.len(), a.components.len())
+}
+
+pub fn compare_flowspec_nlri(a: FamilyNlri, b: FamilyNlri) -> Ordering {
+    let .Ok(fa) = (try FlowspecNlri.from_nlri(a)) else { return .Greater }
+    let .Ok(fb) = (try FlowspecNlri.from_nlri(b)) else { return .Less }
+    compare_flowspec(fa, fb)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text form
+// ---------------------------------------------------------------------------------------------
+
+/// Text of an operator list: `=80 >=1000&<=2000`. A space is OR, `&` is AND. Bitmask components
+/// use `=` for an exact match, `!` for negation, and a bare value for "any of these bits".
+fn format_flow_ops(ctype: u8, ops: Vec<FlowOp>) -> str {
+    let out: str = ""
+    for i in 0u64..ops.len() {
+        let o: FlowOp = ops[i]
+        if i > 0u64 {
+            // The first operator's AND bit has no meaning (RFC 8955 §4.2.1.1).
+            out.push(if (o.op & 0x40u8) != 0u8 { "&" } else { " " })
+        }
+        if flow_is_bitmask(ctype) {
+            out.push(if (o.op & 2u8) != 0u8 { "!" } else { "" })
+            out.push(if (o.op & 1u8) != 0u8 { "=" } else { "" })
+            out.push("0x")
+            let b: Vec<u8> = []
+            push_u64_bytes(o.value, o.width.to_u64(), mut b)
+            out.push(std.enc.hex_str(b.view_of()))
+        } else {
+            let sym: str = match o.op & 7u8 {
+                0u8 => "false",
+                1u8 => "=",
+                2u8 => ">",
+                3u8 => ">=",
+                4u8 => "<",
+                5u8 => "<=",
+                6u8 => "!=",
+                _ => "true",
+            }
+            out.push(sym)
+            if (o.op & 7u8) != 0u8 && (o.op & 7u8) != 7u8 {
+                out.push("${o.value}")
+            }
+        }
+    }
+    out
+}
+
+fn split_flow_ops(s: str) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    let cur: Vec<u8> = []
+    let and_bit: bool = false
+    for b in std.bytes.of_str(s) {
+        if b == ' ' || b == '&' || b == ',' {
+            if !cur.is_empty() {
+                out.push((and_bit, std.text.from_utf8_lossy(cur.view_of())))
+                cur = []
+                and_bit = false
+            }
+            if b == '&' {
+                and_bit = true
+            }
+        } else {
+            cur.push(b)
+        }
+    }
+    if !cur.is_empty() {
+        out.push((and_bit, std.text.from_utf8_lossy(cur.view_of())))
+    }
+    out
+}
+
+fn flow_flag_value(ctype: u8, s: str) -> u64 fails { std.Malformed } {
+    if !s.is_empty() && s.byte(0u64) >= '0' && s.byte(0u64) <= '9' {
+        return parse_uint_max(s, 0xffffu64)?
+    }
+    if ctype == FLOW_FRAGMENT {
+        return if s == "dont-fragment" {
+            1u64
+        } else if s == "is-fragment" {
+            2u64
+        } else if s == "first-fragment" {
+            4u64
+        } else if s == "last-fragment" {
+            8u64
+        } else {
+            fail std.Malformed { at: 0u64 }
+        }
+    }
+    let v: u64 = 0u64
+    for i in 0u64..s.len() {
+        v = v | (match s.byte(i) {
+            'F' => 1u64,
+            'S' => 2u64,
+            'R' => 4u64,
+            'P' => 8u64,
+            'A' => 16u64,
+            'U' => 32u64,
+            'E' => 64u64,
+            'C' => 128u64,
+            _ => fail std.Malformed { at: i },
+        })
+    }
+    if v == 0u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    v
+}
+
+fn parse_flow_ops(ctype: u8, s: str) -> Vec<FlowOp> fails { std.Malformed } {
+    let ops: Vec<FlowOp> = []
+    for part in split_flow_ops(s) {
+        let op: u8 = if part.0 && !ops.is_empty() { 0x40u8 } else { 0u8 }
+        let t: str = part.1.clone()
+        let value: u64 = 0u64
+        if flow_is_bitmask(ctype) {
+            if t.starts_with("!") {
+                op = op | 2u8
+                t = t[1u64..t.len()].clone()
+            }
+            if t.starts_with("=") {
+                op = op | 1u8
+                t = t[1u64..t.len()].clone()
+            }
+            value = flow_flag_value(ctype, t)?
+        } else if t == "true" {
+            op = op | 7u8
+        } else if t != "false" {
+            let skip: u64 = 0u64
+            let bits: u8 = 1u8
+            if t.starts_with("==") || t.starts_with(">=") || t.starts_with("<=") || t.starts_with("!=") {
+                skip = 2u64
+                bits = match t.byte(0u64) {
+                    '=' => 1u8,
+                    '>' => 3u8,
+                    '<' => 5u8,
+                    _ => 6u8,
+                }
+            } else if t.starts_with("=") || t.starts_with(">") || t.starts_with("<") {
+                skip = 1u64
+                bits = match t.byte(0u64) {
+                    '=' => 1u8,
+                    '>' => 2u8,
+                    _ => 4u8,
+                }
+            }
+            op = op | bits
+            value = parse_uint_max(t[skip..t.len()], 0xffffffffu64)?
+        }
+        let width: u8 = if value <= 0xffu64 {
+            1u8
+        } else if value <= 0xffffu64 {
+            2u8
+        } else {
+            4u8
+        }
+        if !flow_width_ok(ctype, width.to_u64()) {
+            fail std.Malformed { at: 0u64 }
+        }
+        ops.push(FlowOp { op, value, width })
+    }
+    if ops.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    ops
+}
+
+/// Parse one component from its name and text value, for example `("port", ">=100&<=200 =443")`
+/// or `("destination", "2001:db8::/64")`. An IPv6 prefix may add `/offset` (RFC 8956 §3.1).
+pub fn parse_flow_component_text(is_v6: bool, name: str, value: str) -> FlowComponent fails { std.Malformed } {
+    let ctype: u8 = flow_component_type(name)
+    if ctype == 0u8 || (ctype == FLOW_LABEL && !is_v6) {
+        fail std.Malformed { at: 0u64 }
+    }
+    if ctype != FLOW_DST_PREFIX && ctype != FLOW_SRC_PREFIX {
+        return .OpMatch { ctype, ops: parse_flow_ops(ctype, value)? }
+    }
+    let parts: Vec<str> = value.split("/")
+    if parts.len() < 2u64 || parts.len() > 3u64 || (parts.len() == 3u64 && !is_v6) {
+        fail std.Malformed { at: 0u64 }
+    }
+    let (octets, len, v6): (Vec<u8>, u8, bool) = parse_prefix_octets("${parts[0u64]}/${parts[1u64]}")?
+    if v6 != is_v6 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let offset: u8 = if parts.len() == 3u64 { parse_uint_max(parts[2u64], 127u64)?.to_u8() } else { 0u8 }
+    if offset == 0u8 {
+        return .PrefixMatch { ctype, len, offset, pattern: octets }
+    }
+    if offset >= len {
+        fail std.Malformed { at: 0u64 }
+    }
+    let bits: u64 = (len - offset).to_u64()
+    let pattern: Vec<u8> = []
+    for i in 0u64..prefix_octets(bits) {
+        let b: u8 = 0u8
+        for j in 0u64..8u64 {
+            let at: u64 = i * 8u64 + j
+            b = (b << 1u8) | (if at < bits { bit_at(octets, offset.to_u64() + at) } else { 0u8 })
+        }
+        pattern.push(b)
+    }
+    .PrefixMatch { ctype, len, offset, pattern }
+}
+
+/// Build a rule from `(name, value)` pairs in any order.
+pub fn FlowspecNlri.from_text(is_v6: bool, parts: Vec<(str, str)>) -> FlowspecNlri fails { std.Malformed } {
+    let components: Vec<FlowComponent> = []
+    for p in parts {
+        components.push(parse_flow_component_text(is_v6, p.0, p.1)?)
+    }
+    components.sort_by { a, b => cmp_u64(a.ctype().to_u64(), b.ctype().to_u64()) }
+    let f: FlowspecNlri = FlowspecNlri { is_v6, components }
+    // Catches repeated components and oversized rules.
+    if !f.is_valid() {
+        fail std.Malformed { at: 0u64 }
+    }
+    f
+}
+
+pub fn FlowComponent.value_text(c: FlowComponent, is_v6: bool) -> str {
+    match c {
+        .PrefixMatch { len, offset, pattern, .. } => {
+            if offset == 0u8 {
+                return "${format_addr_octets(is_v6, pattern.view_of())}/$len"
+            }
+            // Shift the pattern back to its place in the address.
+            let full: Vec<u8> = []
+            for i in 0u64..16u64 {
+                let b: u8 = 0u8
+                for j in 0u64..8u64 {
+                    let at: u64 = i * 8u64 + j
+                    let bit: u8 = if at < offset.to_u64() { 0u8 } else { bit_at(pattern, at - offset.to_u64()) }
+                    b = (b << 1u8) | bit
+                }
+                full.push(b)
+            }
+            "${format_addr_octets(true, full.view_of())}/$len/$offset"
+        },
+        .OpMatch { ctype, ops } => format_flow_ops(ctype, ops),
+    }
+}
+
+/// `[destination:10.0.0.0/24][protocol:=6][port:>=100&<=200 =443]`
+pub fn FlowspecNlri.to_text(f: FlowspecNlri) -> str {
+    let out: str = ""
+    for c in f.components {
+        out.push("[${flow_component_name(c.ctype())}:${c.value_text(f.is_v6)}]")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extended communities of the new families
+// ---------------------------------------------------------------------------------------------
+
+fn ext_raw(typ: u64, sub: u64, low48: u64) -> ExtCommunity {
+    ExtCommunity { raw: (typ << 56u64) | (sub << 48u64) | (low48 & 0xffffffffffffu64) }
+}
+
+/// Traffic-rate-bytes (RFC 8955 §7.1). A rate of 0 discards the traffic.
+pub fn flow_rate_bytes(asn: u16, rate: f32) -> ExtCommunity {
+    ext_raw(0x80u64, 6u64, (asn.to_u64() << 32u64) | std.f32.to_bits(rate).to_u64())
+}
+
+/// Traffic-rate-packets (RFC 8955 §7.2).
+pub fn flow_rate_packets(asn: u16, rate: f32) -> ExtCommunity {
+    ext_raw(0x80u64, 0x0cu64, (asn.to_u64() << 32u64) | std.f32.to_bits(rate).to_u64())
+}
+
+/// Traffic-action (RFC 8955 §7.3). `terminal` set means later rules are still evaluated.
+pub fn flow_traffic_action(sample: bool, terminal: bool) -> ExtCommunity {
+    ext_raw(0x80u64, 7u64, (if sample { 2u64 } else { 0u64 }) | (if terminal { 1u64 } else { 0u64 }))
+}
+
+/// Traffic-marking with a 6-bit DSCP (RFC 8955 §7.5).
+pub fn flow_traffic_marking(dscp: u8) -> ExtCommunity {
+    ext_raw(0x80u64, 9u64, (dscp & 0x3fu8).to_u64())
+}
+
+/// EVPN Router's MAC (RFC 9135 §8.1).
+pub fn is_router_mac(c: ExtCommunity) -> bool {
+    (c.raw >> 48u64) == 0x0603u64
+}
+
+fn format_two_part(c: ExtCommunity) -> str {
+    let typ: u64 = (c.raw >> 56u64) & 0x3fu64
+    if typ == 0u64 {
+        "${(c.raw >> 32u64) & 0xffffu64}:${c.raw & 0xffffffffu64}"
+    } else if typ == 1u64 {
+        "${format_ipv4(((c.raw >> 16u64) & 0xffffffffu64).to_u32())}:${c.raw & 0xffffu64}"
+    } else {
+        "${(c.raw >> 16u64) & 0xffffffffu64}:${c.raw & 0xffffu64}"
+    }
+}
+
+fn format_rate(bits: u64) -> str {
+    let f: f32 = std.f32.from_bits(bits.to_u32())
+    // Whole non-negative rates print as integers; anything else keeps its exact bits.
+    let whole: u64 = f.to_u64()
+    if f >= 0.0f32 && f < 1.0e18f32 && std.f32.to_bits(whole.to_f32()) == bits.to_u32() {
+        "$whole"
+    } else {
+        let b: Vec<u8> = []
+        push_u64_bytes(bits, 4u64, mut b)
+        "0x${std.enc.hex_str(b.view_of())}"
+    }
+}
+
+/// Text of any extended community, with names for the VPN, EVPN, and flowspec ones. Every result
+/// parses back to the same eight octets with [[parse_family_ext_community]].
+pub fn format_family_ext_community(c: ExtCommunity) -> str {
+    let head: u64 = c.raw >> 48u64
+    let low: u64 = c.raw & 0xffffffffffffu64
+    if head == 0x0102u64 {
+        return "rt:${format_two_part(c)}"
+    }
+    if head == 0x0103u64 {
+        return "ro:${format_two_part(c)}"
+    }
+    if head == 0x8008u64 || head == 0x8108u64 || head == 0x8208u64 {
+        return "redirect:${format_two_part(c)}"
+    }
+    if head == 0x8006u64 || head == 0x800cu64 {
+        let unit: str = if head == 0x8006u64 { "rate-bytes" } else { "rate-packets" }
+        let asn: u64 = (low >> 32u64) & 0xffffu64
+        return "$unit:$asn:${format_rate(low & 0xffffffffu64)}"
+    }
+    if head == 0x8007u64 && low <= 3u64 {
+        return if low == 0u64 {
+            "action:none"
+        } else if low == 1u64 {
+            "action:terminal"
+        } else if low == 2u64 {
+            "action:sample"
+        } else {
+            "action:sample-terminal"
+        }
+    }
+    if head == 0x8009u64 && low <= 63u64 {
+        return "mark:$low"
+    }
+    if head == 0x0603u64 || head == 0x0602u64 {
+        let b: Vec<u8> = []
+        push_u64_bytes(low, 6u64, mut b)
+        let kind: str = if head == 0x0603u64 { "router-mac" } else { "es-import" }
+        return "$kind:${format_colon_hex(b.view_of())}"
+    }
+    if head == 0x030cu64 && low <= 0xffffu64 {
+        return "encap:$low"
+    }
+    if head == 0x0600u64 && (low >> 32u64) & 0xfeffu64 == 0u64 {
+        let sticky: str = if (low >> 40u64) == 1u64 { ":sticky" } else { "" }
+        return "mac-mobility:${low & 0xffffffffu64}$sticky"
+    }
+    format_ext_community(c)
+}
+
+fn parse_action_target(rest: str) -> (u64, u64) fails { std.Malformed } {
+    // Same three layouts as a route distinguisher, so reuse its parser.
+    let rd: RouteDistinguisher = parse_rd(rest)?
+    (rd.raw >> 48u64, rd.raw & 0xffffffffffffu64)
+}
+
+fn parse_rate(s: str) -> f32 fails { std.Malformed } {
+    if s.starts_with("0x") {
+        return std.f32.from_bits(parse_uint_max(s, 0xffffffffu64)?.to_u32())
+    }
+    parse_uint_max(s, 1000000000000000000u64)?.to_f32()
+}
+
+/// Parse an extended community: everything [[parse_ext_community]] takes, plus `rt:A.B.C.D:N`,
+/// `redirect:RT`, `discard`, `rate-bytes:[AS:]N`, `rate-packets:[AS:]N`, `action:...`, `mark:DSCP`,
+/// `router-mac:MAC`, `es-import:MAC`, `encap:N`, and `mac-mobility:N[:sticky]`.
+pub fn parse_family_ext_community(s: str) -> ExtCommunity fails { std.Malformed } {
+    if s == "discard" {
+        return flow_rate_bytes(0u16, 0.0f32)
+    }
+    let parts: Vec<str> = s.split(":")
+    let kind: str = parts[0u64].clone()
+    if parts.len() < 2u64 {
+        return parse_ext_community(s)?
+    }
+    let rest: str = s[kind.len() + 1u64..s.len()].clone()
+    if (kind == "rt" || kind == "ro" || kind == "soo") && (rest.contains(".") || kind == "soo") {
+        let (typ, low): (u64, u64) = parse_action_target(rest)?
+        return ext_raw(typ, if kind == "rt" { 2u64 } else { 3u64 }, low)
+    }
+    if kind == "redirect" {
+        let (typ, low): (u64, u64) = parse_action_target(rest)?
+        if typ > 2u64 {
+            fail std.Malformed { at: 0u64 }
+        }
+        return ext_raw(0x80u64 + typ, 8u64, low)
+    }
+    if kind == "rate-bytes" || kind == "rate-packets" {
+        let asn: u16 = if parts.len() == 3u64 { parse_uint_max(parts[1u64], 65535u64)?.to_u16() } else { 0u16 }
+        if parts.len() > 3u64 {
+            fail std.Malformed { at: 0u64 }
+        }
+        let rate: f32 = parse_rate(parts[parts.len() - 1u64])?
+        return if kind == "rate-bytes" { flow_rate_bytes(asn, rate) } else { flow_rate_packets(asn, rate) }
+    }
+    if kind == "action" {
+        if rest != "none" && rest != "sample" && rest != "terminal" && rest != "sample-terminal" {
+            fail std.Malformed { at: 0u64 }
+        }
+        return flow_traffic_action(rest.starts_with("sample"), rest.ends_with("terminal"))
+    }
+    if kind == "mark" {
+        return flow_traffic_marking(parse_uint_max(rest, 63u64)?.to_u8())
+    }
+    if kind == "router-mac" {
+        return ext_raw(6u64, 3u64, read_uint_be(parse_colon_hex(rest, 6u64)?.view_of()))
+    }
+    if kind == "es-import" {
+        return ext_raw(6u64, 2u64, read_uint_be(parse_colon_hex(rest, 6u64)?.view_of()))
+    }
+    if kind == "encap" {
+        return ext_raw(3u64, 0x0cu64, parse_uint_max(rest, 65535u64)?)
+    }
+    if kind == "mac-mobility" {
+        let sticky: bool = parts.len() == 3u64 && parts[2u64] == "sticky"
+        if parts.len() > 2u64 && !sticky {
+            fail std.Malformed { at: 0u64 }
+        }
+        return ext_raw(6u64, 0u64, (if sticky { 1u64 << 40u64 } else { 0u64 }) | parse_uint_max(parts[1u64], 0xffffffffu64)?)
+    }
+    parse_ext_community(s)?
+}

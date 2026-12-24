@@ -1,0 +1,200 @@
+/// Four-octet AS numbers towards 2-byte speakers (RFC 6793): AS4_PATH and AS4_AGGREGATOR.
+namespace bloodybgp
+
+/// Attributes with a known meaning whose Optional bit must be set. A wrong flag on one of these is a
+/// flag error, not an unrecognized well-known attribute.
+fn is_known_optional_attr(code: u8) -> bool {
+    code == ATTR_AGGREGATOR || code == ATTR_AS4_PATH || code == ATTR_AS4_AGGREGATOR
+        || code == ATTR_PMSI_TUNNEL || code == 25u8 || code == ATTR_BGP_LS || code == ATTR_PREFIX_SID
+}
+
+fn be_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1u64].to_u32() << 16u32) | (b[at + 2u64].to_u32() << 8u32) | b[at + 3u64].to_u32()
+}
+
+/// AGGREGATOR in its 4-byte AS form, or `None` if it is malformed (RFC 7606 §7.7, RFC 7607 §2).
+fn normalize_aggregator(flags: u8, val: [u8], four_byte_as: bool) -> Option<PathAttr> {
+    if val.len() != (if four_byte_as { 8u64 } else { 6u64 }) {
+        return .None
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    if !four_byte_as {
+        data.push(0u8)
+        data.push(0u8)
+    }
+    for b in val {
+        data.push(b)
+    }
+    if be_u32(data.view_of(), 0u64) == 0u32 {
+        return .None
+    }
+    .Some(.Unknown { flags: flags & (0xffu8 ^ ATTR_FLAG_EXTENDED), code: ATTR_AGGREGATOR, data })
+}
+
+/// AS4_PATH and AS4_AGGREGATOR found in an UPDATE from a 2-byte speaker.
+struct As4Attrs {
+    path: Option<Vec<AsPathSegment>> = .None,
+    aggregator: Option<Vec<u8>> = .None,
+}
+
+/// Apply the AS4 attributes in the well-formed attribute block `block` to `attrs`. Returns how many
+/// were malformed and ignored. Rare, so it reads the block again instead of slowing the decoder down.
+@inline(never)
+fn merge_as4_attrs(block: [u8], mut attrs: Vec<PathAttr>) -> u8 {
+    let as4: As4Attrs = As4Attrs {}
+    let bad: u8 = 0u8
+    let seen: Vec<u8> = []
+    let r: std.bytes.Reader = std.bytes.Reader.new(block)
+    while r.remaining() >= 3u64 {
+        let flags: u8 = r.u8() ?? 0u8
+        let code: u8 = r.u8() ?? 0u8
+        let n: u64 = if (flags & ATTR_FLAG_EXTENDED) != 0u8 { (r.u16_be() ?? 0u16).to_u64() } else { (r.u8() ?? 0u8).to_u64() }
+        let .Some(val) = r.take(n) else { break }
+        if (code == ATTR_AS4_PATH || code == ATTR_AS4_AGGREGATOR) && !seen.contains(code) {
+            seen.push(code)
+            if !as4.take_attr(code, val) { bad += 1u8 }
+        }
+    }
+    as4.merge_into(mut attrs)
+    bad
+}
+
+/// Remember one attribute. Returns `false` if it is malformed and must be discarded.
+fn As4Attrs.take_attr(mut a: As4Attrs, code: u8, val: [u8]) -> bool {
+    if code == ATTR_AS4_AGGREGATOR {
+        if val.len() != 8u64 || be_u32(val, 0u64) == 0u32 {
+            return false
+        }
+        a.aggregator = .Some(val.to_vec())
+    } else {
+        let .Some(segs) = decode_as4_path(val) else { return false }
+        a.path = .Some(segs)
+    }
+    true
+}
+
+/// Decode AS4_PATH. Confederation segments are skipped, as RFC 6793 §6 requires.
+fn decode_as4_path(val: [u8]) -> Option<Vec<AsPathSegment>> {
+    let segs: Vec<AsPathSegment> = []
+    let r: std.bytes.Reader = std.bytes.Reader.new(val)
+    if val.len() < 6u64 {
+        return .None
+    }
+    while r.remaining() > 0u64 {
+        let .Some(seg_type) = r.u8() else { return .None }
+        let .Some(count) = r.u8() else { return .None }
+        if seg_type == 0u8 || seg_type > 4u8 || count == 0u8 {
+            return .None
+        }
+        let asns: Vec<u32> = Vec.with_capacity<u32>(count.to_u64())
+        for _ in 0u8..count {
+            let .Some(asn) = r.u32_be() else { return .None }
+            if asn == 0u32 {
+                return .None
+            }
+            asns.push(asn)
+        }
+        if seg_type == AS_SET || seg_type == AS_SEQUENCE {
+            segs.push(AsPathSegment { is_set: seg_type == AS_SET, asns })
+        }
+    }
+    .Some(segs)
+}
+
+/// Rebuild AS_PATH and AGGREGATOR in 4-byte form (RFC 6793 §4.2.3).
+fn As4Attrs.merge_into(a: As4Attrs, mut attrs: Vec<PathAttr>) {
+    for i in 0u64..attrs.len() {
+        if attrs[i] is .Unknown { flags, code, data } && code == ATTR_AGGREGATOR {
+            if a.aggregator is .Some(_) && be_u32(data.view_of(), 0u64) != AS_TRANS.to_u32() {
+                // The aggregator is a 2-byte speaker, so both AS4 attributes are stale.
+                return
+            }
+            if a.aggregator is .Some(full) {
+                attrs[i] = .Unknown { flags, code, data: full.clone() }
+            }
+            break
+        }
+    }
+    let .Some(full) = a.path else { return }
+    for i in 0u64..attrs.len() {
+        if attrs[i] is .AsPath(short) {
+            let merged: Option<Vec<AsPathSegment>> = merge_as4_path(short, full)
+            if merged is .Some(m) {
+                attrs[i] = .AsPath(m.clone())
+            }
+            return
+        }
+    }
+}
+
+/// Keep the leading ASes of `short` that `full` lacks, then `full`. `None` when `full` is the longer
+/// one, which means an old speaker aggregated the route and AS4_PATH must be ignored.
+fn merge_as4_path(short: Vec<AsPathSegment>, full: Vec<AsPathSegment>) -> Option<Vec<AsPathSegment>> {
+    let have: u64 = as_path_len(short)
+    let want: u64 = as_path_len(full)
+    if have < want {
+        return .None
+    }
+    let lead: u64 = have - want
+    let out: Vec<AsPathSegment> = []
+    for seg in short {
+        if lead == 0u64 {
+            break
+        }
+        if seg.is_set {
+            out.push(seg.clone())
+            lead -= 1u64
+        } else {
+            let n: u64 = std.num.min(lead, seg.asns.len())
+            let asns: Vec<u32> = Vec.with_capacity<u32>(n)
+            for i in 0u64..n { asns.push(seg.asns[i]) }
+            out.push(AsPathSegment { is_set: false, asns })
+            lead -= n
+        }
+    }
+    for seg in full {
+        let at: u64 = out.len()
+        if at > 0u64 && !seg.is_set && !out[at - 1u64].is_set && out[at - 1u64].asns.len() + seg.asns.len() <= 255u64 {
+            for asn in seg.asns { out[at - 1u64].asns.push(asn) }
+        } else {
+            out.push(seg.clone())
+        }
+    }
+    .Some(out)
+}
+
+/// AGGREGATOR for a 2-byte speaker.
+fn push_two_byte_aggregator(flags: u8, data: Vec<u8>, mut out: std.bytes.Bytes) {
+    push_attr_header(flags, ATTR_AGGREGATOR, 6u64, mut out)
+    let asn: u32 = be_u32(data.view_of(), 0u64)
+    out.push_u16_be(if asn > 65535u32 { AS_TRANS } else { asn.to_u16() })
+    for i in 4u64..8u64 { out.push_byte(data[i]) }
+}
+
+/// Append AS4_PATH and AS4_AGGREGATOR for a 2-byte speaker, each only if AS_TRANS replaced a number.
+fn push_as4_attrs(attrs: Vec<PathAttr>, mut out: std.bytes.Bytes) {
+    for a in attrs {
+        if a is .AsPath(segs) {
+            let wide: bool = false
+            let len: u64 = 0u64
+            for seg in segs {
+                if seg.asns.len() > 255u64 || seg.asns.is_empty() { continue }
+                len += 2u64 + 4u64 * seg.asns.len()
+                for asn in seg.asns { wide = wide || asn > 65535u32 }
+            }
+            if !wide { continue }
+            push_attr_header(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_AS4_PATH, len, mut out)
+            for seg in segs {
+                if seg.asns.len() > 255u64 || seg.asns.is_empty() { continue }
+                out.push_byte(if seg.is_set { AS_SET } else { AS_SEQUENCE })
+                out.push_byte(seg.asns.len().to_u8())
+                for asn in seg.asns { out.push_u32_be(asn) }
+            }
+        } else if a is .Unknown { code, data, .. } && code == ATTR_AGGREGATOR && data.len() == 8u64 {
+            if be_u32(data.view_of(), 0u64) > 65535u32 {
+                push_attr_header(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_AS4_AGGREGATOR, 8u64, mut out)
+                out.push_bytes(data.view_of())
+            }
+        }
+    }
+}

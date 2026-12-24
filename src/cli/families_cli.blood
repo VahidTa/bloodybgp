@@ -1,0 +1,298 @@
+/// `bldctl` commands for the non-unicast families: `global rib -a FAMILY ...` and
+/// `neighbor IP adj-in|adj-out -a FAMILY`.
+namespace bloodybgp
+
+/// Take `-a FAMILY` / `--family FAMILY` out of `args`. Returns the family id (`FAM_NONE` when
+/// absent or unicast) and the remaining arguments.
+fn split_family_arg(args: Vec<str>) -> (u8, Vec<str>) {
+    let family: u8 = FAM_NONE
+    let rest: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        if (args[i] == "-a" || args[i] == "--family") && i + 1u64 < args.len() {
+            family = family_from_name(args[i + 1u64])
+            i += 2u64
+        } else {
+            rest.push(args[i].clone())
+            i += 1u64
+        }
+    }
+    (family, rest)
+}
+
+fn join_words(words: Vec<str>) -> str {
+    let out: str = ""
+    for w in words {
+        if !out.is_empty() {
+            out.push(",")
+        }
+        out.push(w)
+    }
+    out
+}
+
+fn print_family_usage() needs { std.sys.Stdio } {
+    out_line("  global rib -a <family>                 (families: l3vpn-ipv4-unicast, l3vpn-ipv6-unicast,")
+    out_line("                                          l2vpn-evpn, ipv4-flowspec, ipv6-flowspec, ls)")
+    out_line("  global rib add|del -a <family> <key> <value> ...")
+    out_line("      all but flowspec: nexthop IP")
+    out_line("      any:       [origin O] [local-pref N] [med N] [community C] [ext-community C]")
+    out_line("                 [large-community C] [hex NLRI]")
+    out_line("      l3vpn:     rd RD prefix P label N")
+    out_line("      evpn:      type ethernet-ad|mac-ip|multicast|ethernet-segment|ip-prefix rd RD [etag N]")
+    out_line("                 [esi E] [mac M] [ip IP] [prefix P] [gateway IP] [label N] [pmsi-label N]")
+    out_line("      flowspec:  match <component> <value> ... then <action> ...")
+    out_line("      ls:        type node|link|prefix-v4|prefix-v6 protocol P [identifier N] local-node K=V,...")
+    out_line("                 [remote-node K=V,...] [link-id L/R] [interface IP] [neighbor IP] [prefix P]")
+    out_line("                 [attr NAME=VALUE]          (node keys: as, ls-id, area, router)")
+}
+
+fn parse_ls_node_arg(s: str) -> Option<LsNodeDto> {
+    let n: LsNodeDto = LsNodeDto {}
+    for part in s.split(",") {
+        let kv: Vec<str> = part.split("=")
+        if kv.len() != 2u64 {
+            return .None
+        }
+        if kv[0u64] == "router" {
+            n.router_id = kv[1u64].clone()
+            continue
+        }
+        let v: u32 = if kv[0u64] == "area" && kv[1u64].contains(".") {
+            let ip: Option<u32> = try parse_ipv4(kv[1u64])
+            let .Some(x) = ip else { return .None }
+            x
+        } else {
+            let num: Option<u64> = try parse_uint_max(kv[1u64], 0xffffffffu64)
+            let .Some(x) = num else { return .None }
+            x.to_u32()
+        }
+        if kv[0u64] == "as" {
+            n.asn = .Some(v)
+        } else if kv[0u64] == "ls-id" {
+            n.bgp_ls_id = .Some(v)
+        } else if kv[0u64] == "area" {
+            n.area_id = .Some(v)
+        } else {
+            return .None
+        }
+    }
+    .Some(n)
+}
+
+/// Set one numeric field; `.Err` names the argument.
+fn arg_u32(key: str, value: str) -> Result<u32, str> {
+    let n: Option<u64> = try parse_uint_max(value, 0xffffffffu64)
+    match n {
+        .Some(v) => .Ok(v.to_u32()),
+        .None => .Err("invalid $key: $value"),
+    }
+}
+
+/// Turn `key value` pairs into an API request.
+pub fn parse_family_route_args(args: Vec<str>) -> Result<FamilyRouteRequest, str> {
+    let req: FamilyRouteRequest = FamilyRouteRequest {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let key: str = if args[i].starts_with("--") { args[i][2u64..args[i].len()].clone() } else { args[i].clone() }
+        let width: u64 = if key == "match" { 2u64 } else { 1u64 }
+        if i + width >= args.len() {
+            return .Err("missing value for $key")
+        }
+        let val: str = args[i + 1u64].clone()
+        i += 1u64 + width
+        if key == "match" {
+            req.matches.push(FlowMatchDto { component: val, value: args[i - 1u64].clone() })
+        } else if key == "nexthop" {
+            req.next_hop = val
+        } else if key == "origin" {
+            req.origin = val
+        } else if key == "community" {
+            req.communities.push(val)
+        } else if key == "ext-community" || key == "then" {
+            req.ext_communities.push(val)
+        } else if key == "large-community" {
+            req.large_communities.push(val)
+        } else if key == "hex" {
+            req.nlri_hex = val
+        } else if key == "rd" {
+            req.rd = val
+        } else if key == "prefix" {
+            req.prefix = val
+        } else if key == "type" {
+            req.route_type = val
+        } else if key == "esi" {
+            req.esi = val
+        } else if key == "mac" {
+            req.mac = val
+        } else if key == "ip" {
+            req.ip = val
+        } else if key == "gateway" {
+            req.gateway = val
+        } else if key == "protocol" {
+            req.protocol = val
+        } else if key == "interface" {
+            req.interface_ip = val
+        } else if key == "neighbor" {
+            req.neighbor_ip = val
+        } else if key == "attr" {
+            req.ls_attributes.push(val)
+        } else if key == "local-node" || key == "remote-node" {
+            let node: Option<LsNodeDto> = parse_ls_node_arg(val)
+            if node is .None {
+                return .Err("invalid $key: $val")
+            }
+            if key == "local-node" {
+                req.local_node = node
+            } else {
+                req.remote_node = node
+            }
+        } else if key == "identifier" {
+            let n: Option<u64> = try parse_uint_max(val, 0xffffffffffffffffu64)
+            let .Some(v) = n else { return .Err("invalid identifier: $val") }
+            req.identifier = v
+        } else if key == "link-id" {
+            let parts: Vec<str> = val.split("/")
+            if parts.len() != 2u64 {
+                return .Err("link-id must be LOCAL/REMOTE")
+            }
+            match arg_u32(key, parts[0u64]) {
+                .Ok(v) => req.link_local_id = .Some(v),
+                .Err(m) => return .Err(m.clone()),
+            }
+            match arg_u32(key, parts[1u64]) {
+                .Ok(v) => req.link_remote_id = .Some(v),
+                .Err(m) => return .Err(m.clone()),
+            }
+        } else {
+            let n: u32 = match arg_u32(key, val) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m.clone()),
+            }
+            if key == "label" {
+                req.labels.push(n)
+            } else if key == "local-pref" {
+                req.local_pref = n
+            } else if key == "med" {
+                req.med = .Some(n)
+            } else if key == "etag" {
+                req.etag = n
+            } else if key == "pmsi-label" {
+                req.pmsi_label = .Some(n)
+            } else {
+                return .Err("unknown argument: $key")
+            }
+        }
+    }
+    .Ok(req)
+}
+
+fn print_family_routes(views: Vec<FamilyRouteView>) needs { std.sys.Stdio } {
+    if views.is_empty() {
+        out_line("(no routes)")
+        return
+    }
+    for v in views {
+        let flags: str = ""
+        if v.stale {
+            flags.push(" stale")
+        }
+        if !v.feasible {
+            flags.push(" infeasible")
+        }
+        out_line("${v.nlri}$flags")
+        let nh: str = if v.next_hop.is_empty() { "-" } else { v.next_hop.clone() }
+        let path: str = if v.as_path.is_empty() { "-" } else { v.as_path.clone() }
+        out_line("    nexthop $nh  from ${v.peer_ip}  as-path $path  origin ${v.origin}  local-pref ${v.local_pref}")
+        if !v.labels.is_empty() {
+            let ls: str = ""
+            for l in v.labels {
+                ls.push(" $l")
+            }
+            out_line("    labels$ls")
+        }
+        for c in v.communities {
+            out_line("    community $c")
+        }
+        for c in v.ext_communities {
+            out_line("    ext-community $c")
+        }
+        for c in v.large_communities {
+            out_line("    large-community $c")
+        }
+        for a in v.ls_attributes {
+            out_line("    attr $a")
+        }
+    }
+}
+
+/// Fetch and print a list of routes from `url`.
+fn show_family_routes(url: str, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    let (status, body): (u16, str) = match exec_req(http.ClientRequest.get(url)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            err_line("connection error: $e")
+            return 1u8
+        },
+    }
+    let rc: u8 = check_http(status, body)
+    if rc != 0u8 { return rc }
+    if json_mode {
+        out_line(body)
+        return 0u8
+    }
+    match (try std.json.decode<Vec<FamilyRouteView>>(body)) {
+        .Ok(views) => {
+            print_family_routes(views)
+            0u8
+        },
+        .Err(_) => {
+            err_line("failed to decode routes")
+            1u8
+        },
+    }
+}
+
+/// `global rib` for a non-unicast family; `args` no longer holds the family option.
+fn handle_family_rib(base: str, family: u8, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    let url: str = "$base/rib?family=${family_name(family)}"
+    if args.is_empty() {
+        return show_family_routes(url, json_mode)
+    }
+    let adding: bool = args[0u64] == "add"
+    if !adding && args[0u64] != "del" {
+        err_line("unknown rib command: ${args[0u64]}")
+        return 2u8
+    }
+    let fields: Vec<str> = []
+    for i in 1u64..args.len() {
+        fields.push(args[i].clone())
+    }
+    let payload: FamilyRouteRequest = match parse_family_route_args(fields) {
+        .Ok(r) => r.clone(),
+        .Err(m) => {
+            err_line(m)
+            return 2u8
+        },
+    }
+    let req: http.ClientRequest = if adding {
+        http.ClientRequest.post(url).with_json<FamilyRouteRequest>(payload)
+    } else {
+        http.ClientRequest.delete(url).with_json<FamilyRouteRequest>(payload)
+    }
+    let (status, body): (u16, str) = match exec_req(req) {
+        .Ok(v) => v,
+        .Err(e) => {
+            err_line("connection error: $e")
+            return 1u8
+        },
+    }
+    let rc: u8 = check_http(status, body)
+    if rc != 0u8 { return rc }
+    if json_mode && !body.is_empty() {
+        out_line(body)
+    } else {
+        out_line(if adding { "added" } else { "withdrawn" })
+    }
+    0u8
+}

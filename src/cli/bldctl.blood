@@ -22,6 +22,9 @@ fn pad_right(s: str, width: u64) -> str {
 fn normalize_addr(addr: str) -> str {
     let base: str = if addr.starts_with("http://") || addr.starts_with("https://") {
         addr.clone()
+    } else if !addr.starts_with("[") && (try parse_ipv6(addr)) is .Ok(_) {
+        // A bare IPv6 address needs brackets in a URL.
+        "http://[$addr]:8080"
     } else {
         "http://$addr"
     }
@@ -158,6 +161,10 @@ fn print_peer_detail(p: PeerSummary) needs { std.sys.Stdio } {
     out_line("  Hold time:        configured=${p.hold_time}s negotiated=${p.negotiated_hold_time}s")
     out_line("  Messages:         in=${p.msg_in} out=${p.msg_out}")
     out_line("  Capabilities:     4byte_as=${p.four_byte_as} ipv6=${p.supports_ipv6} rr=${p.supports_route_refresh} gr=${p.gr_enabled} (active=${p.gr_active}) add_path_send=${p.add_path_send} add_path_recv=${p.add_path_recv}")
+    if !p.families.is_empty() {
+        out_line("  Families:         configured=${join_words(p.families)} negotiated=${join_words(p.negotiated_families)}")
+        out_line("  Family options:   flowspec_validate=${p.flowspec_validate} prefix_sid=${p.prefix_sid} next_hop=${if p.next_hop.is_empty() { "default" } else { p.next_hop }}")
+    }
     if p.max_prefixes > 0u64 {
         out_line("  Max prefixes:     ${p.max_prefixes}")
     }
@@ -181,6 +188,10 @@ fn print_usage() needs { std.sys.Stdio } {
     out_line("  -h, --help         Show this help")
     out_line("  -v, --version      Show version")
     out_line("")
+    out_line("Environment:")
+    out_line("  BLDCTL_ADDR        Daemon API address")
+    out_line("  BLDCTL_TOKEN       API token (or BLDCTL_TOKEN_FILE: file that contains it)")
+    out_line("")
     out_line("Commands:")
     out_line("  health")
     out_line("  global")
@@ -188,10 +199,15 @@ fn print_usage() needs { std.sys.Stdio } {
     out_line("  global rib add <prefix> nexthop <ip> [--origin igp|egp|incomplete] [--local-pref N]")
     out_line("                 [--med N] [--community AA:NN] [--ext-community ...] [--large-community ...]")
     out_line("  global rib del <prefix>")
+    print_family_usage()
     out_line("  neighbor")
     out_line("  neighbor <ip>")
     out_line("  neighbor add <ip> as <asn> [--port P] [--hold H] [--active] [--rr-client]")
     out_line("               [--gr] [--gr-time T] [--add-path-send] [--add-path-recv] [--max-prefix N] [--desc TEXT]")
+    out_line("               [--families F1,F2] [--no-flowspec-validation] [--prefix-sid]")
+    out_line("               [--next-hop unchanged|self]")
+    out_line("               [--password-file PATH] [--multihop TTL] [--ttl-security MIN]")
+    print_neighbor_update_usage()
     out_line("  neighbor del <ip>")
     out_line("  neighbor <ip> softreset|reset|disable|enable")
     out_line("  neighbor <ip> adj-in|adj-out [-a ipv4|ipv6]")
@@ -214,7 +230,7 @@ fn print_usage() needs { std.sys.Stdio } {
     out_line("  rpki rtr del <addr>")
     out_line("  rpki validate <prefix> <asn>")
     out_line("  bmp")
-    out_line("  bmp add <ip> [--port P]")
+    out_line("  bmp add <ip> [--port P] [--policy pre|post|both]")
     out_line("  bmp del <addr>")
     out_line("  metrics")
     out_line("  config show")
@@ -231,6 +247,10 @@ fn check_http(status: u16, body: str) -> u8 needs { std.sys.Stdio } {
 }
 
 fn handle_global_rib(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    let (fam, fam_args): (u8, Vec<str>) = split_family_arg(args)
+    if fam != FAM_NONE {
+        return handle_family_rib(base, fam, fam_args, json_mode)
+    }
     if args.is_empty() || (args[0u64] != "add" && args[0u64] != "del") {
         let family: str = ""
         let prefix: str = ""
@@ -383,7 +403,7 @@ fn handle_global_rib(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { h
     }
 }
 
-fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } {
     if args.is_empty() {
         let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/peers")) {
             .Ok(v) => v,
@@ -425,6 +445,13 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
         let add_path_recv: bool = false
         let max_prefixes: u64 = 0u64
         let description: str = ""
+        let families: Vec<str> = []
+        let flowspec_validate: bool = true
+        let prefix_sid: bool = false
+        let next_hop: str = ""
+        let auth_password: str = ""
+        let multihop_ttl: u8 = 0u8
+        let ttl_security: u8 = 0u8
         let i: u64 = 2u64
         while i < args.len() {
             let a: str = args[i].clone()
@@ -479,6 +506,42 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
                 }
                 max_prefixes = mp
                 i += 2u64
+            } else if a == "--families" && i + 1u64 < args.len() {
+                families = split_csv(args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--no-flowspec-validation" {
+                flowspec_validate = false
+                i += 1u64
+            } else if a == "--prefix-sid" {
+                prefix_sid = true
+                i += 1u64
+            } else if a == "--next-hop" && i + 1u64 < args.len() {
+                next_hop = args[i + 1u64].clone()
+                i += 2u64
+            } else if (a == "--multihop" || a == "--ttl-security") && i + 1u64 < args.len() {
+                let ttl: u64 = parse_u64_arg(args[i + 1u64].clone()) ?? 0u64
+                if ttl == 0u64 || ttl > 255u64 {
+                    err_line("$a needs a number from 1 to 255")
+                    return 2u8
+                }
+                if a == "--multihop" { multihop_ttl = ttl.to_u8() } else { ttl_security = ttl.to_u8() }
+                i += 2u64
+            } else if a == "--password-file" && i + 1u64 < args.len() {
+                // Read from a file: arguments are visible to every user in the process list.
+                let path: str = args[i + 1u64].clone()
+                let read: Option<str> = try std.sys.Fs.read_text(path)
+                match read {
+                    .Some(text) => auth_password = text.trim_end().clone(),
+                    .None => {
+                        err_line("cannot read password file: $path")
+                        return 2u8
+                    },
+                }
+                if auth_password.is_empty() {
+                    err_line("password file is empty: $path")
+                    return 2u8
+                }
+                i += 2u64
             } else if a == "--desc" && i + 1u64 < args.len() {
                 description = args[i + 1u64].clone()
                 i += 2u64
@@ -504,6 +567,13 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
             add_path_send,
             add_path_recv,
             max_prefixes,
+            families,
+            flowspec_validate,
+            prefix_sid,
+            next_hop,
+            auth_password,
+            multihop_ttl,
+            ttl_security,
         }
         let req: http.ClientRequest = http.ClientRequest.post("$base/peers").with_json<AddPeerRequest>(payload)
         let (status, body): (u16, str) = match exec_req(req) {
@@ -521,6 +591,8 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
             out_line("added neighbor $peer_ip (AS $remote_as)")
         }
         0u8
+    } else if args[0u64] == "update" {
+        handle_neighbor_update(base, args[1u64..].to_vec(), json_mode)
     } else if args[0u64] == "del" {
         if args.len() < 2u64 {
             err_line("usage: bldctl neighbor del <ip>")
@@ -640,6 +712,9 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
                     } else {
                         i += 1u64
                     }
+                }
+                if family_from_name(family) != FAM_NONE {
+                    return show_family_routes("$base/peers/$enc_ip/$action?family=$family", json_mode)
                 }
                 let url: str = if family.is_empty() {
                     "$base/peers/$enc_ip/$action"
@@ -1275,10 +1350,10 @@ fn handle_bmp(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Cli
                     out_line("No BMP collectors configured")
                     return 0u8
                 }
-                out_line("Collector              Connected  Sent      Queued")
+                out_line("Collector              Policy  Connected  Sent      Queued")
                 for bc in list {
                     let conn_s: str = if bc.connected { "yes" } else { "no" }
-                    out_line("${pad_right("${bc.address}:${bc.port}", 23u64)}${pad_right(conn_s, 11u64)}${pad_right("${bc.messages_sent}", 10u64)}${bc.queued}")
+                    out_line("${pad_right("${bc.address}:${bc.port}", 23u64)}${pad_right(bc.policy, 8u64)}${pad_right(conn_s, 11u64)}${pad_right("${bc.messages_sent}", 10u64)}${bc.queued}")
                 }
                 0u8
             },
@@ -1289,11 +1364,12 @@ fn handle_bmp(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Cli
         }
     } else if args[0u64] == "add" {
         if args.len() < 2u64 {
-            err_line("usage: bldctl bmp add <ip> [--port P]")
+            err_line("usage: bldctl bmp add <ip> [--port P] [--policy pre|post|both]")
             return 2u8
         }
         let addr: str = args[1u64].clone()
         let port: u16 = 11019u16
+        let policy: str = "both"
         let i: u64 = 2u64
         while i < args.len() {
             if args[i] == "--port" && i + 1u64 < args.len() {
@@ -1303,12 +1379,15 @@ fn handle_bmp(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Cli
                 }
                 port = p.to_u16()
                 i += 2u64
+            } else if args[i] == "--policy" && i + 1u64 < args.len() {
+                policy = args[i + 1u64].clone()
+                i += 2u64
             } else {
                 err_line("unknown argument: ${args[i]}")
                 return 2u8
             }
         }
-        let req: http.ClientRequest = http.ClientRequest.post("$base/bmp").with_json<AddBmpRequest>(AddBmpRequest { address: addr.clone(), port })
+        let req: http.ClientRequest = http.ClientRequest.post("$base/bmp").with_json<AddBmpRequest>(AddBmpRequest { address: addr.clone(), port, policy })
         let (status, body): (u16, str) = match exec_req(req) {
             .Ok(v) => v,
             .Err(e) => {
@@ -1454,9 +1533,15 @@ pub fn run_bldctl(argv: Vec<str>, default_addr: str) -> u8 needs { http.Client, 
                 out_line("status=${h.status} as=${h.local_as} router_id=${h.router_id} established=${h.established_peers}")
                 0u8
             },
-            .Err(_) => {
-                err_line("failed to decode health response")
-                1u8
+            .Err(_) => match (try std.json.decode<LivenessStatus>(body)) {
+                .Ok(l) => {
+                    out_line("status=${l.status} (set BLDCTL_TOKEN for details)")
+                    0u8
+                },
+                .Err(_) => {
+                    err_line("failed to decode health response")
+                    1u8
+                },
             },
         }
     } else if cmd == "global" {
