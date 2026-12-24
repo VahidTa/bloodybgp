@@ -8,6 +8,63 @@ pub struct ApiIndex {
     pub endpoints: Vec<str>,
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+fn url_decode_param(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == '%' && i + 2u64 < n {
+            let hi_opt: Option<u8> = hex_nibble(raw.byte(i + 1u64))
+            let lo_opt: Option<u8> = hex_nibble(raw.byte(i + 2u64))
+            if hi_opt is .Some(hi) && lo_opt is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(if b == '+' { ' ' } else { b })
+        i += 1u64
+    }
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => s,
+        .Err(_) => raw.clone(),
+    }
+}
+
+fn query_param(req: http.Request, key: str) -> Option<str> {
+    let q_str: str = match (try std.bytes.to_str(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    if q_str.is_empty() {
+        return .None
+    }
+    for pair in q_str.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq_parts: Vec<str> = pair.split("=")
+        if eq_parts.len() >= 2u64 && eq_parts[0u64] == key {
+            let val: str = eq_parts[1u64].clone()
+            return .Some(url_decode_param(val))
+        }
+    }
+    .None
+}
+
 fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: http.Request, now_ms: u64) -> http.Response {
     if http.unmatched_response(req) is .Some(res) {
         return res
@@ -18,11 +75,18 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 name: "bloodybgp",
                 version: "0.1.0",
                 endpoints: [
+                    "GET /health",
                     "GET /global",
                     "GET /peers",
+                    "GET /peers/{ip}",
                     "POST /peers",
                     "DELETE /peers/{ip}",
                     "POST /peers/{ip}/refresh",
+                    "POST /peers/{ip}/reset",
+                    "POST /peers/{ip}/disable",
+                    "POST /peers/{ip}/enable",
+                    "GET /peers/{ip}/adj-in",
+                    "GET /peers/{ip}/adj-out",
                     "POST /peers/{ip}/policy",
                     "GET /rib",
                     "POST /rib",
@@ -104,6 +168,7 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 add_path_recv: payload.add_path_recv,
                 add_path_max_paths: payload.add_path_max_paths,
                 max_prefixes: payload.max_prefixes,
+                admin_down: payload.admin_down,
             }
             let added: bool = std.sync.Shared.with_mutex(store, { mut d => d.add_peer(move cfg) })
             if !added {
@@ -135,8 +200,15 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
             }
         },
         5u32 => {
-            let routes: Vec<RouteView> = std.sync.Shared.with_mutex(store, { d => d.list_routes() })
-            http.Response.json(200u16, routes)
+            let family: str = query_param(req, "family") ?? ""
+            let prefix_s: str = query_param(req, "prefix") ?? ""
+            let res: Result<Vec<RouteView>, str> = std.sync.Shared.with_mutex(store, { d =>
+                d.list_routes_filtered(family, prefix_s)
+            })
+            match res {
+                .Ok(routes) => http.Response.json(200u16, routes),
+                .Err(msg) => http.Response.error_json(400u16, "invalid_query", msg),
+            }
         },
         6u32 => {
             if req.body_bytes().len() == 0u64 {
@@ -429,6 +501,101 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 },
             }
         },
+        16u32 => {
+            let ip_s: str = req.param(0u64) ?? ""
+            let peer_ip: u32 = try {
+                parse_ipv4(ip_s)?
+            } catch {
+                std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ip", "invalid IPv4 peer address"),
+            }
+            let summary: Option<PeerSummary> = std.sync.Shared.with_mutex(store, { d => d.get_peer(peer_ip) })
+            match summary {
+                .Some(s) => http.Response.json(200u16, s),
+                .None => http.Response.error_json(404u16, "not_found", "peer not found"),
+            }
+        },
+        17u32 => {
+            let ip_s: str = req.param(0u64) ?? ""
+            let peer_ip: u32 = try {
+                parse_ipv4(ip_s)?
+            } catch {
+                std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ip", "invalid IPv4 peer address"),
+            }
+            let ok: bool = std.sync.Shared.with_mutex(store, { mut d => d.reset_peer(peer_ip, now_ms) })
+            if ok {
+                http.Response.empty(202u16)
+            } else {
+                http.Response.error_json(404u16, "not_found", "peer not found")
+            }
+        },
+        18u32 => {
+            let ip_s: str = req.param(0u64) ?? ""
+            let peer_ip: u32 = try {
+                parse_ipv4(ip_s)?
+            } catch {
+                std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ip", "invalid IPv4 peer address"),
+            }
+            let summary: Option<PeerSummary> = std.sync.Shared.with_mutex(store, { mut d =>
+                if d.disable_peer(peer_ip, now_ms) { d.get_peer(peer_ip) } else { .None }
+            })
+            match summary {
+                .Some(s) => http.Response.json(200u16, s),
+                .None => http.Response.error_json(404u16, "not_found", "peer not found"),
+            }
+        },
+        19u32 => {
+            let ip_s: str = req.param(0u64) ?? ""
+            let peer_ip: u32 = try {
+                parse_ipv4(ip_s)?
+            } catch {
+                std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ip", "invalid IPv4 peer address"),
+            }
+            let summary: Option<PeerSummary> = std.sync.Shared.with_mutex(store, { mut d =>
+                if d.enable_peer(peer_ip) { d.get_peer(peer_ip) } else { .None }
+            })
+            match summary {
+                .Some(s) => http.Response.json(200u16, s),
+                .None => http.Response.error_json(404u16, "not_found", "peer not found"),
+            }
+        },
+        20u32 => {
+            let ip_s: str = req.param(0u64) ?? ""
+            let peer_ip: u32 = try {
+                parse_ipv4(ip_s)?
+            } catch {
+                std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ip", "invalid IPv4 peer address"),
+            }
+            let family: str = query_param(req, "family") ?? ""
+            if !family.is_empty() && family != "ipv4" && family != "ipv6" {
+                return http.Response.error_json(400u16, "invalid_family", "family must be ipv4 or ipv6")
+            }
+            let res: Option<Vec<RouteView>> = std.sync.Shared.with_mutex(store, { d => d.list_peer_adj_in(peer_ip, family) })
+            match res {
+                .Some(routes) => http.Response.json(200u16, routes),
+                .None => http.Response.error_json(404u16, "not_found", "peer not found"),
+            }
+        },
+        21u32 => {
+            let ip_s: str = req.param(0u64) ?? ""
+            let peer_ip: u32 = try {
+                parse_ipv4(ip_s)?
+            } catch {
+                std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ip", "invalid IPv4 peer address"),
+            }
+            let family: str = query_param(req, "family") ?? ""
+            if !family.is_empty() && family != "ipv4" && family != "ipv6" {
+                return http.Response.error_json(400u16, "invalid_family", "family must be ipv4 or ipv6")
+            }
+            let res: Option<Vec<RouteView>> = std.sync.Shared.with_mutex(store, { d => d.list_peer_adj_out(peer_ip, family) })
+            match res {
+                .Some(routes) => http.Response.json(200u16, routes),
+                .None => http.Response.error_json(404u16, "not_found", "peer not found"),
+            }
+        },
+        22u32 => {
+            let h: HealthStatus = std.sync.Shared.with_mutex(store, { d => d.health() })
+            http.Response.json(200u16, h)
+        },
         _ => http.Response.error_json(404u16, "not_found", "route not found"),
     }
 }
@@ -458,6 +625,13 @@ pub layer ApiApp(move store: std.sync.Shared<std.sync.Mutex<DaemonState>>): http
         b.add(http.Method.Post, "/policies", 13u32)?
         b.add(http.Method.Delete, "/policies/{name}", 14u32)?
         b.add(http.Method.Post, "/peers/{ip}/policy", 15u32)?
+        b.add(http.Method.Get, "/peers/{ip}", 16u32)?
+        b.add(http.Method.Post, "/peers/{ip}/reset", 17u32)?
+        b.add(http.Method.Post, "/peers/{ip}/disable", 18u32)?
+        b.add(http.Method.Post, "/peers/{ip}/enable", 19u32)?
+        b.add(http.Method.Get, "/peers/{ip}/adj-in", 20u32)?
+        b.add(http.Method.Get, "/peers/{ip}/adj-out", 21u32)?
+        b.add(http.Method.Get, "/health", 22u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

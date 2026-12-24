@@ -4,7 +4,7 @@
 
 **A fast BGP-4 routing daemon written in Blood.**
 
-[What it does](#what-it-does) · [Quick start](#quick-start) · [Examples](#examples) · [Control API](#control-api) · [Benchmarks](#benchmarks) · [Project layout](#project-layout)
+[What it does](#what-it-does) · [Quick start](#quick-start) · [Examples](#examples) · [Control API](#control-api) · [`bldctl` CLI](#bldctl-cli) · [Benchmarks](#benchmarks) · [Project layout](#project-layout)
 
 </div>
 
@@ -22,6 +22,7 @@ Watch the 12-second launch trailer rendered and audio-scored in pure Blood → W
   - [Configuration](#configuration) — Optional environment variables
 - [Examples](#examples) — Wire codec, in-memory peering, and API tests
 - [Control API](#control-api) — HTTP/JSON endpoints and `curl` examples
+- [`bldctl` CLI](#bldctl-cli) — GoBGP-style command-line client
 - [Benchmarks](#benchmarks) — Head-to-head results against RustyBGP and GoBGP on Apple M1
 - [Project layout](#project-layout) — How `src/` is organized
 - [Issues & license](#issues--license)
@@ -142,13 +143,20 @@ While `blood run` is running, the control API listens on `http://127.0.0.1:8080`
 | Method | Endpoint | What it does |
 |---|---|---|
 | `GET` | `/` | Shows API metadata and available endpoints |
+| `GET` | `/health` | Returns daemon liveness status, AS, router ID, and established peer count |
 | `GET` | `/global` | Returns local AS, router ID, peer counts, and RIB counts |
 | `GET` | `/peers` | Lists configured peers and their current FSM state |
+| `GET` | `/peers/{ip}` | Returns detailed state, capabilities, and flags for one peer |
 | `POST` | `/peers` | Adds a new peer (`201`) |
 | `DELETE` | `/peers/{ip}` | Removes a peer and withdraws its routes (`204`) |
 | `POST` | `/peers/{ip}/refresh` | Queues IPv4/IPv6 `ROUTE-REFRESH` requests (`202`, `409` if not established) |
+| `POST` | `/peers/{ip}/reset` | Administratively resets a peer (`NOTIFICATION` Cease/4) and withdraws its routes (`202`) |
+| `POST` | `/peers/{ip}/disable` | Administratively shuts down a peer (`NOTIFICATION` Cease/2, `admin_down=true`) (`200`) |
+| `POST` | `/peers/{ip}/enable` | Re-enables an administratively disabled peer for dialing (`200`) |
+| `GET` | `/peers/{ip}/adj-in` | Lists routes learned from `{ip}` (optional `?family=ipv4\|ipv6`) |
+| `GET` | `/peers/{ip}/adj-out` | Lists post-export-policy routes advertised to `{ip}` (optional `?family=ipv4\|ipv6`) |
 | `POST` | `/peers/{ip}/policy` | Assigns import/export policies and default action to a peer (`200`) |
-| `GET` | `/rib` | Lists current IPv4 and IPv6 Loc-RIB best paths |
+| `GET` | `/rib` | Lists current IPv4/IPv6 Loc-RIB best paths (optional `?family=ipv4\|ipv6&prefix=<cidr>`) |
 | `POST` | `/rib` | Injects a local IPv4 or IPv6 route (`201`) |
 | `DELETE` | `/rib` | Withdraws a local IPv4 or IPv6 route (`204`) |
 | `GET` | `/policies/prefix-sets` | Lists configured dual-stack prefix sets |
@@ -178,6 +186,49 @@ curl -X POST http://127.0.0.1:8080/policies -H "Content-Type: application/json" 
   -d '{"name":"edge-in","statements":[{"name":"drop","conditions":[{"kind":"prefix_set","prefix_set":"deny-bogon"}],"disposition":"reject"},{"name":"boost","conditions":[{"kind":"community","communities":["65002:100"]}],"actions":{"local_pref":250},"disposition":"accept"}]}'
 curl -X POST http://127.0.0.1:8080/peers/10.0.0.2/policy -H "Content-Type: application/json" \
   -d '{"import_policies":["edge-in"],"default_import_accept":true}'
+```
+
+## `bldctl` CLI
+
+`bldctl` is a standalone pure-Blood CLI modeled after `gobgp` for operating a running `bloodybgp` daemon over its HTTP/JSON control API. Build both binaries from the workspace root:
+
+```sh
+blood build --release bloodybgp.main -o bloodybgp
+blood build --release bldctl.main -o bldctl
+```
+
+By default `bldctl` connects to `BLDCTL_ADDR` or `http://127.0.0.1:8080`. Pass `-u`/`--host ADDR` to override the daemon address and `-j`/`--json` for raw JSON output.
+
+```sh
+# Health and global summary
+./bldctl health
+./bldctl global
+./bldctl -u 127.0.0.1:8080 global -j
+
+# Manage neighbors
+./bldctl neighbor add 10.0.0.2 as 65002 --rr-client --gr --max-prefix 100 --desc edge
+./bldctl neighbor
+./bldctl neighbor 10.0.0.2
+./bldctl neighbor 10.0.0.2 disable
+./bldctl neighbor 10.0.0.2 enable
+./bldctl neighbor 10.0.0.2 reset
+./bldctl neighbor 10.0.0.2 softreset
+
+# Inspect and manipulate dual-stack RIB & per-peer tables
+./bldctl global rib add 203.0.113.0/24 nexthop 192.0.2.1 --community 65001:100
+./bldctl global rib add 2001:db8:1::/48 nexthop 2001:db8::1
+./bldctl global rib
+./bldctl global rib -a ipv6
+./bldctl neighbor 10.0.0.2 adj-out
+./bldctl neighbor 10.0.0.2 adj-in
+./bldctl global rib del 203.0.113.0/24
+
+# Configure policies and attach to a peer
+./bldctl policy prefix add block 10.0.0.0/12 24..24
+./bldctl policy add edge-in --stmt drop --prefix-set block --action reject
+./bldctl policy assign 10.0.0.2 --import edge-in
+./bldctl policy
+./bldctl neighbor del 10.0.0.2
 ```
 
 ## Benchmarks
@@ -239,14 +290,20 @@ All workloads run the median of 3 runs after warmup:
 
 ```text
 bloodybgp/
-├── package.blood              # Manifest, entry point, and capability grants
+├── workspace.blood            # Workspace members and capability grants
+├── package.blood              # Daemon manifest and entry point
 ├── package.lock               # Locked dependency versions
 ├── docs/assets/
 │   ├── bloodybgp.svg          # Logo
 │   └── bloodybgp-demo.mp4     # Launch trailer (rendered in Blood WASM)
-├── tools/wasm-video/          # Blood → WebAssembly video + audio renderer
+├── tools/
+│   ├── bldctl/                # Standalone `bldctl` CLI entrypoint package
+│   │   ├── package.blood
+│   │   └── src/main.blood
+│   └── wasm-video/            # Blood → WebAssembly video + audio renderer
 └── src/
-    ├── main.blood             # Entrypoint and env config
+    ├── main.blood             # Daemon entrypoint and env config
+    ├── cli/bldctl.blood       # GoBGP-style CLI implementation
     ├── packet/codec.blood     # RFC 4271 wire codec, CIDR & 4-byte ASN helpers
     ├── table/
     │   ├── rib.blood          # Dual-stack Adj-RIB-In / Loc-RIB & best-path selection
@@ -262,7 +319,8 @@ bloodybgp/
         ├── peering_tests.blood
         ├── rfc_extensions_tests.blood
         ├── policy_tests.blood
-        └── milestone4_tests.blood
+        ├── milestone4_tests.blood
+        └── bldctl_tests.blood
 ```
 
 ## Issues & license

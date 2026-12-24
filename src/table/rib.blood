@@ -616,6 +616,32 @@ pub fn RibTable.paths_for_prefix(t: RibTable, prefix: Prefix) -> Vec<Path> {
     }
 }
 
+/// Return all Adj-RIB-In IPv4 paths learned from `peer_ip`.
+pub fn RibTable.adj_rib_in_v4(t: RibTable, peer_ip: u32) -> Vec<Path> {
+    let out: Vec<Path> = []
+    t.entries.for_each { _k, ps =>
+        for p in ps {
+            if p.peer_ip == peer_ip {
+                out.push(p.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Return all Adj-RIB-In IPv6 unicast paths learned from `peer_ip`.
+pub fn RibTable.adj_rib_in_v6(t: RibTable, peer_ip: u32) -> Vec<Ipv6Path> {
+    let out: Vec<Ipv6Path> = []
+    t.v6_entries.for_each { _k, ps =>
+        for p in ps {
+            if p.peer_ip == peer_ip {
+                out.push(p.clone())
+            }
+        }
+    }
+    out
+}
+
 /// Count total live IPv4 + IPv6 paths currently learned from `peer_ip` (for max-prefix limit).
 pub fn RibTable.peer_prefix_count(t: RibTable, peer_ip: u32) -> u64 {
     let total: u64 = 0u64

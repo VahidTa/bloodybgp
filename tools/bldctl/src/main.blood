@@ -1,0 +1,13 @@
+/// Standalone entrypoint for the `bldctl` CLI client.
+namespace bldctl
+
+pub fn main() -> u8 {
+    let client_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(client_cfg) } {
+        let default_addr: str = std.sys.Env.var("BLDCTL_ADDR") ?? "http://127.0.0.1:8080"
+        bloodybgp.run_bldctl(std.os.args(), default_addr)
+    }
+}

@@ -1,0 +1,1113 @@
+/// `bldctl` — GoBGP-style command-line client for the `bloodybgp` HTTP/JSON control API.
+namespace bloodybgp
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let len: u64 = out.len()
+    while len < width {
+        out.push(" ")
+        len += 1u64
+    }
+    out
+}
+
+fn normalize_addr(addr: str) -> str {
+    let base: str = if addr.starts_with("http://") || addr.starts_with("https://") {
+        addr.clone()
+    } else {
+        "http://$addr"
+    }
+    if base.ends_with("/") && base.len() > 1u64 {
+        base[0u64..(base.len() - 1u64)].clone()
+    } else {
+        base
+    }
+}
+
+fn parse_u64_arg(s: str) -> Option<u64> {
+    try std.num.parse_u64(s)
+}
+
+fn split_csv(s: str) -> Vec<str> {
+    if s.is_empty() {
+        return []
+    }
+    let out: Vec<str> = []
+    for part in s.split(",") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+fn url_encode_query(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '/' {
+            out.push_str("%2F")
+        } else if b == ':' {
+            out.push_str("%3A")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(v) => v,
+        .Err(_) => s.clone(),
+    }
+}
+
+fn body_to_str(body: Vec<u8>) -> str {
+    match (try std.bytes.to_str(body.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+fn exec_req(req: http.ClientRequest) -> Result<(u16, str), str> needs { http.Client } {
+    let res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => .Ok((resp.status, body_to_str(resp.body))),
+        .Err(err) => .Err(err.describe()),
+    }
+}
+
+fn print_routes_table(routes: Vec<RouteView>) needs { std.sys.Stdio } {
+    if routes.is_empty() {
+        out_line("Network not in table")
+        return
+    }
+    out_line("   Network             Next Hop            AS_PATH           Age/Flags  LocPrf MED   Origin     Communities")
+    for r in routes {
+        let mark: str = if r.stale { "S> " } else { "*> " }
+        let med_s: str = match r.med {
+            .Some(m) => "$m",
+            .None => "-",
+        }
+        let flag_s: str = if r.is_ibgp { "iBGP" } else { "eBGP" }
+        let comms_s: str = ""
+        for i in 0u64..r.communities.len() {
+            if i > 0u64 {
+                comms_s.push(",")
+            }
+            comms_s.push(r.communities[i].clone())
+        }
+        for ec in r.ext_communities {
+            if !comms_s.is_empty() {
+                comms_s.push(",")
+            }
+            comms_s.push(ec.clone())
+        }
+        for lc in r.large_communities {
+            if !comms_s.is_empty() {
+                comms_s.push(",")
+            }
+            comms_s.push(lc.clone())
+        }
+        let line: str = "$mark${pad_right(r.prefix, 20u64)}${pad_right(r.next_hop, 20u64)}${pad_right(r.as_path, 18u64)}${pad_right(flag_s, 11u64)}${pad_right("${r.local_pref}", 7u64)}${pad_right(med_s, 6u64)}${pad_right(r.origin, 11u64)}$comms_s"
+        out_line(line)
+    }
+}
+
+fn peer_caps_label(p: PeerSummary) -> str {
+    let caps: str = ""
+    if p.four_byte_as { caps.push("4B ") }
+    if p.supports_ipv6 { caps.push("v6 ") }
+    if p.supports_route_refresh { caps.push("RR ") }
+    if p.rr_client { caps.push("RRC ") }
+    if p.gr_enabled { caps.push("GR ") }
+    if p.add_path_send || p.add_path_recv { caps.push("AP ") }
+    caps
+}
+
+fn print_peers_table(peers: Vec<PeerSummary>) needs { std.sys.Stdio } {
+    if peers.is_empty() {
+        out_line("No neighbors configured")
+        return
+    }
+    out_line("Peer             AS          State        Admin  In/Out    Hold  Caps              Description")
+    for p in peers {
+        let admin_s: str = if p.admin_down { "down" } else { "up" }
+        let io_s: str = "${p.msg_in}/${p.msg_out}"
+        let line: str = "${pad_right(p.peer_ip, 17u64)}${pad_right("${p.remote_as}", 12u64)}${pad_right(p.state, 13u64)}${pad_right(admin_s, 7u64)}${pad_right(io_s, 10u64)}${pad_right("${p.negotiated_hold_time}", 6u64)}${pad_right(peer_caps_label(p), 18u64)}${p.description}"
+        out_line(line)
+    }
+}
+
+fn print_peer_detail(p: PeerSummary) needs { std.sys.Stdio } {
+    out_line("BGP neighbor is ${p.peer_ip}:${p.peer_port}, remote AS ${p.remote_as}")
+    out_line("  Remote Router ID: ${p.remote_bgp_id}")
+    out_line("  State:            ${p.state} (admin_down=${p.admin_down}, iBGP=${p.is_ibgp}, rr_client=${p.rr_client})")
+    out_line("  Hold time:        configured=${p.hold_time}s negotiated=${p.negotiated_hold_time}s")
+    out_line("  Messages:         in=${p.msg_in} out=${p.msg_out}")
+    out_line("  Capabilities:     4byte_as=${p.four_byte_as} ipv6=${p.supports_ipv6} rr=${p.supports_route_refresh} gr=${p.gr_enabled} (active=${p.gr_active}) add_path_send=${p.add_path_send} add_path_recv=${p.add_path_recv}")
+    if p.max_prefixes > 0u64 {
+        out_line("  Max prefixes:     ${p.max_prefixes}")
+    }
+    if !p.import_policies.is_empty() || !p.export_policies.is_empty() {
+        out_line("  Default policy:   import_accept=${p.default_import_accept} export_accept=${p.default_export_accept}")
+    }
+    if !p.description.is_empty() {
+        out_line("  Description:      ${p.description}")
+    }
+    if !p.last_error.is_empty() {
+        out_line("  Last error:       ${p.last_error}")
+    }
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    out_line("bldctl — CLI for bloodybgp (GoBGP-style commands)")
+    out_line("")
+    out_line("Global flags:")
+    out_line("  -u, --host ADDR    Daemon API address (default: BLDCTL_ADDR or http://127.0.0.1:8080)")
+    out_line("  -j, --json         Print raw JSON responses")
+    out_line("  -h, --help         Show this help")
+    out_line("  -v, --version      Show version")
+    out_line("")
+    out_line("Commands:")
+    out_line("  health")
+    out_line("  global")
+    out_line("  global rib [-a ipv4|ipv6] [<prefix>]")
+    out_line("  global rib add <prefix> nexthop <ip> [--origin igp|egp|incomplete] [--local-pref N]")
+    out_line("                 [--med N] [--community AA:NN] [--ext-community ...] [--large-community ...]")
+    out_line("  global rib del <prefix>")
+    out_line("  neighbor")
+    out_line("  neighbor <ip>")
+    out_line("  neighbor add <ip> as <asn> [--port P] [--hold H] [--active] [--rr-client]")
+    out_line("               [--gr] [--gr-time T] [--add-path-send] [--add-path-recv] [--max-prefix N] [--desc TEXT]")
+    out_line("  neighbor del <ip>")
+    out_line("  neighbor <ip> softreset|reset|disable|enable")
+    out_line("  neighbor <ip> adj-in|adj-out [-a ipv4|ipv6]")
+    out_line("  policy prefix")
+    out_line("  policy prefix add <name> <cidr> [<min>..<max>]")
+    out_line("  policy prefix del <name>")
+    out_line("  policy")
+    out_line("  policy add <name> --stmt <stmt> [--prefix-set PS] [--community AA:NN] [--as-origin ASN]")
+    out_line("             [--set-local-pref N] [--set-med N] [--prepend-as ASN [--prepend-count N]]")
+    out_line("             [--add-community AA:NN] [--action accept|reject|pass]")
+    out_line("  policy del <name>")
+    out_line("  policy assign <ip> [--import p1,p2] [--export p1,p2]")
+    out_line("                [--default-import accept|reject] [--default-export accept|reject]")
+}
+
+fn check_http(status: u16, body: str) -> u8 needs { std.sys.Stdio } {
+    if status >= 200u16 && status < 300u16 {
+        0u8
+    } else {
+        err_line("error (HTTP $status): $body")
+        1u8
+    }
+}
+
+fn handle_global_rib(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.is_empty() || (args[0u64] != "add" && args[0u64] != "del") {
+        let family: str = ""
+        let prefix: str = ""
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if (a == "-a" || a == "--family") && i + 1u64 < args.len() {
+                family = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                prefix = a
+                i += 1u64
+            }
+        }
+        let query: str = ""
+        if !family.is_empty() {
+            query.push("family=$family")
+        }
+        if !prefix.is_empty() {
+            if !query.is_empty() {
+                query.push("&")
+            }
+            query.push("prefix=${url_encode_query(prefix)}")
+        }
+        let url: str = if query.is_empty() { "$base/rib" } else { "$base/rib?$query" }
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get(url)) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        match (try std.json.decode<Vec<RouteView>>(body)) {
+            .Ok(routes) => {
+                print_routes_table(routes)
+                0u8
+            },
+            .Err(_) => {
+                err_line("failed to decode RIB response")
+                1u8
+            },
+        }
+    } else if args[0u64] == "add" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl global rib add <prefix> nexthop <ip> [options]")
+            return 2u8
+        }
+        let prefix: str = args[1u64].clone()
+        let next_hop: str = ""
+        let origin: str = "igp"
+        let local_pref: u32 = 100u32
+        let med: Option<u32> = .None
+        let communities: Vec<str> = []
+        let ext_communities: Vec<str> = []
+        let large_communities: Vec<str> = []
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if (a == "nexthop" || a == "--nexthop") && i + 1u64 < args.len() {
+                next_hop = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--origin" && i + 1u64 < args.len() {
+                origin = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--local-pref" && i + 1u64 < args.len() {
+                let .Some(lp) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --local-pref")
+                    return 2u8
+                }
+                local_pref = lp.to_u32()
+                i += 2u64
+            } else if a == "--med" && i + 1u64 < args.len() {
+                let .Some(m) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --med")
+                    return 2u8
+                }
+                med = .Some(m.to_u32())
+                i += 2u64
+            } else if a == "--community" && i + 1u64 < args.len() {
+                communities.push(args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--ext-community" && i + 1u64 < args.len() {
+                ext_communities.push(args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--large-community" && i + 1u64 < args.len() {
+                large_communities.push(args[i + 1u64].clone())
+                i += 2u64
+            } else {
+                err_line("unknown rib add argument: $a")
+                return 2u8
+            }
+        }
+        if next_hop.is_empty() {
+            err_line("missing nexthop <ip>")
+            return 2u8
+        }
+        let payload: InjectRouteRequest = InjectRouteRequest {
+            prefix: prefix.clone(),
+            next_hop,
+            origin,
+            local_pref,
+            med,
+            communities,
+            ext_communities,
+            large_communities,
+        }
+        let req: http.ClientRequest = http.ClientRequest.post("$base/rib").with_json<InjectRouteRequest>(payload)
+        let (status, body): (u16, str) = match exec_req(req) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+        } else {
+            out_line("added ${prefix}")
+        }
+        0u8
+    } else {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl global rib del <prefix>")
+            return 2u8
+        }
+        let prefix: str = args[1u64].clone()
+        let payload: WithdrawRouteRequest = WithdrawRouteRequest { prefix: prefix.clone() }
+        let req: http.ClientRequest = http.ClientRequest.delete("$base/rib").with_json<WithdrawRouteRequest>(payload)
+        let (status, body): (u16, str) = match exec_req(req) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if !json_mode {
+            out_line("withdrawn $prefix")
+        }
+        0u8
+    }
+}
+
+fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.is_empty() {
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/peers")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        match (try std.json.decode<Vec<PeerSummary>>(body)) {
+            .Ok(peers) => {
+                print_peers_table(peers)
+                0u8
+            },
+            .Err(_) => {
+                err_line("failed to decode peers response")
+                1u8
+            },
+        }
+    } else if args[0u64] == "add" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl neighbor add <ip> as <asn> [options]")
+            return 2u8
+        }
+        let peer_ip: str = args[1u64].clone()
+        let remote_as: u32 = 0u32
+        let peer_port: u16 = 1790u16
+        let hold_time: u16 = 90u16
+        let passive: bool = true
+        let rr_client: bool = false
+        let gr_enabled: bool = false
+        let gr_restart_time: u16 = 120u16
+        let add_path_send: bool = false
+        let add_path_recv: bool = false
+        let max_prefixes: u64 = 0u64
+        let description: str = ""
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if (a == "as" || a == "--as") && i + 1u64 < args.len() {
+                let .Some(asn) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid AS number")
+                    return 2u8
+                }
+                remote_as = asn.to_u32()
+                i += 2u64
+            } else if a == "--port" && i + 1u64 < args.len() {
+                let .Some(p) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --port")
+                    return 2u8
+                }
+                peer_port = p.to_u16()
+                i += 2u64
+            } else if a == "--hold" && i + 1u64 < args.len() {
+                let .Some(h) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --hold")
+                    return 2u8
+                }
+                hold_time = h.to_u16()
+                i += 2u64
+            } else if a == "--active" {
+                passive = false
+                i += 1u64
+            } else if a == "--rr-client" {
+                rr_client = true
+                i += 1u64
+            } else if a == "--gr" {
+                gr_enabled = true
+                i += 1u64
+            } else if a == "--gr-time" && i + 1u64 < args.len() {
+                let .Some(gt) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --gr-time")
+                    return 2u8
+                }
+                gr_enabled = true
+                gr_restart_time = gt.to_u16()
+                i += 2u64
+            } else if a == "--add-path-send" {
+                add_path_send = true
+                i += 1u64
+            } else if a == "--add-path-recv" {
+                add_path_recv = true
+                i += 1u64
+            } else if a == "--max-prefix" && i + 1u64 < args.len() {
+                let .Some(mp) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --max-prefix")
+                    return 2u8
+                }
+                max_prefixes = mp
+                i += 2u64
+            } else if a == "--desc" && i + 1u64 < args.len() {
+                description = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                err_line("unknown neighbor add argument: $a")
+                return 2u8
+            }
+        }
+        if remote_as == 0u32 {
+            err_line("missing remote AS: as <asn>")
+            return 2u8
+        }
+        let payload: AddPeerRequest = AddPeerRequest {
+            peer_ip: peer_ip.clone(),
+            remote_as,
+            peer_port,
+            hold_time,
+            passive,
+            rr_client,
+            description,
+            gr_enabled,
+            gr_restart_time,
+            add_path_send,
+            add_path_recv,
+            max_prefixes,
+        }
+        let req: http.ClientRequest = http.ClientRequest.post("$base/peers").with_json<AddPeerRequest>(payload)
+        let (status, body): (u16, str) = match exec_req(req) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+        } else {
+            out_line("added neighbor $peer_ip (AS $remote_as)")
+        }
+        0u8
+    } else if args[0u64] == "del" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl neighbor del <ip>")
+            return 2u8
+        }
+        let peer_ip: str = args[1u64].clone()
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.delete("$base/peers/$peer_ip")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if !json_mode {
+            out_line("deleted neighbor $peer_ip")
+        }
+        0u8
+    } else {
+        let peer_ip: str = args[0u64].clone()
+        if args.len() == 1u64 {
+            let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/peers/$peer_ip")) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    err_line("connection error: $e")
+                    return 1u8
+                },
+            }
+            let rc: u8 = check_http(status, body)
+            if rc != 0u8 { return rc }
+            if json_mode {
+                out_line(body)
+                return 0u8
+            }
+            match (try std.json.decode<PeerSummary>(body)) {
+                .Ok(p) => {
+                    print_peer_detail(p)
+                    0u8
+                },
+                .Err(_) => {
+                    err_line("failed to decode peer response")
+                    1u8
+                },
+            }
+        } else {
+            let action: str = args[1u64].clone()
+            if action == "softreset" || action == "refresh" {
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$peer_ip/refresh")) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        err_line("connection error: $e")
+                        return 1u8
+                    },
+                }
+                let rc: u8 = check_http(status, body)
+                if rc != 0u8 { return rc }
+                if !json_mode {
+                    out_line("route-refresh queued for $peer_ip")
+                }
+                0u8
+            } else if action == "reset" {
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$peer_ip/reset")) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        err_line("connection error: $e")
+                        return 1u8
+                    },
+                }
+                let rc: u8 = check_http(status, body)
+                if rc != 0u8 { return rc }
+                if !json_mode {
+                    out_line("reset queued for $peer_ip")
+                }
+                0u8
+            } else if action == "disable" {
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$peer_ip/disable")) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        err_line("connection error: $e")
+                        return 1u8
+                    },
+                }
+                let rc: u8 = check_http(status, body)
+                if rc != 0u8 { return rc }
+                if json_mode {
+                    out_line(body)
+                } else {
+                    out_line("disabled neighbor $peer_ip")
+                }
+                0u8
+            } else if action == "enable" {
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$peer_ip/enable")) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        err_line("connection error: $e")
+                        return 1u8
+                    },
+                }
+                let rc: u8 = check_http(status, body)
+                if rc != 0u8 { return rc }
+                if json_mode {
+                    out_line(body)
+                } else {
+                    out_line("enabled neighbor $peer_ip")
+                }
+                0u8
+            } else if action == "adj-in" || action == "adj-out" {
+                let family: str = ""
+                let i: u64 = 2u64
+                while i < args.len() {
+                    if (args[i] == "-a" || args[i] == "--family") && i + 1u64 < args.len() {
+                        family = args[i + 1u64].clone()
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                    }
+                }
+                let url: str = if family.is_empty() {
+                    "$base/peers/$peer_ip/$action"
+                } else {
+                    "$base/peers/$peer_ip/$action?family=$family"
+                }
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.get(url)) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        err_line("connection error: $e")
+                        return 1u8
+                    },
+                }
+                let rc: u8 = check_http(status, body)
+                if rc != 0u8 { return rc }
+                if json_mode {
+                    out_line(body)
+                    return 0u8
+                }
+                match (try std.json.decode<Vec<RouteView>>(body)) {
+                    .Ok(routes) => {
+                        print_routes_table(routes)
+                        0u8
+                    },
+                    .Err(_) => {
+                        err_line("failed to decode $action response")
+                        1u8
+                    },
+                }
+            } else {
+                err_line("unknown neighbor action: $action")
+                2u8
+            }
+        }
+    }
+}
+
+fn handle_policy_prefix(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.is_empty() {
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/policies/prefix-sets")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        match (try std.json.decode<Vec<PrefixSetDto>>(body)) {
+            .Ok(sets) => {
+                if sets.is_empty() {
+                    out_line("No prefix sets configured")
+                    return 0u8
+                }
+                for ps in sets {
+                    out_line("PrefixSet ${ps.name} (v4=${ps.v4.len()}, v6=${ps.v6.len()})")
+                    for r in ps.v4 {
+                        out_line("  v4 ${r.prefix} (${r.min_len ?? 0u8}..${r.max_len ?? 32u8})")
+                    }
+                    for r6 in ps.v6 {
+                        out_line("  v6 ${r6.prefix} (${r6.min_len ?? 0u8}..${r6.max_len ?? 128u8})")
+                    }
+                }
+                0u8
+            },
+            .Err(_) => {
+                err_line("failed to decode prefix sets")
+                1u8
+            },
+        }
+    } else if args[0u64] == "add" {
+        if args.len() < 3u64 {
+            err_line("usage: bldctl policy prefix add <name> <cidr> [<min>..<max>]")
+            return 2u8
+        }
+        let name: str = args[1u64].clone()
+        let cidr: str = args[2u64].clone()
+        let min_l: Option<u8> = .None
+        let max_l: Option<u8> = .None
+        if args.len() >= 4u64 {
+            let range_s: str = args[3u64].clone()
+            let rparts: Vec<str> = range_s.split("..")
+            if rparts.len() != 2u64 {
+                err_line("invalid mask range (expected min..max)")
+                return 2u8
+            }
+            let .Some(mn) = parse_u64_arg(rparts[0u64].clone()) else {
+                err_line("invalid min mask length")
+                return 2u8
+            }
+            let .Some(mx) = parse_u64_arg(rparts[1u64].clone()) else {
+                err_line("invalid max mask length")
+                return 2u8
+            }
+            min_l = .Some(mn.to_u8())
+            max_l = .Some(mx.to_u8())
+        }
+        let rule: PrefixRuleDto = PrefixRuleDto { prefix: cidr.clone(), min_len: min_l, max_len: max_l }
+        let payload: PrefixSetDto = if cidr.contains(":") {
+            PrefixSetDto { name: name.clone(), v4: [], v6: [rule] }
+        } else {
+            PrefixSetDto { name: name.clone(), v4: [rule], v6: [] }
+        }
+        let req: http.ClientRequest = http.ClientRequest.post("$base/policies/prefix-sets").with_json<PrefixSetDto>(payload)
+        let (status, body): (u16, str) = match exec_req(req) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+        } else {
+            out_line("added prefix-set $name")
+        }
+        0u8
+    } else if args[0u64] == "del" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl policy prefix del <name>")
+            return 2u8
+        }
+        let name: str = args[1u64].clone()
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.delete("$base/policies/prefix-sets/$name")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if !json_mode {
+            out_line("deleted prefix-set $name")
+        }
+        0u8
+    } else {
+        err_line("unknown policy prefix command: ${args[0u64]}")
+        2u8
+    }
+}
+
+fn handle_policy(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.is_empty() {
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/policies")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        match (try std.json.decode<Vec<PolicyDto>>(body)) {
+            .Ok(pols) => {
+                if pols.is_empty() {
+                    out_line("No policies configured")
+                    return 0u8
+                }
+                for pol in pols {
+                    out_line("Policy ${pol.name} (${pol.statements.len()} statements)")
+                    for st in pol.statements {
+                        out_line("  stmt ${st.name}: ${st.conditions.len()} conditions -> ${st.disposition}")
+                    }
+                }
+                0u8
+            },
+            .Err(_) => {
+                err_line("failed to decode policies")
+                1u8
+            },
+        }
+    } else if args[0u64] == "prefix" {
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() {
+            rest.push(args[i].clone())
+        }
+        handle_policy_prefix(base, rest, json_mode)
+    } else if args[0u64] == "add" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl policy add <name> --stmt <stmt> [conditions/actions]")
+            return 2u8
+        }
+        let name: str = args[1u64].clone()
+        let stmt_name: str = "stmt1"
+        let conds: Vec<PolicyConditionDto> = []
+        let local_pref: Option<u32> = .None
+        let med_set: Option<u32> = .None
+        let as_prepend_asn: Option<u32> = .None
+        let as_prepend_count: u8 = 0u8
+        let add_comms: Vec<str> = []
+        let disposition: str = "accept"
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--stmt" && i + 1u64 < args.len() {
+                stmt_name = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--prefix-set" && i + 1u64 < args.len() {
+                conds.push(PolicyConditionDto { kind: "prefix_set", prefix_set: .Some(args[i + 1u64].clone()) })
+                i += 2u64
+            } else if a == "--community" && i + 1u64 < args.len() {
+                conds.push(PolicyConditionDto { kind: "community", communities: [args[i + 1u64].clone()] })
+                i += 2u64
+            } else if a == "--as-origin" && i + 1u64 < args.len() {
+                let .Some(asn) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --as-origin")
+                    return 2u8
+                }
+                conds.push(PolicyConditionDto { kind: "as_origin", asn: .Some(asn.to_u32()) })
+                i += 2u64
+            } else if a == "--set-local-pref" && i + 1u64 < args.len() {
+                let .Some(lp) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --set-local-pref")
+                    return 2u8
+                }
+                local_pref = .Some(lp.to_u32())
+                i += 2u64
+            } else if a == "--set-med" && i + 1u64 < args.len() {
+                let .Some(m) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --set-med")
+                    return 2u8
+                }
+                med_set = .Some(m.to_u32())
+                i += 2u64
+            } else if a == "--prepend-as" && i + 1u64 < args.len() {
+                let .Some(asn) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --prepend-as")
+                    return 2u8
+                }
+                as_prepend_asn = .Some(asn.to_u32())
+                if as_prepend_count == 0u8 { as_prepend_count = 1u8 }
+                i += 2u64
+            } else if a == "--prepend-count" && i + 1u64 < args.len() {
+                let .Some(cnt) = parse_u64_arg(args[i + 1u64].clone()) else {
+                    err_line("invalid --prepend-count")
+                    return 2u8
+                }
+                as_prepend_count = cnt.to_u8()
+                i += 2u64
+            } else if a == "--add-community" && i + 1u64 < args.len() {
+                add_comms.push(args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--action" && i + 1u64 < args.len() {
+                disposition = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                err_line("unknown policy add argument: $a")
+                return 2u8
+            }
+        }
+        let comm_acts: Vec<CommunityActionDto> = if add_comms.is_empty() {
+            []
+        } else {
+            [CommunityActionDto { kind: "add", communities: add_comms }]
+        }
+        let has_acts: bool = local_pref is .Some(_)
+            || med_set is .Some(_)
+            || as_prepend_asn is .Some(_)
+            || !comm_acts.is_empty()
+        let acts: Option<PolicyActionsDto> = if has_acts {
+            .Some(PolicyActionsDto {
+                local_pref,
+                med_set,
+                as_prepend_asn,
+                as_prepend_count,
+                communities: comm_acts,
+            })
+        } else {
+            .None
+        }
+        let payload: PolicyDto = PolicyDto {
+            name: name.clone(),
+            statements: [
+                PolicyStatementDto {
+                    name: stmt_name,
+                    conditions: conds,
+                    actions: acts,
+                    disposition,
+                },
+            ],
+        }
+        let req: http.ClientRequest = http.ClientRequest.post("$base/policies").with_json<PolicyDto>(payload)
+        let (status, body): (u16, str) = match exec_req(req) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+        } else {
+            out_line("added policy $name")
+        }
+        0u8
+    } else if args[0u64] == "del" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl policy del <name>")
+            return 2u8
+        }
+        let name: str = args[1u64].clone()
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.delete("$base/policies/$name")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if !json_mode {
+            out_line("deleted policy $name")
+        }
+        0u8
+    } else if args[0u64] == "assign" {
+        if args.len() < 2u64 {
+            err_line("usage: bldctl policy assign <ip> [--import p1,p2] [--export p1,p2]")
+            return 2u8
+        }
+        let peer_ip: str = args[1u64].clone()
+        let import_policies: Vec<str> = []
+        let export_policies: Vec<str> = []
+        let default_import_accept: bool = true
+        let default_export_accept: bool = true
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--import" && i + 1u64 < args.len() {
+                import_policies = split_csv(args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--export" && i + 1u64 < args.len() {
+                export_policies = split_csv(args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--default-import" && i + 1u64 < args.len() {
+                default_import_accept = args[i + 1u64] != "reject"
+                i += 2u64
+            } else if a == "--default-export" && i + 1u64 < args.len() {
+                default_export_accept = args[i + 1u64] != "reject"
+                i += 2u64
+            } else {
+                err_line("unknown policy assign argument: $a")
+                return 2u8
+            }
+        }
+        let payload: PeerPolicyAssignmentRequest = PeerPolicyAssignmentRequest {
+            import_policies,
+            export_policies,
+            default_import_accept,
+            default_export_accept,
+        }
+        let req: http.ClientRequest = http.ClientRequest.post("$base/peers/$peer_ip/policy").with_json<PeerPolicyAssignmentRequest>(payload)
+        let (status, body): (u16, str) = match exec_req(req) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+        } else {
+            out_line("assigned policy to $peer_ip")
+        }
+        0u8
+    } else {
+        err_line("unknown policy command: ${args[0u64]}")
+        2u8
+    }
+}
+
+/// Execute `bldctl` CLI commands against the configured `bloodybgp` HTTP control API.
+pub fn run_bldctl(argv: Vec<str>, default_addr: str) -> u8 needs { http.Client, std.sys.Stdio } {
+    let addr: str = default_addr.clone()
+    let json_mode: bool = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a: str = argv[i].clone()
+        if (a == "-u" || a == "--host") && i + 1u64 < argv.len() {
+            addr = argv[i + 1u64].clone()
+            i += 2u64
+        } else if a == "-j" || a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            print_usage()
+            return 0u8
+        } else if a == "-v" || a == "--version" {
+            out_line("bldctl 0.1.0")
+            return 0u8
+        } else {
+            pos.push(a)
+            i += 1u64
+        }
+    }
+    if pos.is_empty() {
+        print_usage()
+        return 2u8
+    }
+    let base: str = normalize_addr(addr)
+    let cmd: str = pos[0u64].clone()
+    let rest: Vec<str> = []
+    for k in 1u64..pos.len() {
+        rest.push(pos[k].clone())
+    }
+    if cmd == "health" {
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/health")) {
+            .Ok(v) => v,
+            .Err(e) => {
+                err_line("connection error: $e")
+                return 1u8
+            },
+        }
+        let rc: u8 = check_http(status, body)
+        if rc != 0u8 { return rc }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        match (try std.json.decode<HealthStatus>(body)) {
+            .Ok(h) => {
+                out_line("status=${h.status} as=${h.local_as} router_id=${h.router_id} established=${h.established_peers}")
+                0u8
+            },
+            .Err(_) => {
+                err_line("failed to decode health response")
+                1u8
+            },
+        }
+    } else if cmd == "global" {
+        if rest.is_empty() {
+            let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/global")) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    err_line("connection error: $e")
+                    return 1u8
+                },
+            }
+            let rc: u8 = check_http(status, body)
+            if rc != 0u8 { return rc }
+            if json_mode {
+                out_line(body)
+                return 0u8
+            }
+            match (try std.json.decode<GlobalStatus>(body)) {
+                .Ok(g) => {
+                    out_line("AS:           ${g.local_as}")
+                    out_line("Router-ID:    ${g.router_id}")
+                    out_line("Ports:        bgp=${g.bgp_port} http=${g.http_port}")
+                    out_line("Peers:        ${g.established_count}/${g.peer_count} established")
+                    out_line("IPv4 RIB:     ${g.prefix_count} prefixes, ${g.path_count} paths")
+                    out_line("IPv6 RIB:     ${g.v6_prefix_count} prefixes, ${g.v6_path_count} paths")
+                    out_line("Policies:     ${g.policy_count} policies, ${g.prefix_set_count} prefix-sets")
+                    0u8
+                },
+                .Err(_) => {
+                    err_line("failed to decode global response")
+                    1u8
+                },
+            }
+        } else if rest[0u64] == "rib" {
+            let sub: Vec<str> = []
+            for k in 1u64..rest.len() {
+                sub.push(rest[k].clone())
+            }
+            handle_global_rib(base, sub, json_mode)
+        } else {
+            err_line("unknown global subcommand: ${rest[0u64]}")
+            2u8
+        }
+    } else if cmd == "neighbor" {
+        handle_neighbor(base, rest, json_mode)
+    } else if cmd == "policy" {
+        handle_policy(base, rest, json_mode)
+    } else {
+        err_line("unknown command: $cmd (run `bldctl --help`)")
+        2u8
+    }
+}

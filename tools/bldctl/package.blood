@@ -1,0 +1,9 @@
+Package {
+    name: "bldctl"
+    src: "src"
+    entry: "bldctl.main"
+    deps: [
+        Dep { name: "bloodybgp", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

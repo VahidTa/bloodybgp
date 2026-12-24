@@ -1,0 +1,407 @@
+/// Tests for GoBGP-style control API endpoints and the `bldctl` CLI client.
+namespace bloodybgp
+
+fn establish_pair(mut a: DaemonState, ip_a: u32, mut b: DaemonState, ip_b: u32, now_ms: u64) {
+    let a_open: Vec<BgpMessage> = a.on_peer_connected(ip_b, now_ms)
+    let b_open: Vec<BgpMessage> = b.on_peer_connected(ip_a, now_ms)
+    let b_ka: Vec<BgpMessage> = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_open, true, now_ms + 10u64)
+    let a_ka: Vec<BgpMessage> = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_open, true, now_ms + 10u64)
+    let b_out: Vec<BgpMessage> = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_ka, true, now_ms + 20u64)
+    let a_out: Vec<BgpMessage> = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_ka, true, now_ms + 20u64)
+    let _ = exchange_wire_messages(mut a, ip_a, mut b, ip_b, a_out, true, now_ms + 30u64)
+    let _ = exchange_wire_messages(mut b, ip_b, mut a, ip_a, b_out, true, now_ms + 30u64)
+}
+
+test "Control API: health, peer detail, disable/enable, reset" {
+    let ip_a: u32 = parse_ipv4("10.0.0.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+
+    let a: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    let b: DaemonState = mk_test_daemon(65002u32, "10.0.0.2")?
+    assert a.add_peer(PeerConfig {
+        peer_ip: ip_b,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: false,
+        description: "edge",
+        gr_enabled: true,
+        gr_restart_time: 60u16,
+    })
+    assert b.add_peer(PeerConfig {
+        peer_ip: ip_a,
+        peer_port: 1790u16,
+        remote_as: 65001u32,
+        hold_time: 90u16,
+        passive: true,
+        description: "core",
+        gr_enabled: true,
+        gr_restart_time: 60u16,
+    })
+
+    // B advertises a route to A before establishing.
+    b.inject_route(Path {
+        prefix: parse_prefix("198.51.100.0/24")?,
+        peer_ip: ip_b,
+        peer_bgp_id: ip_b,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: ip_b,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+    })
+    establish_pair(mut a, ip_a, mut b, ip_b, 100u64)
+    assert a.status().established_count == 1u64
+    assert a.rib.prefix_count() == 1u64
+
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move a)
+    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+        // GET /health
+        let h_res: http.Response = http.call(http.Method.Get, "/health")
+        assert h_res.status == 200u16
+        let h: HealthStatus = std.json.decode<HealthStatus>(std.bytes.to_str(h_res.body.as_bytes())?)?
+        assert h.status == "ok"
+        assert h.local_as == 65001u32
+        assert h.router_id == "10.0.0.1"
+        assert h.established_peers == 1u64
+
+        // GET /peers/{ip}
+        let pd_res: http.Response = http.call(http.Method.Get, "/peers/10.0.0.2")
+        assert pd_res.status == 200u16
+        let pd: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(pd_res.body.as_bytes())?)?
+        assert pd.peer_ip == "10.0.0.2"
+        assert pd.remote_as == 65002u32
+        assert pd.state == "established"
+        assert !pd.admin_down
+
+        assert http.call(http.Method.Get, "/peers/10.9.9.9").status == 404u16
+        assert http.call(http.Method.Get, "/peers/not-an-ip").status == 400u16
+
+        // POST /peers/{ip}/disable -> admin_down true, session torn down, route withdrawn (not GR stale)
+        let dis_res: http.Response = http.call(http.Method.Post, "/peers/10.0.0.2/disable")
+        assert dis_res.status == 200u16
+        let dis: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(dis_res.body.as_bytes())?)?
+        assert dis.admin_down
+        assert dis.state == "idle"
+
+        let rib_after_dis: http.Response = http.call(http.Method.Get, "/rib")
+        assert rib_after_dis.status == 200u16
+        let routes_dis: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(rib_after_dis.body.as_bytes())?)?
+        assert routes_dis.len() == 0u64
+
+        // Unknown / bad IP on disable
+        assert http.call(http.Method.Post, "/peers/10.9.9.9/disable").status == 404u16
+        assert http.call(http.Method.Post, "/peers/bad/disable").status == 400u16
+
+        // POST /peers/{ip}/enable -> admin_down false
+        let en_res: http.Response = http.call(http.Method.Post, "/peers/10.0.0.2/enable")
+        assert en_res.status == 200u16
+        let en: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(en_res.body.as_bytes())?)?
+        assert !en.admin_down
+
+        assert http.call(http.Method.Post, "/peers/10.9.9.9/enable").status == 404u16
+        assert http.call(http.Method.Post, "/peers/10.9.9.9/reset").status == 404u16
+    }
+}
+
+test "Control API: POST /peers/{ip}/reset queues Cease/4 and withdraws GR peer routes" {
+    let ip_a: u32 = parse_ipv4("10.0.0.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+
+    let a: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    let b: DaemonState = mk_test_daemon(65002u32, "10.0.0.2")?
+    assert a.add_peer(PeerConfig {
+        peer_ip: ip_b,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: false,
+        description: "edge",
+        gr_enabled: true,
+        gr_restart_time: 60u16,
+    })
+    assert b.add_peer(PeerConfig {
+        peer_ip: ip_a,
+        peer_port: 1790u16,
+        remote_as: 65001u32,
+        hold_time: 90u16,
+        passive: true,
+        description: "core",
+        gr_enabled: true,
+        gr_restart_time: 60u16,
+    })
+    b.inject_route(Path {
+        prefix: parse_prefix("203.0.113.0/24")?,
+        peer_ip: ip_b,
+        peer_bgp_id: ip_b,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: ip_b,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+    })
+    establish_pair(mut a, ip_a, mut b, ip_b, 100u64)
+    assert a.rib.prefix_count() == 1u64
+
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move a)
+    let check_store: std.sync.Shared<std.sync.Mutex<DaemonState>> = store.share()
+    defer release_daemon_store(move check_store)
+    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+        let rst: http.Response = http.call(http.Method.Post, "/peers/10.0.0.2/reset")
+        assert rst.status == 202u16
+        let pd: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(http.call(http.Method.Get, "/peers/10.0.0.2").body.as_bytes())?)?
+        assert pd.state == "idle"
+        let routes: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(http.call(http.Method.Get, "/rib").body.as_bytes())?)?
+        assert routes.len() == 0u64
+
+        // Verify Cease/4 notification was queued in outbox and disconnect flag set.
+        let (out, disconnect): (Vec<BgpMessage>, bool) = std.sync.Shared.with_mutex(check_store, { mut d =>
+            d.drain_peer_outbox(ip_b)
+        })
+        assert disconnect
+        let saw_cease4: bool = false
+        for m in out {
+            if m is .Notification(n) {
+                if n.code == ERR_CEASE && n.subcode == 4u8 {
+                    saw_cease4 = true
+                }
+            }
+        }
+        assert saw_cease4
+    }
+}
+
+test "Control API: RIB query filters and peer adj-in / adj-out with export policy" {
+    let ip_a: u32 = parse_ipv4("10.0.0.1")?
+    let ip_b: u32 = parse_ipv4("10.0.0.2")?
+
+    let a: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    let b: DaemonState = mk_test_daemon(65002u32, "10.0.0.2")?
+    assert a.add_peer(PeerConfig {
+        peer_ip: ip_b,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: false,
+        description: "edge",
+    })
+    assert b.add_peer(PeerConfig {
+        peer_ip: ip_a,
+        peer_port: 1790u16,
+        remote_as: 65001u32,
+        hold_time: 90u16,
+        passive: true,
+        description: "core",
+    })
+
+    // Local routes on A: one IPv4 kept, one IPv4 filtered by export policy, one IPv6.
+    a.inject_route(Path {
+        prefix: parse_prefix("203.0.113.0/24")?,
+        peer_ip: ip_a,
+        peer_bgp_id: ip_a,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: ip_a,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+    })
+    a.inject_route(Path {
+        prefix: parse_prefix("192.0.2.0/24")?,
+        peer_ip: ip_a,
+        peer_bgp_id: ip_a,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: ip_a,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+    })
+    a.inject_v6_route(Ipv6Path {
+        prefix: parse_ipv6_prefix("2001:db8:1::/48")?,
+        peer_ip: ip_a,
+        peer_bgp_id: ip_a,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: parse_ipv6("2001:db8::1")?,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+    })
+
+    // Peer B advertises 198.51.100.0/24 to A.
+    b.inject_route(Path {
+        prefix: parse_prefix("198.51.100.0/24")?,
+        peer_ip: ip_b,
+        peer_bgp_id: ip_b,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: ip_b,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+    })
+
+    // Export policy rejecting 192.0.2.0/24.
+    let ps: PrefixSet = PrefixSet {
+        name: "drop-test",
+        v4: [PrefixRule { prefix: parse_prefix("192.0.2.0/24")?, min_len: 24u8, max_len: 24u8 }],
+        v6: [],
+    }
+    a.policy.upsert_prefix_set(move ps)
+    a.policy.upsert_policy(RoutePolicy {
+        name: "exp-b",
+        statements: [
+            PolicyStatement {
+                name: "s1",
+                conditions: [.PrefixSet { name: "drop-test", option: .Any }],
+                actions: PolicyActions {},
+                disposition: .Reject,
+            },
+        ],
+    })?
+    let assign_res = a.set_peer_policy(ip_b, [], ["exp-b"], true, true)
+    assert assign_res is .Ok(true)
+
+    establish_pair(mut a, ip_a, mut b, ip_b, 100u64)
+
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move a)
+    provide { std.sys.Clock.Fixed, ApiApp(move store) } {
+        // GET /rib?family=ipv4
+        let v4_res: http.Response = http.call(http.Method.Get, "/rib?family=ipv4")
+        assert v4_res.status == 200u16
+        let v4_routes: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(v4_res.body.as_bytes())?)?
+        assert v4_routes.len() == 3u64
+
+        // GET /rib?family=ipv6
+        let v6_res: http.Response = http.call(http.Method.Get, "/rib?family=ipv6")
+        assert v6_res.status == 200u16
+        let v6_routes: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(v6_res.body.as_bytes())?)?
+        assert v6_routes.len() == 1u64
+        assert v6_routes[0u64].prefix == "2001:db8:1::/48"
+
+        // GET /rib?prefix=203.0.113.0%2F24
+        let p4_res: http.Response = http.call(http.Method.Get, "/rib?prefix=203.0.113.0%2F24")
+        assert p4_res.status == 200u16
+        let p4_routes: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(p4_res.body.as_bytes())?)?
+        assert p4_routes.len() == 1u64
+        assert p4_routes[0u64].prefix == "203.0.113.0/24"
+
+        // GET /rib?family=ipv6&prefix=2001%3Adb8%3A1%3A%3A%2F48
+        let p6_res: http.Response = http.call(http.Method.Get, "/rib?family=ipv6&prefix=2001%3Adb8%3A1%3A%3A%2F48")
+        assert p6_res.status == 200u16
+        let p6_routes: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(p6_res.body.as_bytes())?)?
+        assert p6_routes.len() == 1u64
+        assert p6_routes[0u64].prefix == "2001:db8:1::/48"
+
+        // Invalid query params -> 400
+        assert http.call(http.Method.Get, "/rib?family=bogus").status == 400u16
+        assert http.call(http.Method.Get, "/rib?prefix=not-a-cidr").status == 400u16
+
+        // GET /peers/10.0.0.2/adj-in -> only route learned from B
+        let ain_res: http.Response = http.call(http.Method.Get, "/peers/10.0.0.2/adj-in?family=ipv4")
+        assert ain_res.status == 200u16
+        let ain: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(ain_res.body.as_bytes())?)?
+        assert ain.len() == 1u64
+        assert ain[0u64].prefix == "198.51.100.0/24"
+
+        // GET /peers/10.0.0.2/adj-out?family=ipv4 -> 203.0.113.0/24 present, 192.0.2.0/24 rejected
+        let aout4_res: http.Response = http.call(http.Method.Get, "/peers/10.0.0.2/adj-out?family=ipv4")
+        assert aout4_res.status == 200u16
+        let aout4: Vec<RouteView> = std.json.decode<Vec<RouteView>>(std.bytes.to_str(aout4_res.body.as_bytes())?)?
+        let saw_keep: bool = false
+        let saw_drop: bool = false
+        for r in aout4 {
+            if r.prefix == "203.0.113.0/24" { saw_keep = true }
+            if r.prefix == "192.0.2.0/24" { saw_drop = true }
+        }
+        assert saw_keep
+        assert !saw_drop
+
+        // Unknown peer / bad family on adj-in & adj-out
+        assert http.call(http.Method.Get, "/peers/10.9.9.9/adj-in").status == 404u16
+        assert http.call(http.Method.Get, "/peers/10.9.9.9/adj-out").status == 404u16
+        assert http.call(http.Method.Get, "/peers/10.0.0.2/adj-in?family=bad").status == 400u16
+        assert http.call(http.Method.Get, "/peers/10.0.0.2/adj-out?family=bad").status == 400u16
+    }
+}
+
+test "bldctl CLI: help, version, errors, and stubbed command formatting" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/health" },
+            200u16,
+            r#"{"status":"ok","local_as":65001,"router_id":"1.1.1.1","established_peers":2}"#,
+        ),
+    )
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/global" },
+            200u16,
+            r#"{"local_as":65001,"router_id":"1.1.1.1","bgp_port":1790,"http_port":8080,"peer_count":2,"established_count":1,"prefix_count":3,"path_count":4,"v6_prefix_count":1,"v6_path_count":1,"policy_count":2,"prefix_set_count":1}"#,
+        ),
+    )
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/peers" },
+            200u16,
+            r#"[{"peer_ip":"10.0.0.2","peer_port":1790,"remote_as":65002,"remote_bgp_id":"2.2.2.2","state":"Established","is_ibgp":false,"rr_client":false,"hold_time":90,"negotiated_hold_time":90,"four_byte_as":true,"supports_ipv6":true,"supports_route_refresh":true,"msg_in":5,"msg_out":6,"description":"edge","last_error":""}]"#,
+        ),
+    )
+    let cfg = http.ClientStubConfig.with_route(
+        move cfg,
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/rib" },
+            200u16,
+            r#"[{"family":"ipv4","prefix":"203.0.113.0/24","next_hop":"192.0.2.1","as_path":"65002","origin":"igp","local_pref":100,"med":25,"communities":["65001:100"],"ext_communities":[],"large_communities":[],"is_ibgp":false,"peer_ip":"10.0.0.2","stale":false}]"#,
+        ),
+    )
+
+    provide { std.sys.Stdio.Capture, http.Client.Stub(move cfg) } {
+        assert run_bldctl(["--help"], "http://127.0.0.1:8080") == 0u8
+        let help_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("bldctl — CLI for bloodybgp")
+
+        assert run_bldctl(["--version"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl([], "http://127.0.0.1:8080") == 2u8
+        assert run_bldctl(["bogus"], "http://127.0.0.1:8080") == 2u8
+        assert run_bldctl(["neighbor", "add"], "http://127.0.0.1:8080") == 2u8
+
+        assert run_bldctl(["health"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl(["global"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl(["global", "-j"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl(["neighbor"], "http://127.0.0.1:8080") == 0u8
+        assert run_bldctl(["global", "rib"], "http://127.0.0.1:8080") == 0u8
+
+        let full_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert full_out.contains("bldctl 0.1.0")
+        assert full_out.contains("status=ok as=65001 router_id=1.1.1.1 established=2")
+        assert full_out.contains("AS:           65001")
+        assert full_out.contains(r#""local_as":65001"#)
+        assert full_out.contains("10.0.0.2")
+        assert full_out.contains("203.0.113.0/24")
+        assert full_out.contains("65001:100")
+    }
+}

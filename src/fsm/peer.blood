@@ -53,6 +53,7 @@ pub struct PeerConfig {
     pub add_path_recv: bool = false,
     pub add_path_max_paths: u8 = 4u8,
     pub max_prefixes: u64 = 0u64,
+    pub admin_down: bool = false,
 }
 
 /// Input event driving [[PeerFsm.step]].
@@ -60,6 +61,8 @@ pub struct PeerConfig {
 pub enum FsmEvent {
     ManualStart,
     ManualStop,
+    AdminReset,
+    AdminShutdown,
     TcpConnected,
     TcpConnectionFailed,
     RecvOpen(OpenMessage),
@@ -234,6 +237,32 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
                     f.msg_out += 1u64
                 }
                 reset_to_idle(mut f, move "manual stop", mut actions)
+            }
+        },
+        .AdminReset => {
+            if !(f.state is .Idle) {
+                if f.state is .Established || f.state is .OpenSent || f.state is .OpenConfirm {
+                    actions.push(.Send(.Notification(NotificationMessage {
+                        code: ERR_CEASE,
+                        subcode: 4u8,
+                        data: [],
+                    })))
+                    f.msg_out += 1u64
+                }
+                reset_to_idle(mut f, move "admin reset", mut actions)
+            }
+        },
+        .AdminShutdown => {
+            if !(f.state is .Idle) {
+                if f.state is .Established || f.state is .OpenSent || f.state is .OpenConfirm {
+                    actions.push(.Send(.Notification(NotificationMessage {
+                        code: ERR_CEASE,
+                        subcode: 2u8,
+                        data: [],
+                    })))
+                    f.msg_out += 1u64
+                }
+                reset_to_idle(mut f, move "admin shutdown", mut actions)
             }
         },
         .ManualStart => {
