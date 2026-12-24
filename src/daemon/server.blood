@@ -491,6 +491,10 @@ pub struct PeerSession {
     pub last_recv_open: Option<OpenMessage> = .None,
     pub adj_rib_out_v4: Map<u64, Vec<u32>> = Map.new(),
     pub adj_rib_out_v6: Map<Ipv6Prefix, Vec<u32>> = Map.new(),
+    /// Identifies the TCP connection that currently owns this peer (see [[DaemonState.attach_session]]).
+    pub session_id: u64 = 0u64,
+    /// `true` from `SessionEstablished` until the matching `SessionDown`.
+    pub session_up: bool = false,
 }
 
 /// Daemon-wide mutable state protected by a `std.sync.Mutex`.
@@ -507,6 +511,8 @@ pub struct DaemonState {
     pub config_path: Option<str> = .None,
     pub config_reloads: u64 = 0u64,
     pub tx_overflow_drops: u64 = 0u64,
+    /// Last session number handed out; never reused, even when a peer is removed and re-added.
+    pub last_session_id: u64 = 0u64,
 }
 
 pub fn DaemonState.new(move local: LocalConfig) -> DaemonState {
@@ -614,6 +620,24 @@ pub fn DaemonState.reset_peer(mut d: DaemonState, peer_ip: u32, now_ms: u64) -> 
         d.peers[idx].outbox.push(move o)
     }
     true
+}
+
+/// Change a peer's AS number. The old session (and any routes retained for it by Graceful Restart)
+/// belongs to a different neighbor, so it is reset and its routes are withdrawn.
+pub fn DaemonState.set_peer_remote_as(mut d: DaemonState, peer_ip: u32, remote_as: u32, now_ms: u64) {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return
+    }
+    if d.peers[idx].config.remote_as == remote_as {
+        return
+    }
+    let _ = d.reset_peer(peer_ip, now_ms)
+    d.peers[idx].gr_active = false
+    d.peers[idx].gr_deadline_ms = 0u64
+    d.broadcast_v4_delta(d.rib.withdraw_peer_delta(peer_ip))
+    d.broadcast_v6_delta(d.rib.withdraw_v6_peer_delta(peer_ip))
+    d.peers[idx].config.remote_as = remote_as
+    d.peers[idx].fsm.remote_as = remote_as
 }
 
 /// Administratively shut down a peer (`NOTIFICATION` Cease/2) and prevent reconnect dialing.
@@ -729,7 +753,10 @@ pub fn DaemonState.list_peer_adj_out(d: DaemonState, peer_ip: u32, family: str) 
             if bp.peer_ip == peer_ip {
                 continue
             }
-            if bp.is_ibgp && peer_is_ibgp && !bp.from_rr_client && !rr_client {
+            if bp.is_ibgp && !bp.is_local && peer_is_ibgp && !bp.from_rr_client && !rr_client {
+                continue
+            }
+            if blocks_advertisement(bp.communities, peer_is_ibgp) {
                 continue
             }
             let work: Path = bp.clone()
@@ -755,7 +782,10 @@ pub fn DaemonState.list_peer_adj_out(d: DaemonState, peer_ip: u32, family: str) 
             if bp6.peer_ip == peer_ip {
                 continue
             }
-            if bp6.is_ibgp && peer_is_ibgp && !bp6.from_rr_client && !rr_client {
+            if bp6.is_ibgp && !bp6.is_local && peer_is_ibgp && !bp6.from_rr_client && !rr_client {
+                continue
+            }
+            if blocks_advertisement(bp6.communities, peer_is_ibgp) {
                 continue
             }
             let work6: Ipv6Path = bp6.clone()
@@ -848,9 +878,25 @@ pub fn DaemonState.parse_peer_key(d: DaemonState, ip_str: str) -> Option<u32> {
     }
 }
 
+/// Allocate the internal key for a new IPv6 neighbor: its preferred key, or the next free one when
+/// another peer already hashes there.
+fn DaemonState.alloc_v6_peer_key(d: DaemonState, v6: Ipv6Addr) -> u32 {
+    let key: u32 = v6_peer_key(v6)
+    while key == d.local.router_id || d.find_peer_index(key) is .Some(_) {
+        key = if key == 0xFFFF_FFFFu32 { V6_PEER_KEY_BASE } else { key + 1u32 }
+    }
+    key
+}
+
 /// Add or reject a duplicate peer configuration with a custom `ConnectRetry` interval (ms).
 /// Returns `true` if added, `false` if a peer with the same IP already exists.
 pub fn DaemonState.add_peer_with_retry(mut d: DaemonState, move cfg: PeerConfig, connect_retry_ms: u64) -> bool {
+    if cfg.peer_ip_v6 is .Some(v6) {
+        if d.find_peer_index_remote(.V6(v6)) is .Some(_) {
+            return false
+        }
+        cfg.peer_ip = d.alloc_v6_peer_key(v6)
+    }
     if d.find_peer_index(cfg.peer_ip) is .Some(_) {
         return false
     }
@@ -998,6 +1044,12 @@ pub fn DaemonState.list_routes(d: DaemonState) -> Vec<RouteView> {
     out
 }
 
+/// Chain used when an assigned policy or prefix set no longer exists: reject everything (fail closed)
+/// rather than silently running the session unfiltered.
+fn reject_all_chain() -> CompiledPolicyChain {
+    CompiledPolicyChain { default_action: .Reject, statements: [] }
+}
+
 fn DaemonState.compile_peer_import(d: DaemonState, peer_idx: u64) -> Option<CompiledPolicyChain> {
     let p_names: Vec<str> = d.peers[peer_idx].config.import_policies
     let p_default: bool = d.peers[peer_idx].config.default_import_accept
@@ -1007,7 +1059,7 @@ fn DaemonState.compile_peer_import(d: DaemonState, peer_idx: u64) -> Option<Comp
         }
         return match (try d.policy.compile(d.global_import)) {
             .Ok(c) => .Some(move c),
-            .Err(_) => .None,
+            .Err(_) => .Some(reject_all_chain()),
         }
     }
     let assign: PolicyAssignment = PolicyAssignment {
@@ -1016,7 +1068,7 @@ fn DaemonState.compile_peer_import(d: DaemonState, peer_idx: u64) -> Option<Comp
     }
     match (try d.policy.compile(assign)) {
         .Ok(c) => .Some(move c),
-        .Err(_) => .None,
+        .Err(_) => .Some(reject_all_chain()),
     }
 }
 
@@ -1029,7 +1081,7 @@ fn DaemonState.compile_peer_export(d: DaemonState, peer_idx: u64) -> Option<Comp
         }
         return match (try d.policy.compile(d.global_export)) {
             .Ok(c) => .Some(move c),
-            .Err(_) => .None,
+            .Err(_) => .Some(reject_all_chain()),
         }
     }
     let assign: PolicyAssignment = PolicyAssignment {
@@ -1038,7 +1090,60 @@ fn DaemonState.compile_peer_export(d: DaemonState, peer_idx: u64) -> Option<Comp
     }
     match (try d.policy.compile(assign)) {
         .Ok(c) => .Some(move c),
-        .Err(_) => .None,
+        .Err(_) => .Some(reject_all_chain()),
+    }
+}
+
+/// Effective import/export chains of one peer, captured before a policy change.
+pub struct PeerPolicySnapshot {
+    peer_ip: u32,
+    import_chain: Option<CompiledPolicyChain>,
+    export_chain: Option<CompiledPolicyChain>,
+}
+
+/// Capture every peer's effective policy; pass the result to [[DaemonState.on_policies_changed]].
+pub fn DaemonState.snapshot_policies(d: DaemonState) -> Vec<PeerPolicySnapshot> {
+    let out: Vec<PeerPolicySnapshot> = Vec.with_capacity<PeerPolicySnapshot>(d.peers.len())
+    for i in 0u64..d.peers.len() {
+        out.push(PeerPolicySnapshot {
+            peer_ip: d.peers[i].config.peer_ip,
+            import_chain: d.compile_peer_import(i),
+            export_chain: d.compile_peer_export(i),
+        })
+    }
+    out
+}
+
+/// Re-apply policy to established peers whose effective chain differs from `before`, whether the
+/// assignment, a policy body, a prefix set or a global default changed.
+pub fn DaemonState.on_policies_changed(mut d: DaemonState, before: Vec<PeerPolicySnapshot>) {
+    for snap in before {
+        if d.find_peer_index(snap.peer_ip) is .Some(idx) {
+            let import_changed: bool = d.compile_peer_import(idx) != snap.import_chain
+            let export_changed: bool = d.compile_peer_export(idx) != snap.export_chain
+            d.reapply_peer_policy(idx, import_changed, export_changed)
+        }
+    }
+}
+
+/// Queue `ROUTE-REFRESH` for an import change and re-advertise the Loc-RIB for an export change.
+fn DaemonState.reapply_peer_policy(mut d: DaemonState, idx: u64, import_changed: bool, export_changed: bool) {
+    if !(d.peers[idx].fsm.state is .Established) {
+        return
+    }
+    let peer_ip: u32 = d.peers[idx].config.peer_ip
+    if import_changed && d.peers[idx].fsm.supports_route_refresh {
+        let _ = d.request_route_refresh(peer_ip, AFI_IPV4, SAFI_UNICAST)
+        if d.peers[idx].fsm.supports_ipv6 {
+            let _ = d.request_route_refresh(peer_ip, AFI_IPV6, SAFI_UNICAST)
+        }
+    }
+    if export_changed {
+        let dump_out: Vec<BgpMessage> = []
+        d.dump_rib_for_peer(idx, true, true, mut dump_out)
+        for m in move dump_out {
+            d.peers[idx].outbox.push(move m)
+        }
     }
 }
 
@@ -1075,21 +1180,7 @@ pub fn DaemonState.set_peer_policy(
     d.peers[idx].config.default_import_accept = default_import_accept
     d.peers[idx].config.default_export_accept = default_export_accept
 
-    if d.peers[idx].fsm.state is .Established {
-        if import_changed && d.peers[idx].fsm.supports_route_refresh {
-            let _ = d.request_route_refresh(peer_ip, AFI_IPV4, SAFI_UNICAST)
-            if d.peers[idx].fsm.supports_ipv6 {
-                let _ = d.request_route_refresh(peer_ip, AFI_IPV6, SAFI_UNICAST)
-            }
-        }
-        if export_changed {
-            let dump_out: Vec<BgpMessage> = []
-            d.dump_rib_for_peer(idx, true, true, mut dump_out)
-            for m in move dump_out {
-                d.peers[idx].outbox.push(move m)
-            }
-        }
-    }
+    d.reapply_peer_policy(idx, import_changed, export_changed)
     .Ok(true)
 }
 
@@ -1325,6 +1416,7 @@ fn DaemonState.broadcast_v6_delta(mut d: DaemonState, delta: Ipv6UpdateDelta) {
 /// Inject a locally originated IPv4 route into the Loc-RIB and queue updates to established peers.
 pub fn DaemonState.inject_route(mut d: DaemonState, move path: Path) {
     let pfx: Prefix = path.prefix
+    path.is_local = true
     if !d.roas.is_empty() {
         let origin: Option<u32> = as_path_origin(path.as_path, d.local.local_as)
         path.rpki_state = d.roas.validate_v4(pfx, origin)
@@ -1337,6 +1429,7 @@ pub fn DaemonState.inject_route(mut d: DaemonState, move path: Path) {
 /// Inject a locally originated IPv6 route into the Loc-RIB and queue updates to IPv6-capable peers.
 pub fn DaemonState.inject_v6_route(mut d: DaemonState, move path: Ipv6Path) {
     let pfx: Ipv6Prefix = path.prefix
+    path.is_local = true
     if !d.roas.is_empty() {
         let origin: Option<u32> = as_path_origin(path.as_path, d.local.local_as)
         path.rpki_state = d.roas.validate_v6(pfx, origin)
@@ -1351,12 +1444,40 @@ pub fn DaemonState.revalidate_rpki(mut d: DaemonState) {
     d.rib.revalidate_rpki(d.roas, d.local.local_as)
 }
 
+/// React to a ROA table change: revalidate stored routes, then ask every established peer whose
+/// import policy matches on RPKI state to resend its routes, so newly invalid routes are rejected
+/// and previously rejected routes can return. (Rejected routes are not stored, so re-running the
+/// policy locally could not restore them.) No-op when the table did not actually change.
+pub fn DaemonState.on_roas_changed(mut d: DaemonState, before: RoaTable) {
+    if d.roas == before {
+        return
+    }
+    d.revalidate_rpki()
+    for i in 0u64..d.peers.len() {
+        if !(d.peers[i].fsm.state is .Established) || !d.peers[i].fsm.supports_route_refresh {
+            continue
+        }
+        let uses_rpki: bool = match d.compile_peer_import(i) {
+            .Some(chain) => chain.uses_rpki(),
+            .None => false,
+        }
+        if uses_rpki {
+            let pip: u32 = d.peers[i].config.peer_ip
+            let _ = d.request_route_refresh(pip, AFI_IPV4, SAFI_UNICAST)
+            if d.peers[i].fsm.supports_ipv6 {
+                let _ = d.request_route_refresh(pip, AFI_IPV6, SAFI_UNICAST)
+            }
+        }
+    }
+}
+
 /// Add a static IPv4 or IPv6 ROA/VRP and revalidate the RIB.
 pub fn DaemonState.add_static_roa(mut d: DaemonState, dto: RoaDto) -> Result<RoaDto, str> {
     let (o4, o6): (Option<RoaV4>, Option<RoaV6>) = match (try dto_to_roa(dto)) {
         .Ok(v) => v,
         .Err(_) => return .Err("invalid ROA prefix or max_len"),
     }
+    let before: RoaTable = d.roas.clone()
     let out: RoaDto = if o4 is .Some(r4) {
         d.roas.apply_v4([r4], [])
         roa_v4_to_dto(r4)
@@ -1366,7 +1487,7 @@ pub fn DaemonState.add_static_roa(mut d: DaemonState, dto: RoaDto) -> Result<Roa
     } else {
         return .Err("invalid ROA")
     }
-    d.revalidate_rpki()
+    d.on_roas_changed(before)
     .Ok(out)
 }
 
@@ -1376,16 +1497,14 @@ pub fn DaemonState.remove_static_roa(mut d: DaemonState, dto: RoaDto) -> Result<
         .Ok(v) => v,
         .Err(_) => return .Err("invalid ROA prefix or max_len"),
     }
-    let before: u64 = d.roas.len()
+    let before: RoaTable = d.roas.clone()
     if o4 is .Some(r4) {
         d.roas.apply_v4([], [r4])
     } else if o6 is .Some(r6) {
         d.roas.apply_v6([], [r6])
     }
-    let removed: bool = d.roas.len() < before
-    if removed {
-        d.revalidate_rpki()
-    }
+    let removed: bool = d.roas.len() < before.len()
+    d.on_roas_changed(before)
     .Ok(removed)
 }
 
@@ -1805,6 +1924,7 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                 }
             },
             .SessionEstablished { .. } => {
+                d.peers[peer_idx].session_up = true
                 if !d.bmp_collectors.is_empty() {
                     let frame: Vec<u8> = build_peer_up_frame(d, peer_idx, now_ms)
                     d.enqueue_bmp_frame(frame)
@@ -1812,6 +1932,8 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                 d.dump_rib_for_peer(peer_idx, true, true, mut outgoing)
             },
             .SessionDown { reason } => {
+                let was_up: bool = d.peers[peer_idx].session_up
+                d.peers[peer_idx].session_up = false
                 d.peers[peer_idx].adj_rib_out_v4.clear()
                 d.peers[peer_idx].adj_rib_out_v6.clear()
                 if !d.bmp_collectors.is_empty() {
@@ -1837,7 +1959,16 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                     && reason != "admin reset"
                     && reason != "admin shutdown"
                     && reason != "max prefixes exceeded"
-                if preserve_gr {
+                if preserve_gr && !was_up {
+                    // A failed reconnect attempt: keep any stale routes, but on the original deadline.
+                    ()
+                } else if preserve_gr {
+                    if d.peers[peer_idx].gr_active {
+                        // Restarted again before End-of-RIB: routes still stale from the previous
+                        // restart were never refreshed, so they must go now (RFC 4724 §4.2).
+                        d.broadcast_v4_delta(d.rib.sweep_stale_peer_delta(peer_ip))
+                        d.broadcast_v6_delta(d.rib.sweep_v6_stale_peer_delta(peer_ip))
+                    }
                     let _ = d.rib.mark_peer_stale(peer_ip)
                     let _ = d.rib.mark_v6_peer_stale(peer_ip)
                     d.peers[peer_idx].gr_active = true
@@ -1856,6 +1987,54 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
     outgoing
 }
 
+/// Bind a new transport connection to a peer: allocates a fresh session number, discards output
+/// queued for the previous connection, and loads the current config into the FSM so that reloaded
+/// hold-time and capability settings apply from this session on.
+fn DaemonState.attach_session(mut d: DaemonState, idx: u64) {
+    d.last_session_id += 1u64
+    d.peers[idx].session_id = d.last_session_id
+    d.peers[idx].connected = true
+    d.peers[idx].dialing = false
+    d.peers[idx].outbox.clear()
+    d.peers[idx].adj_rib_out_v4.clear()
+    d.peers[idx].adj_rib_out_v6.clear()
+    d.peers[idx].fsm.configured_hold_time = d.peers[idx].config.hold_time
+    d.peers[idx].fsm.adv_gr_restart_time = if d.peers[idx].config.gr_enabled {
+        .Some(d.peers[idx].config.gr_restart_time)
+    } else {
+        .None
+    }
+    d.peers[idx].fsm.adv_add_path_send = d.peers[idx].config.add_path_send
+    d.peers[idx].fsm.adv_add_path_recv = d.peers[idx].config.add_path_recv
+}
+
+/// Session number currently owning `peer_ip` (`0` if unknown).
+pub fn DaemonState.current_session(d: DaemonState, peer_ip: u32) -> u64 {
+    match d.find_peer_index(peer_ip) {
+        .Some(i) => d.peers[i].session_id,
+        .None => 0u64,
+    }
+}
+
+/// Attach a completed outbound dial. Returns `None` when the dial is no longer wanted: the peer was
+/// removed, disabled or reset meanwhile, or an inbound connection already took the session.
+pub fn DaemonState.on_dial_connected(mut d: DaemonState, peer_ip: u32, now_ms: u64) -> Option<Vec<BgpMessage>> {
+    let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return .None
+    }
+    if d.peers[idx].connected || !d.peers[idx].dialing || d.peers[idx].config.admin_down {
+        return .None
+    }
+    .Some(d.on_peer_connected(peer_ip, now_ms))
+}
+
+/// Handle loss of the connection that owned `session_id`; ignored if a newer session has taken over.
+pub fn DaemonState.on_session_disconnected(mut d: DaemonState, peer_ip: u32, session_id: u64, now_ms: u64) {
+    if d.current_session(peer_ip) == session_id {
+        d.on_peer_disconnected(peer_ip, now_ms)
+    }
+}
+
 /// Strictly match an incoming TCP connection by its kernel-reported remote IPv4/IPv6 address.
 /// Implements RFC 4271 §6.8 collision candidate creation when an outbound handshake is already in flight.
 pub fn DaemonState.accept_incoming_addr(mut d: DaemonState, remote: RemotePeerAddr, now_ms: u64) -> IncomingPeerDecision {
@@ -1867,10 +2046,7 @@ pub fn DaemonState.accept_incoming_addr(mut d: DaemonState, remote: RemotePeerAd
     }
     let peer_key: u32 = d.peers[idx].config.peer_ip
     if !d.peers[idx].connected {
-        d.peers[idx].connected = true
-        d.peers[idx].dialing = false
-        d.peers[idx].adj_rib_out_v4.clear()
-        d.peers[idx].adj_rib_out_v6.clear()
+        d.attach_session(idx)
         let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.TcpConnected, now_ms)
         let init_msgs: Vec<BgpMessage> = d.apply_fsm_actions(idx, now_ms, move actions)
         return .Accepted { peer_key, init_msgs }
@@ -1930,10 +2106,7 @@ pub fn DaemonState.on_peer_connected(mut d: DaemonState, peer_ip: u32, now_ms: u
     let .Some(idx) = d.find_peer_index(peer_ip) else {
         return []
     }
-    d.peers[idx].connected = true
-    d.peers[idx].dialing = false
-    d.peers[idx].adj_rib_out_v4.clear()
-    d.peers[idx].adj_rib_out_v6.clear()
+    d.attach_session(idx)
     let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.TcpConnected, now_ms)
     d.apply_fsm_actions(idx, now_ms, move actions)
 }
@@ -2042,8 +2215,12 @@ pub fn DaemonState.take_dial_candidate(mut d: DaemonState, now_ms: u64) -> Optio
 }
 
 /// Record a failed outbound TCP dial and schedule retry after `connect_retry_ms`.
+/// Ignored if an inbound connection took the session while the dial was in flight.
 pub fn DaemonState.on_dial_failed(mut d: DaemonState, peer_ip: u32, now_ms: u64) {
     let .Some(idx) = d.find_peer_index(peer_ip) else {
+        return
+    }
+    if d.peers[idx].connected {
         return
     }
     d.peers[idx].dialing = false
@@ -2158,6 +2335,7 @@ linear struct BgpConn {
     collision_candidate: bool = false,
     cand_fsm: Option<PeerFsm> = .None,
     superseded: bool = false,
+    session_id: u64 = 0u64,
     max_tx_bytes: u64 = DEFAULT_MAX_TX_BYTES,
 }
 
@@ -2259,6 +2437,7 @@ fn disconnect_and_close_conn(
     dial_failed: bool,
 ) needs { std.sys.Net, std.sys.Poll } {
     let pip: u32 = conn.peer_ip
+    let sid: u64 = conn.session_id
     let skip_fsm: bool = conn.collision_candidate || conn.superseded
     let _ = try std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow())
     close_bgp_conn(move conn)
@@ -2269,7 +2448,7 @@ fn disconnect_and_close_conn(
         if dial_failed {
             d.on_dial_failed(pip, now_ms)
         } else {
-            d.on_peer_disconnected(pip, now_ms)
+            d.on_session_disconnected(pip, sid, now_ms)
         }
     })
 }
@@ -2288,6 +2467,32 @@ fn peer_max_tx(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, peer_ip: u32
             .None => DEFAULT_MAX_TX_BYTES,
         }
     })
+}
+
+fn peer_session(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, peer_ip: u32) -> u64 {
+    std.sync.Shared.with_mutex(store, { d => d.current_session(peer_ip) })
+}
+
+/// Close outbound dials to `peer_ip` that are still connecting, once an inbound connection has won.
+fn drop_connecting_conns(
+    mut conns: Vec<BgpConn>,
+    mut poller: std.sys.Poller,
+    peer_ip: u32,
+) needs { std.sys.Net, std.sys.Poll } {
+    let next: Vec<BgpConn> = std.Vec.new_linear<BgpConn>()
+    while !std.Vec.is_empty_linear<BgpConn>(conns) {
+        let c: BgpConn = std.Vec.pop_linear<BgpConn>(mut conns) catch {
+            std.NotFound => break,
+        }
+        if c.peer_ip == peer_ip && c.connecting {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, c.fd.borrow())
+            close_bgp_conn(move c)
+        } else {
+            std.Vec.push_linear<BgpConn>(mut next, move c)
+        }
+    }
+    drain_bgp_conns(move conns)
+    conns = move next
 }
 
 fn supersede_outbound_conn(
@@ -2325,12 +2530,13 @@ fn apply_rtr_actions(mut d: DaemonState, server_idx: u64, now_ms: u64, actions: 
         match act {
             .Send(bytes) => sends.push(bytes.clone()),
             .Apply { reset, add_v4, withdraw_v4, add_v6, withdraw_v6 } => {
+                let before: RoaTable = d.roas.clone()
                 if reset {
                     d.roas.clear_source(ROA_SOURCE_RTR)
                 }
                 d.roas.apply_v4(add_v4.clone(), withdraw_v4.clone())
                 d.roas.apply_v6(add_v6.clone(), withdraw_v6.clone())
-                d.revalidate_rpki()
+                d.on_roas_changed(before)
                 if server_idx < d.rtr_servers.len() {
                     d.rtr_servers[server_idx].state = "established"
                     d.rtr_servers[server_idx].transfers += 1u64
@@ -2506,8 +2712,9 @@ pub fn run_rtr_worker(
             for i in 0u64..d.rtr_servers.len() {
                 if d.rtr_servers[i].session.is_expired(now_ms) {
                     d.rtr_servers[i].session.has_data = false
+                    let before: RoaTable = d.roas.clone()
                     d.roas.clear_source(ROA_SOURCE_RTR)
-                    d.revalidate_rpki()
+                    d.on_roas_changed(before)
                 }
                 if picked is .None && now_ms >= d.rtr_servers[i].next_connect_ms {
                     picked = .Some((d.rtr_servers[i].ip, d.rtr_servers[i].port))
@@ -2761,6 +2968,7 @@ pub fn run_bgp_engine(
                                         continue
                                     },
                                     .Accepted { peer_key, init_msgs } => {
+                                        drop_connecting_conns(mut conns, mut poller, peer_key)
                                         let tok: u64 = next_token
                                         next_token += 1u64
                                         let mtx: u64 = peer_max_tx(store, peer_key)
@@ -2780,6 +2988,7 @@ pub fn run_bgp_engine(
                                             closing_after_flush: false,
                                             is_inbound: true,
                                             max_tx_bytes: mtx,
+                                            session_id: peer_session(store, peer_key),
                                         }
                                         enqueue_bgp_msgs(mut conn, init_msgs)
                                         let tx_ok: bool = flush_conn_tx(mut conn, now_ms) is .Ok(_)
@@ -2871,11 +3080,17 @@ pub fn run_bgp_engine(
                             conn.last_recv_ms = now_ms
                             conn.last_send_ms = now_ms
                             let pip: u32 = conn.peer_ip
-                            let init_msgs: Vec<BgpMessage> = std.sync.Shared.with_mutex(store, { mut d =>
-                                d.on_peer_connected(pip, now_ms)
+                            let attached: Option<Vec<BgpMessage>> = std.sync.Shared.with_mutex(store, { mut d =>
+                                d.on_dial_connected(pip, now_ms)
                             })
-                            enqueue_bgp_msgs(mut conn, init_msgs)
-                            if flush_conn_tx(mut conn, now_ms) is .Err(_) {
+                            if attached is .Some(init_msgs) {
+                                conn.session_id = peer_session(store, pip)
+                                enqueue_bgp_msgs(mut conn, init_msgs)
+                                if flush_conn_tx(mut conn, now_ms) is .Err(_) {
+                                    drop_conn = true
+                                }
+                            } else {
+                                conn.superseded = true
                                 drop_conn = true
                             }
                         },
@@ -2933,10 +3148,7 @@ pub fn run_bgp_engine(
                                                             let (replies, eopts, dopts, still_conn): (Vec<BgpMessage>, WireOpts, WireOpts, bool) = std.sync.Shared.with_mutex(store, { mut d =>
                                                                 if d.find_peer_index(pip) is .Some(pi) {
                                                                     d.peers[pi].fsm = pfsm
-                                                                    d.peers[pi].connected = true
-                                                                    d.peers[pi].dialing = false
-                                                                    d.peers[pi].adj_rib_out_v4.clear()
-                                                                    d.peers[pi].adj_rib_out_v6.clear()
+                                                                    d.attach_session(pi)
                                                                 }
                                                                 let outs: Vec<BgpMessage> = d.on_peer_message(pip, .Open(open.clone()), now_ms)
                                                                 let (queued, eo): (Vec<BgpMessage>, WireOpts) = d.drain_peer_outbox_opts(pip)
@@ -2950,6 +3162,7 @@ pub fn run_bgp_engine(
                                                                 (outs, eo, dop, sc)
                                                             })
                                                             conn.collision_candidate = false
+                                                            conn.session_id = peer_session(store, pip)
                                                             conn.enc_opts = eopts
                                                             conn.dec_opts = dopts
                                                             enqueue_bgp_msgs(mut conn, replies)
@@ -2969,6 +3182,12 @@ pub fn run_bgp_engine(
                                                             continue
                                                         }
                                                     }
+                                                    drop_conn = true
+                                                    break
+                                                }
+                                                let sid: u64 = conn.session_id
+                                                if peer_session(store, pip) != sid {
+                                                    // A newer connection owns this peer.
                                                     drop_conn = true
                                                     break
                                                 }
@@ -3009,7 +3228,7 @@ pub fn run_bgp_engine(
                                             },
                                             .Err(.Incomplete) => break,
                                             .Err(err) => {
-                                                if conn.collision_candidate {
+                                                if conn.collision_candidate || peer_session(store, pip) != conn.session_id {
                                                     drop_conn = true
                                                     break
                                                 }
@@ -3060,7 +3279,12 @@ pub fn run_bgp_engine(
                 let drop_conn: bool = false
                 if !conn.connecting && !conn.collision_candidate {
                     let pip: u32 = conn.peer_ip
+                    let sid: u64 = conn.session_id
                     let (queued, eopts, still_conn): (Vec<BgpMessage>, WireOpts, bool) = std.sync.Shared.with_mutex(store, { mut d =>
+                        if d.current_session(pip) != sid {
+                            // Peer removed, or a newer connection owns it: leave its outbox alone.
+                            return ([], WireOpts {}, false)
+                        }
                         let (q, eo): (Vec<BgpMessage>, WireOpts) = d.drain_peer_outbox_opts(pip)
                         let sc: bool = match d.find_peer_index(pip) {
                             .Some(pi) => d.peers[pi].connected,
@@ -3131,9 +3355,13 @@ pub fn run_bgp_engine(
                         let tok: u64 = next_token
                         next_token += 1u64
                         let mtx: u64 = peer_max_tx(store, peer_ip)
-                        let init_msgs: Vec<BgpMessage> = std.sync.Shared.with_mutex(store, { mut d =>
-                            d.on_peer_connected(peer_ip, now_ms)
+                        let attached: Option<Vec<BgpMessage>> = std.sync.Shared.with_mutex(store, { mut d =>
+                            d.on_dial_connected(peer_ip, now_ms)
                         })
+                        let .Some(init_msgs) = attached else {
+                            std.sys.Net.close_quiet(move fd)
+                            continue
+                        }
                         let conn: BgpConn = BgpConn {
                             token: tok,
                             fd,
@@ -3149,6 +3377,7 @@ pub fn run_bgp_engine(
                             watched: std.sys.Interest.of(.Readable),
                             closing_after_flush: false,
                             max_tx_bytes: mtx,
+                            session_id: peer_session(store, peer_ip),
                         }
                         enqueue_bgp_msgs(mut conn, init_msgs)
                         let tx_ok: bool = flush_conn_tx(mut conn, now_ms) is .Ok(_)

@@ -82,7 +82,11 @@ test "MP_REACH_NLRI, MP_UNREACH_NLRI, ORIGINATOR_ID, CLUSTER_LIST, and ROUTE_REF
     // 32-byte global + link-local IPv6 next hop round-trip
     let upd32: UpdateMessage = UpdateMessage {
         withdrawn: [],
-        attrs: [.MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: nh32, nlri: [p1] }],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+            .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: nh32, nlri: [p1] },
+        ],
         nlri: [],
     }
     buf.clear()
@@ -103,9 +107,32 @@ test "MP_REACH_NLRI, MP_UNREACH_NLRI, ORIGINATOR_ID, CLUSTER_LIST, and ROUTE_REF
     assert drr == .RouteRefresh(rr)
 }
 
+fn push_raw_origin(mut out: std.bytes.Bytes) {
+    out.push_byte(ATTR_FLAG_TRANSITIVE)
+    out.push_byte(ATTR_ORIGIN)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+}
+
+/// AS_PATH `65002` (4-byte) + NEXT_HOP `192.0.2.1`.
+fn push_raw_path_and_next_hop(mut out: std.bytes.Bytes) {
+    out.push_byte(ATTR_FLAG_TRANSITIVE)
+    out.push_byte(ATTR_AS_PATH)
+    out.push_byte(6u8)
+    out.push_byte(AS_SEQUENCE)
+    out.push_byte(1u8)
+    out.push_u32_be(65002u32)
+    out.push_byte(ATTR_FLAG_TRANSITIVE)
+    out.push_byte(ATTR_NEXT_HOP)
+    out.push_byte(4u8)
+    out.push_u32_be(0xC0000201u32)
+}
+
 test "RFC 7606 duplicate discard, treat-as-withdraw, and MP_REACH duplicate reset" {
     // 1. Duplicate MED discards the second copy and keeps the first (value = 10)
     let attrs_dup: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_raw_origin(mut attrs_dup)
+    push_raw_path_and_next_hop(mut attrs_dup)
     attrs_dup.push_byte(ATTR_FLAG_OPTIONAL)
     attrs_dup.push_byte(ATTR_MED)
     attrs_dup.push_byte(4u8)
@@ -133,6 +160,7 @@ test "RFC 7606 duplicate discard, treat-as-withdraw, and MP_REACH duplicate rese
 
     // 2. Malformed ORIGIN value (99) triggers treat-as-withdraw (NLRI moved to withdrawn)
     let attrs_bad_orig: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_raw_path_and_next_hop(mut attrs_bad_orig)
     attrs_bad_orig.push_byte(ATTR_FLAG_TRANSITIVE)
     attrs_bad_orig.push_byte(ATTR_ORIGIN)
     attrs_bad_orig.push_byte(1u8)
@@ -150,6 +178,8 @@ test "RFC 7606 duplicate discard, treat-as-withdraw, and MP_REACH duplicate rese
 
     // 3. Malformed ATOMIC_AGGREGATE (non-zero length) is discarded per RFC 7606 §7.7
     let attrs_bad_aa: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_raw_origin(mut attrs_bad_aa)
+    push_raw_path_and_next_hop(mut attrs_bad_aa)
     attrs_bad_aa.push_byte(ATTR_FLAG_TRANSITIVE)
     attrs_bad_aa.push_byte(ATTR_ATOMIC_AGGREGATE)
     attrs_bad_aa.push_byte(1u8)

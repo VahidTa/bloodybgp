@@ -57,6 +57,11 @@ pub const ATTR_MP_UNREACH_NLRI: u8 = 15u8
 pub const ATTR_EXT_COMMUNITIES: u8 = 16u8
 pub const ATTR_LARGE_COMMUNITIES: u8 = 32u8
 
+// Well-known communities (RFC 1997)
+pub const COMMUNITY_NO_EXPORT: u32 = 0xFFFFFF01u32
+pub const COMMUNITY_NO_ADVERTISE: u32 = 0xFFFFFF02u32
+pub const COMMUNITY_NO_EXPORT_SUBCONFED: u32 = 0xFFFFFF03u32
+
 // NOTIFICATION error codes (RFC 4271 §4.5)
 pub const ERR_HEADER: u8 = 1u8
 pub const ERR_OPEN: u8 = 2u8
@@ -232,11 +237,15 @@ pub fn octets_to_v6(b: [u8; 16]) -> Ipv6Addr {
     Ipv6Addr { hi, lo }
 }
 
-/// Deterministic non-zero 32-bit internal peer key for an IPv6 neighbor address.
+/// Internal keys for IPv6 neighbors live in reserved IPv4 space (`240.0.0.0/4`), away from real IPv4 peers.
+pub const V6_PEER_KEY_BASE: u32 = 0xF000_0000u32
+
+/// Preferred 32-bit internal key for an IPv6 neighbor. Different addresses can share one, so the
+/// daemon resolves conflicts when the peer is added; never compare neighbors by this value.
 pub fn v6_peer_key(ip: Ipv6Addr) -> u32 {
     let h: u64 = ip.hi ^ ip.lo
-    let folded: u32 = ((h >> 32u64) ^ (h & 0xFFFF_FFFFu64)).to_u32() | 0x8000_0000u32
-    if folded == 0u32 { 0x8000_0001u32 } else { folded }
+    let folded: u32 = ((h >> 32u64) ^ (h & 0xFFFF_FFFFu64)).to_u32()
+    (folded & 0x0FFF_FFFFu32) | V6_PEER_KEY_BASE
 }
 
 /// Parse an IPv4 or IPv6 literal address and port into a `std.sys.SocketAddr`.
@@ -1689,6 +1698,24 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             nlri_path_ids.push(pid)
         }
         nlri.push(decode_prefix(mut r)?)
+    }
+    // Missing well-known mandatory attributes (RFC 7606 §3(d)): ORIGIN and AS_PATH for any
+    // reachable NLRI, plus NEXT_HOP when IPv4 NLRI is present.
+    let has_mp_nlri: bool = false
+    for attr in attrs {
+        if attr is .MpReachNlri { nlri: v6_nlri, .. } && !v6_nlri.is_empty() {
+            has_mp_nlri = true
+        }
+    }
+    let required: u64 = if !nlri.is_empty() {
+        (1u64 << ATTR_ORIGIN.to_u64()) | (1u64 << ATTR_AS_PATH.to_u64()) | (1u64 << ATTR_NEXT_HOP.to_u64())
+    } else if has_mp_nlri {
+        (1u64 << ATTR_ORIGIN.to_u64()) | (1u64 << ATTR_AS_PATH.to_u64())
+    } else {
+        0u64
+    }
+    if (seen_lo & required) != required {
+        treat_as_withdraw = true
     }
     if treat_as_withdraw {
         return convert_to_treat_as_withdraw(

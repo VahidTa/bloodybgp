@@ -1,0 +1,392 @@
+/// Correctness regressions: policy safety, route replacement, session identity, and live reload.
+namespace bloodybgp
+
+fn regr_upd(pfx: Prefix, asns: Vec<u32>, nh: u32) -> BgpMessage {
+    .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: asns.clone() }]), .NextHop(nh)],
+        nlri: [pfx],
+    })
+}
+
+fn regr_reject_all(mut d: DaemonState, peer: u32) {
+    let pol: RoutePolicy = RoutePolicy {
+        name: "deny",
+        statements: [PolicyStatement { name: "s", conditions: [], actions: PolicyActions {}, disposition: .Reject }],
+    }
+    assert (try d.policy.upsert_policy(move pol)) is .Ok(_)
+    assert d.set_peer_policy(peer, ["deny"], [], true, true) is .Ok(true)
+}
+
+test "reject policy rejects" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    regr_reject_all(mut d, a)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 20u64)
+    assert d.rib.best_path(pfx) is .None
+}
+
+test "deleting an attached policy must not fail open" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    regr_reject_all(mut d, a)
+    let _ = d.policy.remove_policy("deny")
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 20u64)
+    assert d.rib.best_path(pfx) is .None
+}
+
+test "late outbound dial failure must not kill established inbound session" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig {
+        peer_ip: a, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: false, description: "x",
+    })
+    assert d.take_dial_candidate_addr(1u64) is .Some(_)
+    assert d.accept_incoming_addr(.V4(a), 2u64) is .Accepted { .. }
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 90u16, a)), 3u64)
+    let _ = d.on_peer_message(a, .Keepalive, 4u64)
+    assert d.status().established_count == 1u64
+    d.on_dial_failed(a, 75_000u64)
+    assert d.status().established_count == 1u64
+}
+
+test "looped replacement UPDATE must remove the old route" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 20u64)
+    assert d.rib.best_path(pfx) is .Some(_)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32, 65001u32], a), 30u64)
+    assert d.rib.best_path(pfx) is .None
+}
+
+test "local route is advertised to a plain iBGP peer" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65001u32, false, 10u64)
+    let rid: u32 = parse_ipv4("1.1.1.1")?
+    d.inject_route(Path {
+        prefix: pfx, peer_ip: rid, peer_bgp_id: rid, is_ibgp: true, origin: .Igp, as_path: [],
+        next_hop: rid, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64,
+    })
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    assert !out.is_empty()
+}
+
+test "failed reconnects must not extend the GR stale deadline" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    assert d.add_peer(PeerConfig {
+        peer_ip: a, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x",
+        gr_enabled: true, gr_restart_time: 60u16,
+    })
+    let _ = d.on_peer_connected(a, 10u64)
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new_with_caps(65002u32, 90u16, a, .Some(60u16), false, false)), 11u64)
+    let _ = d.on_peer_message(a, .Keepalive, 12u64)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 20u64)
+    d.on_peer_disconnected(a, 1_000u64)
+    let first: u64 = d.peers[0u64].gr_deadline_ms
+    let _ = d.on_peer_connected(a, 50_000u64)
+    d.on_peer_disconnected(a, 50_100u64)
+    assert d.peers[0u64].gr_deadline_ms == first
+}
+
+test "IPv6 neighbours whose preferred keys clash are all configurable" {
+    let a: str = "2001:db8:0:1::2"
+    let b: str = "2001:db8:0:2::1"
+    assert v6_peer_key(parse_ipv6(a)?) == v6_peer_key(parse_ipv6(b)?)
+    let cfg: DaemonConfig = DaemonConfig { peers: [
+        AddPeerRequest { peer_ip: a.clone(), remote_as: 65002u32 },
+        AddPeerRequest { peer_ip: b.clone(), remote_as: 65003u32 },
+    ] }
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+    assert d.peers.len() == 2u64
+    assert d.parse_peer_key(a) != d.parse_peer_key(b)
+    // A second reload matches both by address: nothing added or removed.
+    match apply_daemon_config(mut d, cfg, 2u64) {
+        .Ok(sum) => {
+            assert sum.peers_added == 0u64
+            assert sum.peers_removed == 0u64
+            assert sum.peers_updated == 2u64
+        },
+        .Err(_) => assert false,
+    }
+    let ib: u64 = d.find_peer_index_str(b) ?? 99u64
+    assert d.peers[ib].config.remote_as == 65003u32
+    // The same address spelled differently is still a duplicate.
+    let dup: DaemonConfig = DaemonConfig { peers: [
+        AddPeerRequest { peer_ip: a.clone(), remote_as: 65002u32 },
+        AddPeerRequest { peer_ip: "2001:0db8:0:1:0:0:0:2", remote_as: 65002u32 },
+    ] }
+    assert apply_daemon_config(mut d, dup, 3u64) is .Err(_)
+}
+
+test "NO_EXPORT honoured towards eBGP" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    mk_established_peer(mut d, b, 65003u32, false, 10u64)
+    let _ = d.on_peer_message(a, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(a), .Communities([0xFFFFFF01u32])],
+        nlri: [pfx],
+    }), 20u64)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    assert out.is_empty()
+}
+
+test "identical re-advertisement does not churn other peers" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    mk_established_peer(mut d, b, 65003u32, false, 10u64)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 20u64)
+    let _ = d.drain_peer_outbox(b)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 21u64)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    assert out.is_empty()
+}
+
+test "reload that edits a policy body triggers route refresh" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut d, mk_regr_cfg("accept"), 1u64) is .Ok(_)
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let _ = d.on_peer_connected(a, 2u64)
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 90u16, a)), 3u64)
+    let _ = d.on_peer_message(a, .Keepalive, 4u64)
+    let _ = d.drain_peer_outbox(a)
+    assert apply_daemon_config(mut d, mk_regr_cfg("reject"), 5u64) is .Ok(_)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    assert !out.is_empty()
+}
+
+test "reload applies remote_as change" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut d, DaemonConfig { peers: [AddPeerRequest { peer_ip: "10.0.0.2", remote_as: 65002u32 }] }, 1u64) is .Ok(_)
+    assert apply_daemon_config(mut d, DaemonConfig { peers: [AddPeerRequest { peer_ip: "10.0.0.2", remote_as: 65009u32 }] }, 2u64) is .Ok(_)
+    assert d.peers[0u64].config.remote_as == 65009u32
+}
+
+test "UPDATE missing mandatory attributes is not installed" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message(.Update(UpdateMessage { withdrawn: [], attrs: [], nlri: [pfx] }), true, mut wire)
+    let (m, _): (BgpMessage, u64) = decode_message(wire.view_of(), true)?
+    let _ = d.on_peer_message(a, move m, 20u64)
+    assert d.rib.best_path(pfx) is .None
+}
+
+test "new ROA making a route invalid drops it under reject-invalid" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    let pol: RoutePolicy = RoutePolicy {
+        name: "rov",
+        statements: [PolicyStatement { name: "s", conditions: [.Rpki(.Invalid)], actions: PolicyActions {}, disposition: .Reject }],
+    }
+    d.policy.upsert_policy(move pol)?
+    assert d.set_peer_policy(a, ["rov"], [], true, true) is .Ok(true)
+    let _ = d.drain_peer_outbox(a)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 20u64)
+    assert d.add_static_roa(RoaDto { prefix: "203.0.113.0/24", asn: 64999u32 }) is .Ok(_)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    assert d.rib.best_path(pfx) is .None || !out.is_empty()
+}
+
+fn mk_regr_cfg(disp: str) -> DaemonConfig {
+    DaemonConfig {
+        policies: [PolicyDto { name: "p", statements: [PolicyStatementDto { name: "s", disposition: disp.clone() }] }],
+        peers: [AddPeerRequest { peer_ip: "10.0.0.2", remote_as: 65002u32, import_policies: ["p"] }],
+    }
+}
+
+fn regr_v6_upd(pfx: Ipv6Prefix, asns: Vec<u32>, nh: Ipv6Addr) -> BgpMessage {
+    .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: asns.clone() }]),
+            .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: nh.to_bytes(), nlri: [pfx] },
+        ],
+        nlri: [],
+    })
+}
+
+test "looped replacement UPDATE removes the old IPv6 route" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let pfx: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1::/48")?
+    let nh: Ipv6Addr = parse_ipv6("2001:db8::2")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    let _ = d.on_peer_message(a, regr_v6_upd(pfx, [65002u32], nh), 20u64)
+    assert d.rib.best_v6_path(pfx) is .Some(_)
+    let _ = d.on_peer_message(a, regr_v6_upd(pfx, [65002u32, 65001u32], nh), 30u64)
+    assert d.rib.best_v6_path(pfx) is .None
+}
+
+test "NO_ADVERTISE blocks every peer while NO_EXPORT still reaches iBGP" {
+    assert blocks_advertisement([COMMUNITY_NO_ADVERTISE], true)
+    assert blocks_advertisement([COMMUNITY_NO_ADVERTISE], false)
+    assert blocks_advertisement([COMMUNITY_NO_EXPORT], false)
+    assert !blocks_advertisement([COMMUNITY_NO_EXPORT], true)
+    assert !blocks_advertisement([parse_community("65001:100")?], false)
+}
+
+test "deleting an attached export policy stops advertisements" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    mk_established_peer(mut d, b, 65003u32, false, 10u64)
+    regr_reject_all(mut d, a)
+    assert d.set_peer_policy(a, [], [], true, true) is .Ok(true)
+    assert d.set_peer_policy(b, [], ["deny"], true, true) is .Ok(true)
+    let _ = d.policy.remove_policy("deny")
+    let _ = d.drain_peer_outbox(b)
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 20u64)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    assert out.is_empty()
+}
+
+test "ROA refresh is limited to real changes and RPKI-aware peers" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    assert d.add_static_roa(RoaDto { prefix: "203.0.113.0/24", asn: 65002u32 }) is .Ok(_)
+    let (no_policy, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    assert no_policy.is_empty()
+
+    d.policy.upsert_policy(RoutePolicy {
+        name: "rov",
+        statements: [PolicyStatement { name: "s", conditions: [.Rpki(.Invalid)], actions: PolicyActions {}, disposition: .Reject }],
+    })?
+    assert d.set_peer_policy(a, ["rov"], [], true, true) is .Ok(true)
+    let _ = d.drain_peer_outbox(a)
+    // Same ROA again: table unchanged, so no refresh.
+    assert d.add_static_roa(RoaDto { prefix: "203.0.113.0/24", asn: 65002u32 }) is .Ok(_)
+    let (unchanged, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    assert unchanged.is_empty()
+    // New ROA: refresh both families.
+    assert d.add_static_roa(RoaDto { prefix: "198.51.100.0/24", asn: 65002u32 }) is .Ok(_)
+    let (changed, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    assert changed.len() == 2u64
+}
+
+test "stale connections cannot disturb a newer session" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    let old: u64 = d.current_session(a)
+    assert d.reset_peer(a, 20u64)
+    let _ = d.on_peer_connected(a, 21u64)
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 90u16, a)), 22u64)
+    let _ = d.on_peer_message(a, .Keepalive, 23u64)
+    d.on_session_disconnected(a, old, 24u64)
+    assert d.status().established_count == 1u64
+    d.on_session_disconnected(a, d.current_session(a), 25u64)
+    assert d.status().established_count == 0u64
+}
+
+test "completed dial is discarded once unwanted" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig {
+        peer_ip: a, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: false, description: "x",
+    })
+    // Inbound connection wins while the dial is in flight.
+    assert d.take_dial_candidate_addr(1u64) is .Some(_)
+    assert d.accept_incoming_addr(.V4(a), 2u64) is .Accepted { .. }
+    assert d.on_dial_connected(a, 3u64) is .None
+    // Peer disabled while the dial is in flight.
+    d.on_session_disconnected(a, d.current_session(a), 4u64)
+    assert d.take_dial_candidate_addr(60_000u64) is .Some(_)
+    assert d.disable_peer(a, 60_001u64)
+    assert d.on_dial_connected(a, 60_002u64) is .None
+    // Normal dial.
+    assert d.enable_peer(a)
+    assert d.take_dial_candidate_addr(60_003u64) is .Some(_)
+    assert d.on_dial_connected(a, 60_004u64) is .Some(_)
+}
+
+test "second restart before End-of-RIB drops routes that were never refreshed" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let p1: Prefix = parse_prefix("203.0.113.0/24")?
+    let p2: Prefix = parse_prefix("198.51.100.0/24")?
+    let open: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, a, .Some(60u16), false, false)
+    assert d.add_peer(PeerConfig {
+        peer_ip: a, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x",
+        gr_enabled: true, gr_restart_time: 60u16,
+    })
+    let _ = d.on_peer_connected(a, 10u64)
+    let _ = d.on_peer_message(a, .Open(open.clone()), 11u64)
+    let _ = d.on_peer_message(a, .Keepalive, 12u64)
+    let _ = d.on_peer_message(a, regr_upd(p1, [65002u32], a), 13u64)
+    let _ = d.on_peer_message(a, regr_upd(p2, [65002u32], a), 14u64)
+    d.on_peer_disconnected(a, 1_000u64)
+    // Back up, only p1 refreshed, then down again.
+    let _ = d.on_peer_connected(a, 2_000u64)
+    let _ = d.on_peer_message(a, .Open(open.clone()), 2_001u64)
+    let _ = d.on_peer_message(a, .Keepalive, 2_002u64)
+    let _ = d.on_peer_message(a, regr_upd(p1, [65002u32], a), 2_003u64)
+    d.on_peer_disconnected(a, 3_000u64)
+    assert d.rib.best_path(p1) is .Some(_)
+    assert d.rib.best_path(p2) is .None
+    assert d.peers[0u64].gr_deadline_ms == 63_000u64
+    d.sweep_expired_gr(63_000u64)
+    assert d.rib.best_path(p1) is .None
+}
+
+test "remote_as change resets the session and withdraws its routes" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert apply_daemon_config(mut d, mk_regr_cfg("accept"), 1u64) is .Ok(_)
+    let _ = d.on_peer_connected(a, 2u64)
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 90u16, a)), 3u64)
+    let _ = d.on_peer_message(a, .Keepalive, 4u64)
+    let _ = d.on_peer_message(a, regr_upd(pfx, [65002u32], a), 5u64)
+    let _ = d.drain_peer_outbox(a)
+
+    // Unchanged reload: session, routes and outbox untouched.
+    assert apply_daemon_config(mut d, mk_regr_cfg("accept"), 6u64) is .Ok(_)
+    assert d.status().established_count == 1u64
+    let (quiet, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    assert quiet.is_empty()
+
+    // Hold time only: session stays up, next OPEN carries the new value.
+    let hold: DaemonConfig = mk_regr_cfg("accept")
+    hold.peers[0u64].hold_time = 30u16
+    assert apply_daemon_config(mut d, hold, 7u64) is .Ok(_)
+    assert d.status().established_count == 1u64
+
+    hold.peers[0u64].remote_as = 65009u32
+    assert apply_daemon_config(mut d, hold, 8u64) is .Ok(_)
+    assert d.status().established_count == 0u64
+    assert d.rib.best_path(pfx) is .None
+    let first: Vec<BgpMessage> = d.on_peer_connected(a, 9u64)
+    assert first.len() == 1u64
+    match first[0u64] {
+        .Open(o) => assert o.hold_time == 30u16,
+        _ => assert false,
+    }
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65009u32, 90u16, a)), 10u64)
+    let _ = d.on_peer_message(a, .Keepalive, 11u64)
+    assert d.status().established_count == 1u64
+}

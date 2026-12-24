@@ -155,7 +155,7 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     }
 
     let parsed_peers: Vec<(PeerConfig, bool)> = Vec.with_capacity<(PeerConfig, bool)>(cfg.peers.len())
-    let seen_peer_ips: Vec<u32> = []
+    let seen_peers: Vec<str> = []
     for pr in cfg.peers {
         let (pip, pip_v6): (u32, Option<Ipv6Addr>) = if pr.peer_ip.contains(":") {
             let v6: Ipv6Addr = match (try parse_ipv6(pr.peer_ip)) {
@@ -173,12 +173,6 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         if pr.remote_as == 0u32 {
             return .Err("peer remote_as must be > 0 for ${pr.peer_ip}")
         }
-        for prev_ip in seen_peer_ips {
-            if prev_ip == pip {
-                return .Err("duplicate peer IP: ${pr.peer_ip}")
-            }
-        }
-        seen_peer_ips.push(pip)
         for pname in pr.import_policies {
             if !next_engine.has_policy(pname) {
                 return .Err("peer ${pr.peer_ip} references unknown import policy: $pname")
@@ -211,6 +205,14 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
             peer_ip_v6: pip_v6,
             max_tx_bytes: pr.max_tx_bytes,
         }
+        // Compare neighbors by address, not by internal key: distinct IPv6 peers may share a key.
+        let addr: str = pcfg.addr_str()
+        for prev in seen_peers {
+            if prev == addr {
+                return .Err("duplicate peer IP: ${pr.peer_ip}")
+            }
+        }
+        seen_peers.push(addr)
         parsed_peers.push((move pcfg, pr.admin_down))
     }
 
@@ -253,6 +255,7 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     // Phase 2: Reconcile live state (all validation succeeded).
     let ps_count: u64 = next_engine.prefix_sets.len()
     let pol_count: u64 = next_engine.policies.len()
+    let policies_before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
     d.policy = move next_engine
     d.global_import = PolicyAssignment {
         default_action: if cfg.default_import_accept { .Accept } else { .Reject },
@@ -267,8 +270,8 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     let to_remove: Vec<u32> = []
     for existing in d.peers {
         let keep: bool = false
-        for target_ip in seen_peer_ips {
-            if existing.config.peer_ip == target_ip {
+        for target in seen_peers {
+            if existing.config.addr_str() == target {
                 keep = true
                 break
             }
@@ -288,9 +291,15 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     let peers_added: u64 = 0u64
     let peers_updated: u64 = 0u64
     for (pcfg, want_admin_down) in parsed_peers {
-        let pip: u32 = pcfg.peer_ip
-        match d.find_peer_index(pip) {
+        match d.find_peer_index_str(pcfg.addr_str()) {
             .Some(idx) => {
+                let pip: u32 = d.peers[idx].config.peer_ip
+                d.set_peer_remote_as(pip, pcfg.remote_as, now_ms)
+                // Hold time, Graceful Restart and ADD-PATH are negotiated in OPEN, so changes to them
+                // apply from the next session instead of dropping this one.
+                d.peers[idx].config.peer_port = pcfg.peer_port
+                d.peers[idx].config.add_path_send = pcfg.add_path_send
+                d.peers[idx].config.add_path_recv = pcfg.add_path_recv
                 let was_admin_down: bool = d.peers[idx].config.admin_down
                 d.peers[idx].config.description = pcfg.description.clone()
                 d.peers[idx].config.hold_time = pcfg.hold_time
@@ -306,13 +315,10 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
                 } else if !want_admin_down && was_admin_down {
                     let _ = d.enable_peer(pip)
                 }
-                let _ = d.set_peer_policy(
-                    pip,
-                    pcfg.import_policies.clone(),
-                    pcfg.export_policies.clone(),
-                    pcfg.default_import_accept,
-                    pcfg.default_export_accept,
-                )
+                d.peers[idx].config.import_policies = pcfg.import_policies.clone()
+                d.peers[idx].config.export_policies = pcfg.export_policies.clone()
+                d.peers[idx].config.default_import_accept = pcfg.default_import_accept
+                d.peers[idx].config.default_export_accept = pcfg.default_export_accept
                 peers_updated += 1u64
             },
             .None => {
@@ -323,12 +329,15 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         }
     }
 
+    d.on_policies_changed(policies_before)
+
     // Reconcile static ROAs and revalidate RIB (preserving RTR-learned VRPs).
     let roa_count: u64 = roas_v4.len() + roas_v6.len()
+    let roas_before: RoaTable = d.roas.clone()
     d.roas.clear_source(ROA_SOURCE_STATIC)
     d.roas.apply_v4(roas_v4, [])
     d.roas.apply_v6(roas_v6, [])
-    d.revalidate_rpki()
+    d.on_roas_changed(roas_before)
 
     // Reconcile RTR servers.
     let next_rtr: Vec<RtrServerEntry> = Vec.with_capacity<RtrServerEntry>(parsed_rtr.len())

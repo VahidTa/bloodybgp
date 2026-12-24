@@ -25,6 +25,8 @@ pub struct Path {
     pub ext_communities: Vec<ExtCommunity> = [],
     pub large_communities: Vec<LargeCommunity> = [],
     pub rpki_state: RpkiState = .NotFound,
+    /// Originated by this speaker (not learned from a peer), so iBGP split horizon does not apply.
+    pub is_local: bool = false,
 }
 
 /// A single received or locally injected BGP IPv6 unicast path entry (RFC 4760).
@@ -49,6 +51,8 @@ pub struct Ipv6Path {
     pub ext_communities: Vec<ExtCommunity> = [],
     pub large_communities: Vec<LargeCommunity> = [],
     pub rpki_state: RpkiState = .NotFound,
+    /// Originated by this speaker (not learned from a peer), so iBGP split horizon does not apply.
+    pub is_local: bool = false,
 }
 
 /// Result of applying an IPv6 UPDATE delta to a [[RibTable]].
@@ -71,6 +75,20 @@ pub fn has_rr_loop(
     }
     for cid in cluster_list {
         if cid == cluster_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` if a well-known community (RFC 1997) forbids advertising the route to this peer.
+/// Confederations are not supported, so `NO_EXPORT_SUBCONFED` behaves like `NO_EXPORT`.
+pub fn blocks_advertisement(communities: Vec<u32>, peer_is_ibgp: bool) -> bool {
+    for c in communities {
+        if c == COMMUNITY_NO_ADVERTISE {
+            return true
+        }
+        if !peer_is_ibgp && (c == COMMUNITY_NO_EXPORT || c == COMMUNITY_NO_EXPORT_SUBCONFED) {
             return true
         }
     }
@@ -432,7 +450,13 @@ pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
     }
     if prev_best_clone is .Some(pb) {
         match t.entries.get_view(key) {
-            .Some(ps) if !ps.is_empty() => changed = pb != ps[0u64],
+            .Some(ps) if !ps.is_empty() => {
+                // Local bookkeeping is not part of the advertised route: ignore it so a plain
+                // re-advertisement (e.g. after ROUTE-REFRESH) is not re-broadcast to every peer.
+                pb.received_at_ms = ps[0u64].received_at_ms
+                pb.stale = ps[0u64].stale
+                changed = pb != ps[0u64]
+            },
             _ => changed = true,
         }
     }
@@ -751,6 +775,33 @@ pub fn RibTable.revalidate_rpki(mut t: RibTable, roas: RoaTable, local_as: u32) 
     }
 }
 
+/// Withdraw one `(peer_ip, path_id)` IPv4 path and record the resulting best-path change, if any.
+fn RibTable.withdraw_into_delta(
+    mut t: RibTable,
+    pfx: Prefix,
+    peer_ip: u32,
+    path_id: u32,
+    mut advertised: Vec<Path>,
+    mut withdrawn: Vec<Prefix>,
+) {
+    let prev: Option<Path> = t.best_path(pfx)
+    if !t.withdraw_prefix_path_id(pfx, peer_ip, path_id) {
+        return
+    }
+    match t.best_path(pfx) {
+        .Some(np) => {
+            let changed: bool = match prev {
+                .Some(pp) => pp != np,
+                .None => true,
+            }
+            if changed {
+                advertised.push(move np)
+            }
+        },
+        .None => withdrawn.push(pfx),
+    }
+}
+
 /// Apply an incoming IPv4 UPDATE message with Route Reflector loop checks (RFC 4456),
 /// an optional compiled import policy chain, and optional RPKI origin validation.
 pub fn RibTable.apply_update_with_policy_rpki(
@@ -773,22 +824,7 @@ pub fn RibTable.apply_update_with_policy_rpki(
     for wi in 0u64..upd.withdrawn.len() {
         let pfx: Prefix = upd.withdrawn[wi]
         let wpid: u32 = path_id_at(upd.withdrawn_path_ids, wi)
-        let prev: Option<Path> = t.best_path(pfx)
-        if t.withdraw_prefix_path_id(pfx, peer_ip, wpid) {
-            let next: Option<Path> = t.best_path(pfx)
-            match next {
-                .Some(np) => {
-                    let changed: bool = match prev {
-                        .Some(pp) => pp != np,
-                        .None => true,
-                    }
-                    if changed {
-                        advertised.push(move np)
-                    }
-                },
-                .None => withdrawn.push(pfx),
-            }
-        }
+        t.withdraw_into_delta(pfx, peer_ip, wpid, mut advertised, mut withdrawn)
     }
 
     if upd.nlri.is_empty() {
@@ -836,12 +872,14 @@ pub fn RibTable.apply_update_with_policy_rpki(
         }
     }
 
-    // AS-path loop detection: drop advertisements containing our own AS
-    if has_as_loop(as_path, local_as) {
-        return UpdateDelta { advertised, withdrawn }
-    }
-    // Route Reflector loop detection (RFC 4456 §8)
-    if is_ibgp && has_rr_loop(originator_id, cluster_list, local_router_id, cluster_id) {
+    // AS-path and Route Reflector (RFC 4456 §8) loop detection: the looped route is unusable, but it
+    // still implicitly replaces whatever this peer advertised before (RFC 4271 §3.1), so drop that too.
+    if has_as_loop(as_path, local_as)
+        || (is_ibgp && has_rr_loop(originator_id, cluster_list, local_router_id, cluster_id))
+    {
+        for ni in 0u64..upd.nlri.len() {
+            t.withdraw_into_delta(upd.nlri[ni], peer_ip, path_id_at(upd.nlri_path_ids, ni), mut advertised, mut withdrawn)
+        }
         return UpdateDelta { advertised, withdrawn }
     }
 
@@ -875,22 +913,7 @@ pub fn RibTable.apply_update_with_policy_rpki(
         if import_policy is .Some(chain) {
             let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut p, peer_ip)
             if disp is .Reject {
-                let prev: Option<Path> = t.best_path(pfx)
-                if t.withdraw_prefix_path_id(pfx, peer_ip, pid) {
-                    let next: Option<Path> = t.best_path(pfx)
-                    match next {
-                        .Some(np) => {
-                            let changed: bool = match prev {
-                                .Some(pp) => pp != np,
-                                .None => true,
-                            }
-                            if changed {
-                                advertised.push(move np)
-                            }
-                        },
-                        .None => withdrawn.push(pfx),
-                    }
-                }
+                t.withdraw_into_delta(pfx, peer_ip, pid, mut advertised, mut withdrawn)
                 continue
             }
         }
@@ -986,10 +1009,10 @@ pub fn build_update_for_peer_policy(
     path: Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
-    if path.peer_ip == peer_ip {
+    if path.peer_ip == peer_ip || blocks_advertisement(path.communities, peer_is_ibgp) {
         return .None
     }
-    let reflecting: bool = path.is_ibgp && peer_is_ibgp
+    let reflecting: bool = path.is_ibgp && !path.is_local && peer_is_ibgp
     if reflecting {
         // RFC 4456: reflect only if learned from a client or sent to a client.
         if !path.from_rr_client && !peer_is_rr_client {
@@ -1162,7 +1185,13 @@ pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
     }
     if prev_best_clone is .Some(pb) {
         match t.v6_entries.get_view(key) {
-            .Some(ps) if !ps.is_empty() => changed = pb != ps[0u64],
+            .Some(ps) if !ps.is_empty() => {
+                // Local bookkeeping is not part of the advertised route: ignore it so a plain
+                // re-advertisement (e.g. after ROUTE-REFRESH) is not re-broadcast to every peer.
+                pb.received_at_ms = ps[0u64].received_at_ms
+                pb.stale = ps[0u64].stale
+                changed = pb != ps[0u64]
+            },
             _ => changed = true,
         }
     }
@@ -1396,6 +1425,33 @@ pub fn RibTable.loc_rib_v6(t: RibTable) -> Vec<Ipv6Path> {
     out
 }
 
+/// Withdraw one `(peer_ip, path_id)` IPv6 path and record the resulting best-path change, if any.
+fn RibTable.withdraw_v6_into_delta(
+    mut t: RibTable,
+    pfx: Ipv6Prefix,
+    peer_ip: u32,
+    path_id: u32,
+    mut advertised: Vec<Ipv6Path>,
+    mut withdrawn: Vec<Ipv6Prefix>,
+) {
+    let prev: Option<Ipv6Path> = t.best_v6_path(pfx)
+    if !t.withdraw_v6_prefix_path_id(pfx, peer_ip, path_id) {
+        return
+    }
+    match t.best_v6_path(pfx) {
+        .Some(np) => {
+            let changed: bool = match prev {
+                .Some(pp) => pp != np,
+                .None => true,
+            }
+            if changed {
+                advertised.push(move np)
+            }
+        },
+        .None => withdrawn.push(pfx),
+    }
+}
+
 /// Apply MP-BGP IPv6 unicast `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes
 /// with an optional compiled import policy chain and optional RPKI origin validation.
 pub fn RibTable.apply_v6_update_with_policy_rpki(
@@ -1473,22 +1529,7 @@ pub fn RibTable.apply_v6_update_with_policy_rpki(
     for wi in 0u64..mp_unreach_nlri.len() {
         let pfx: Ipv6Prefix = mp_unreach_nlri[wi]
         let wpid: u32 = path_id_at(upd.mp_unreach_path_ids, wi)
-        let prev: Option<Ipv6Path> = t.best_v6_path(pfx)
-        if t.withdraw_v6_prefix_path_id(pfx, peer_ip, wpid) {
-            let next: Option<Ipv6Path> = t.best_v6_path(pfx)
-            match next {
-                .Some(np) => {
-                    let changed: bool = match prev {
-                        .Some(pp) => pp != np,
-                        .None => true,
-                    }
-                    if changed {
-                        advertised.push(move np)
-                    }
-                },
-                .None => withdrawn.push(pfx),
-            }
-        }
+        t.withdraw_v6_into_delta(pfx, peer_ip, wpid, mut advertised, mut withdrawn)
     }
 
     if mp_reach_nlri.is_empty() {
@@ -1497,10 +1538,13 @@ pub fn RibTable.apply_v6_update_with_policy_rpki(
     let .Some(nh) = mp_reach_nh else {
         return Ipv6UpdateDelta { advertised, withdrawn }
     }
-    if has_as_loop(as_path, local_as) {
-        return Ipv6UpdateDelta { advertised, withdrawn }
-    }
-    if is_ibgp && has_rr_loop(originator_id, cluster_list, local_router_id, cluster_id) {
+    // A looped route still replaces the peer's previous one; see the IPv4 path above.
+    if has_as_loop(as_path, local_as)
+        || (is_ibgp && has_rr_loop(originator_id, cluster_list, local_router_id, cluster_id))
+    {
+        for ni in 0u64..mp_reach_nlri.len() {
+            t.withdraw_v6_into_delta(mp_reach_nlri[ni], peer_ip, path_id_at(upd.mp_reach_path_ids, ni), mut advertised, mut withdrawn)
+        }
         return Ipv6UpdateDelta { advertised, withdrawn }
     }
 
@@ -1534,22 +1578,7 @@ pub fn RibTable.apply_v6_update_with_policy_rpki(
         if import_policy is .Some(chain) {
             let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut p, peer_ip)
             if disp is .Reject {
-                let prev: Option<Ipv6Path> = t.best_v6_path(pfx)
-                if t.withdraw_v6_prefix_path_id(pfx, peer_ip, pid) {
-                    let next: Option<Ipv6Path> = t.best_v6_path(pfx)
-                    match next {
-                        .Some(np) => {
-                            let changed: bool = match prev {
-                                .Some(pp) => pp != np,
-                                .None => true,
-                            }
-                            if changed {
-                                advertised.push(move np)
-                            }
-                        },
-                        .None => withdrawn.push(pfx),
-                    }
-                }
+                t.withdraw_v6_into_delta(pfx, peer_ip, pid, mut advertised, mut withdrawn)
                 continue
             }
         }
@@ -1631,10 +1660,10 @@ pub fn build_v6_update_for_peer_policy(
     path: Ipv6Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
-    if path.peer_ip == peer_ip {
+    if path.peer_ip == peer_ip || blocks_advertisement(path.communities, peer_is_ibgp) {
         return .None
     }
-    let reflecting: bool = path.is_ibgp && peer_is_ibgp
+    let reflecting: bool = path.is_ibgp && !path.is_local && peer_is_ibgp
     if reflecting && !path.from_rr_client && !peer_is_rr_client {
         return .None
     }

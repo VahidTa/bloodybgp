@@ -219,7 +219,7 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 return http.Response.error_json(409u16, "peer_exists", "peer already configured")
             }
             let summary: Option<PeerSummary> = std.sync.Shared.with_mutex(store, { d =>
-                match d.find_peer_index(peer_ip) {
+                match d.find_peer_index_str(payload.peer_ip) {
                     .Some(i) => .Some(peer_to_summary(d.peers[i])),
                     .None => .None,
                 }
@@ -442,7 +442,11 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_prefix_set", "invalid prefix set name, CIDR prefix, or mask range"),
             }
             let out: PrefixSetDto = prefix_set_to_dto(ps)
-            std.sync.Shared.with_mutex(store, { mut d => d.policy.upsert_prefix_set(move ps) })
+            std.sync.Shared.with_mutex(store, { mut d =>
+                let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+                d.policy.upsert_prefix_set(move ps)
+                d.on_policies_changed(before)
+            })
             http.Response.json(201u16, out)
         },
         11u32 => {
@@ -480,8 +484,12 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
             }
             let out: PolicyDto = policy_to_dto(pol)
             let ok: bool = std.sync.Shared.with_mutex(store, { mut d =>
+                let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
                 match (try d.policy.upsert_policy(move pol)) {
-                    .Ok(()) => true,
+                    .Ok(()) => {
+                        d.on_policies_changed(before)
+                        true
+                    },
                     .Err(_) => false,
                 }
             })

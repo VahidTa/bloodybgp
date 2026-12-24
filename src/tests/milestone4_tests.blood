@@ -58,7 +58,9 @@ test "Extended and Large Communities: parse, format, wire round-trip, RFC 7606, 
     bad_buf.push_u16_be(0u16)
     bad_buf.push_byte(MSG_UPDATE)
     bad_buf.push_u16_be(0u16) // withdrawn len
-    bad_buf.push_u16_be(10u16) // attr len
+    bad_buf.push_u16_be(30u16) // attr len (4 ORIGIN + 9 AS_PATH + 7 NEXT_HOP + 10 bad EXT_COMMUNITIES)
+    push_raw_origin(mut bad_buf)
+    push_raw_path_and_next_hop(mut bad_buf)
     bad_buf.push_byte(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE)
     bad_buf.push_byte(ATTR_EXT_COMMUNITIES)
     bad_buf.push_byte(7u8)

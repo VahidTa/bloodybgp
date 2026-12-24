@@ -323,6 +323,18 @@ pub struct CompiledPolicyChain {
     pub statements: Vec<CompiledStatement>,
 }
 
+/// Return `true` if any statement matches on RPKI state (so ROA changes can alter its verdicts).
+pub fn CompiledPolicyChain.uses_rpki(chain: CompiledPolicyChain) -> bool {
+    for stmt in chain.statements {
+        for cond in stmt.conditions {
+            if cond is .Rpki(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn contains_u32(list: Vec<u32>, val: u32) -> bool {
     for x in list {
         if x == val {
