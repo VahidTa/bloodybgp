@@ -61,7 +61,7 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
     let peers: Vec<AddPeerRequest> = Vec.with_capacity<AddPeerRequest>(d.peers.len())
     for p in d.peers {
         peers.push(AddPeerRequest {
-            peer_ip: format_ipv4(p.config.peer_ip),
+            peer_ip: p.config.addr_str(),
             remote_as: p.config.remote_as,
             peer_port: p.config.peer_port,
             hold_time: p.config.hold_time,
@@ -79,6 +79,7 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
             add_path_max_paths: p.config.add_path_max_paths,
             max_prefixes: p.config.max_prefixes,
             admin_down: p.config.admin_down,
+            max_tx_bytes: p.config.max_tx_bytes,
         })
     }
     let static_roas: Vec<RoaDto> = []
@@ -156,9 +157,18 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     let parsed_peers: Vec<(PeerConfig, bool)> = Vec.with_capacity<(PeerConfig, bool)>(cfg.peers.len())
     let seen_peer_ips: Vec<u32> = []
     for pr in cfg.peers {
-        let pip: u32 = match (try parse_ipv4(pr.peer_ip)) {
-            .Ok(ip) => ip,
-            .Err(_) => return .Err("invalid peer IP: ${pr.peer_ip}"),
+        let (pip, pip_v6): (u32, Option<Ipv6Addr>) = if pr.peer_ip.contains(":") {
+            let v6: Ipv6Addr = match (try parse_ipv6(pr.peer_ip)) {
+                .Ok(ip) => ip,
+                .Err(_) => return .Err("invalid IPv6 peer IP: ${pr.peer_ip}"),
+            }
+            (v6_peer_key(v6), .Some(v6))
+        } else {
+            let v4: u32 = match (try parse_ipv4(pr.peer_ip)) {
+                .Ok(ip) => ip,
+                .Err(_) => return .Err("invalid peer IP: ${pr.peer_ip}"),
+            }
+            (v4, .None)
         }
         if pr.remote_as == 0u32 {
             return .Err("peer remote_as must be > 0 for ${pr.peer_ip}")
@@ -198,6 +208,8 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
             add_path_max_paths: pr.add_path_max_paths,
             max_prefixes: pr.max_prefixes,
             admin_down: pr.admin_down,
+            peer_ip_v6: pip_v6,
+            max_tx_bytes: pr.max_tx_bytes,
         }
         parsed_peers.push((move pcfg, pr.admin_down))
     }
@@ -288,6 +300,7 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
                 d.peers[idx].config.gr_enabled = pcfg.gr_enabled
                 d.peers[idx].config.gr_restart_time = pcfg.gr_restart_time
                 d.peers[idx].config.add_path_max_paths = pcfg.add_path_max_paths
+                d.peers[idx].config.max_tx_bytes = pcfg.max_tx_bytes
                 if want_admin_down && !was_admin_down {
                     let _ = d.disable_peer(pip, now_ms)
                 } else if !want_admin_down && was_admin_down {

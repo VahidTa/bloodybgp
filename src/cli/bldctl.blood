@@ -527,7 +527,8 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
             return 2u8
         }
         let peer_ip: str = args[1u64].clone()
-        let (status, body): (u16, str) = match exec_req(http.ClientRequest.delete("$base/peers/$peer_ip")) {
+        let enc_ip: str = url_encode_query(peer_ip.clone())
+        let (status, body): (u16, str) = match exec_req(http.ClientRequest.delete("$base/peers/$enc_ip")) {
             .Ok(v) => v,
             .Err(e) => {
                 err_line("connection error: $e")
@@ -542,8 +543,9 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
         0u8
     } else {
         let peer_ip: str = args[0u64].clone()
+        let enc_ip: str = url_encode_query(peer_ip.clone())
         if args.len() == 1u64 {
-            let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/peers/$peer_ip")) {
+            let (status, body): (u16, str) = match exec_req(http.ClientRequest.get("$base/peers/$enc_ip")) {
                 .Ok(v) => v,
                 .Err(e) => {
                     err_line("connection error: $e")
@@ -569,7 +571,7 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
         } else {
             let action: str = args[1u64].clone()
             if action == "softreset" || action == "refresh" {
-                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$peer_ip/refresh")) {
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$enc_ip/refresh")) {
                     .Ok(v) => v,
                     .Err(e) => {
                         err_line("connection error: $e")
@@ -583,7 +585,7 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
                 }
                 0u8
             } else if action == "reset" {
-                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$peer_ip/reset")) {
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$enc_ip/reset")) {
                     .Ok(v) => v,
                     .Err(e) => {
                         err_line("connection error: $e")
@@ -597,7 +599,7 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
                 }
                 0u8
             } else if action == "disable" {
-                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$peer_ip/disable")) {
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$enc_ip/disable")) {
                     .Ok(v) => v,
                     .Err(e) => {
                         err_line("connection error: $e")
@@ -613,7 +615,7 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
                 }
                 0u8
             } else if action == "enable" {
-                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$peer_ip/enable")) {
+                let (status, body): (u16, str) = match exec_req(http.ClientRequest.post("$base/peers/$enc_ip/enable")) {
                     .Ok(v) => v,
                     .Err(e) => {
                         err_line("connection error: $e")
@@ -640,9 +642,9 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
                     }
                 }
                 let url: str = if family.is_empty() {
-                    "$base/peers/$peer_ip/$action"
+                    "$base/peers/$enc_ip/$action"
                 } else {
-                    "$base/peers/$peer_ip/$action?family=$family"
+                    "$base/peers/$enc_ip/$action?family=$family"
                 }
                 let (status, body): (u16, str) = match exec_req(http.ClientRequest.get(url)) {
                     .Ok(v) => v,
@@ -1004,7 +1006,8 @@ fn handle_policy(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.
             default_import_accept,
             default_export_accept,
         }
-        let req: http.ClientRequest = http.ClientRequest.post("$base/peers/$peer_ip/policy").with_json<PeerPolicyAssignmentRequest>(payload)
+        let enc_ip: str = url_encode_query(peer_ip.clone())
+        let req: http.ClientRequest = http.ClientRequest.post("$base/peers/$enc_ip/policy").with_json<PeerPolicyAssignmentRequest>(payload)
         let (status, body): (u16, str) = match exec_req(req) {
             .Ok(v) => v,
             .Err(e) => {

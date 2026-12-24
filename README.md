@@ -42,9 +42,10 @@ BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://git
 - **RPKI / RTR Origin Validation ([`src/rpki/roa.blood`](src/rpki/roa.blood), [`src/rpki/rtr.blood`](src/rpki/rtr.blood))** — Sorted dual-stack VRP table implementing RFC 6811 origin validation (`Valid`/`Invalid`/`NotFound`) with source isolation (`static` vs `rtr`), plus an RFC 8210 RTR v1/v0 PDU codec and background sync worker that automatically revalidates the RIB when VRPs change or expire.
 - **Declarative Config & Live Reload ([`src/config/config.blood`](src/config/config.blood))** — Loads JSON configs at startup (`--config` / `BLOODYBGP_CONFIG`, see [`examples/bloodybgp.json`](examples/bloodybgp.json)) and applies atomic live reloads via `POST /config/reload` — reconciling policies, peers, static ROAs, RTR caches, and BMP collectors without dropping unchanged `Established` sessions.
 - **Observability: BMP & Prometheus ([`src/bmp/bmp.blood`](src/bmp/bmp.blood), [`src/metrics/prometheus.blood`](src/metrics/prometheus.blood))** — Streams RFC 7854 BMP v3 frames (`Initiation`, `PeerUp`, `PeerDown`, `RouteMonitoring`, `StatsReport`, `Termination`) to configured TCP collectors and exposes Prometheus 0.0.4 metrics on `GET /metrics`.
-- **Event-driven `std.sys.Poll` BGP reactor ([`src/daemon/server.blood`](src/daemon/server.blood))** — Runs a single non-blocking `Poll` reactor with no fixed peer limit, buffered `send_from` TX queues that survive partial writes and `WouldBlock` on full tables, strict remote-IP peer matching via `getpeername` (unconfigured incoming peers are rejected), configurable bind address (`BLOODYBGP_LISTEN` / `listen_addr`), live Keepalive/Hold timers, and background RPKI/RTR and BMP workers.
-- **HTTP/JSON control API & `bldctl` CLI ([`src/api/http.blood`](src/api/http.blood), [`src/cli/bldctl.blood`](src/cli/bldctl.blood))** — GoBGP-style REST endpoints and a standalone pure-Blood CLI covering neighbors, dual-stack RIB/`adj-in`/`adj-out`, policies, RPKI/RTR, BMP, Prometheus metrics, and config reload.
-- **Easy to test ([Examples](#examples))** — 52 tests covering wire codec, FSM, RIB, failover announcements, Adj-RIB-Out stale withdrawals, partial non-blocking `send_from`, strict IP peer auth, policies, RFC extensions, HTTP API, `bldctl`, RPKI/RTR, BMP, metrics, config reload, and live loopback TCP peering/large-table/RTR/BMP sessions.
+- **Event-driven `std.sys.Poll` BGP reactor ([`src/daemon/server.blood`](src/daemon/server.blood))** — Runs a single non-blocking `Poll` reactor with no fixed peer limit, **dual-stack IPv4 & IPv6 TCP neighbor peering** (with `AF_INET6` `getpeername` and IPv4-mapped IPv6 unwrapping), buffered `send_from` TX queues with per-peer overflow caps (`max_tx_bytes` + `bloodybgp_peer_tx_overflow_drops_total`), strict remote-IP peer matching (unconfigured incoming peers rejected), **RFC 4271 §6.8 connection collision resolution**, configurable bind address (`BLOODYBGP_LISTEN` / `listen_addr`), **graceful `SIGINT`/`SIGTERM` shutdown** (`NOTIFICATION` Cease/2 + BMP `Termination`), live Keepalive/Hold timers, and background RPKI/RTR and BMP workers.
+- **Verified GoBGP wire interop** — Tested live over loopback against **GoBGP `v3.12.0`** covering 4-byte ASN, IPv6 MP-BGP, Route Refresh, and Graceful Restart capability negotiation, bidirectional IPv4/IPv6 routes with MED and communities, withdrawals, and clean `SIGTERM` shutdown.
+- **HTTP/JSON control API & `bldctl` CLI ([`src/api/http.blood`](src/api/http.blood), [`src/cli/bldctl.blood`](src/cli/bldctl.blood))** — GoBGP-style REST endpoints and a standalone pure-Blood CLI covering IPv4/IPv6 neighbors, dual-stack RIB/`adj-in`/`adj-out`, policies, RPKI/RTR, BMP, Prometheus metrics, and config reload.
+- **Easy to test ([Examples](#examples))** — 58 tests covering wire codec, FSM, RIB, failover announcements, Adj-RIB-Out stale withdrawals, partial non-blocking `send_from`, TX overflow cap, RFC 4271 collision detection, strict IP peer auth, IPv6 TCP peering, graceful shutdown, policies, RFC extensions, HTTP API, `bldctl`, RPKI/RTR, BMP, metrics, config reload, and live loopback TCP peering/large-table/RTR/BMP sessions.
 - **Explicit capability grants ([`workspace.blood`](workspace.blood))** — Blood gives dependencies zero host access by default; `workspace.blood` grants only what `http` and its transitive packages actually need.
 
 ## Quick start
@@ -78,7 +79,7 @@ Start with a declarative JSON config file via `--config <path>` / `-c <path>` (s
 | `--config` / `BLOODYBGP_CONFIG` | *(none)* | Path to declarative JSON config file |
 | `BLOODYBGP_AS` | `65001` | Local AS number |
 | `BLOODYBGP_ROUTER_ID` | `1.1.1.1` | BGP Identifier (IPv4) |
-| `BLOODYBGP_LISTEN` | `127.0.0.1` | IPv4 bind address for BGP & HTTP listeners (e.g. `0.0.0.0`) |
+| `BLOODYBGP_LISTEN` | `127.0.0.1` | IPv4/IPv6 bind address for BGP & HTTP listeners (e.g. `0.0.0.0`, `::1`, `::`) |
 | `BLOODYBGP_PORT` | `1790` | BGP-4 TCP listen port |
 | `BLOODYBGP_HTTP_PORT` | `8080` | HTTP control API port |
 
@@ -365,7 +366,8 @@ bloodybgp/
         ├── milestone4_tests.blood
         ├── bldctl_tests.blood
         ├── milestone5_tests.blood
-        └── reliability_tests.blood
+        ├── reliability_tests.blood
+        └── milestone6_tests.blood
 ```
 
 ## Issues & license

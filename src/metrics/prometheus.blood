@@ -126,5 +126,9 @@ pub fn render_prometheus_metrics(d: DaemonState) -> str {
     prom_line(mut out, "# TYPE bloodybgp_config_reloads_total counter")
     prom_line(mut out, "bloodybgp_config_reloads_total ${d.config_reloads}")
 
+    prom_line(mut out, "# HELP bloodybgp_peer_tx_overflow_drops_total Total peer sessions reset due to TX buffer overflow.")
+    prom_line(mut out, "# TYPE bloodybgp_peer_tx_overflow_drops_total counter")
+    prom_line(mut out, "bloodybgp_peer_tx_overflow_drops_total ${d.tx_overflow_drops}")
+
     out
 }

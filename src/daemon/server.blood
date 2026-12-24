@@ -58,6 +58,7 @@ pub struct PeerSummary {
     pub add_path_max_paths: u8 = 4u8,
     pub max_prefixes: u64 = 0u64,
     pub admin_down: bool = false,
+    pub max_tx_bytes: u64 = DEFAULT_MAX_TX_BYTES,
 }
 
 /// JSON request body for `POST /peers`.
@@ -81,6 +82,7 @@ pub struct AddPeerRequest {
     pub add_path_max_paths: u8 = 4u8,
     pub max_prefixes: u64 = 0u64,
     pub admin_down: bool = false,
+    pub max_tx_bytes: u64 = DEFAULT_MAX_TX_BYTES,
 }
 
 /// JSON representation of an IPv4 or IPv6 prefix match rule with optional `min_len`/`max_len`.
@@ -504,6 +506,7 @@ pub struct DaemonState {
     pub bmp_collectors: Vec<BmpCollectorEntry> = [],
     pub config_path: Option<str> = .None,
     pub config_reloads: u64 = 0u64,
+    pub tx_overflow_drops: u64 = 0u64,
 }
 
 pub fn DaemonState.new(move local: LocalConfig) -> DaemonState {
@@ -543,7 +546,7 @@ pub fn DaemonState.status(d: DaemonState) -> GlobalStatus {
 
 fn peer_to_summary(p: PeerSession) -> PeerSummary {
     PeerSummary {
-        peer_ip: format_ipv4(p.config.peer_ip),
+        peer_ip: p.config.addr_str(),
         peer_port: p.config.peer_port,
         remote_as: p.config.remote_as,
         remote_bgp_id: format_ipv4(p.fsm.remote_bgp_id),
@@ -571,6 +574,7 @@ fn peer_to_summary(p: PeerSession) -> PeerSummary {
         add_path_max_paths: p.config.add_path_max_paths,
         max_prefixes: p.config.max_prefixes,
         admin_down: p.config.admin_down,
+        max_tx_bytes: p.config.max_tx_bytes,
     }
 }
 
@@ -783,6 +787,22 @@ pub fn DaemonState.list_peers(d: DaemonState) -> Vec<PeerSummary> {
     out
 }
 
+/// Kernel-reported remote TCP peer address (IPv4 or IPv6, with IPv4-mapped IPv6 unwrapped).
+@derive(Copy, Eq, Show)
+pub enum RemotePeerAddr {
+    V4(u32),
+    V6(Ipv6Addr),
+}
+
+/// Decision returned by [[DaemonState.accept_incoming_addr]] for an inbound TCP connection.
+@derive(Eq, Show)
+pub enum IncomingPeerDecision {
+    Reject,
+    RejectCease7,
+    Accepted { peer_key: u32, init_msgs: Vec<BgpMessage> },
+    CollisionCandidate { peer_key: u32, init_msgs: Vec<BgpMessage>, cand_fsm: PeerFsm },
+}
+
 pub fn DaemonState.find_peer_index(d: DaemonState, peer_ip: u32) -> Option<u64> {
     for i in 0u64..d.peers.len() {
         if d.peers[i].config.peer_ip == peer_ip {
@@ -790,6 +810,42 @@ pub fn DaemonState.find_peer_index(d: DaemonState, peer_ip: u32) -> Option<u64> 
         }
     }
     .None
+}
+
+pub fn DaemonState.find_peer_index_remote(d: DaemonState, addr: RemotePeerAddr) -> Option<u64> {
+    for i in 0u64..d.peers.len() {
+        let hit: bool = match addr {
+            .V4(ip4) => d.peers[i].config.peer_ip_v6 is .None && d.peers[i].config.peer_ip == ip4,
+            .V6(ip6) => d.peers[i].config.peer_ip_v6 == .Some(ip6),
+        }
+        if hit {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn DaemonState.find_peer_index_str(d: DaemonState, ip_str: str) -> Option<u64> {
+    if ip_str.contains(":") {
+        let v6: Ipv6Addr = match (try parse_ipv6(ip_str)) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        d.find_peer_index_remote(.V6(v6))
+    } else {
+        let v4: u32 = match (try parse_ipv4(ip_str)) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        d.find_peer_index_remote(.V4(v4))
+    }
+}
+
+pub fn DaemonState.parse_peer_key(d: DaemonState, ip_str: str) -> Option<u32> {
+    match d.find_peer_index_str(ip_str) {
+        .Some(i) => .Some(d.peers[i].config.peer_ip),
+        .None => .None,
+    }
 }
 
 /// Add or reject a duplicate peer configuration with a custom `ConnectRetry` interval (ms).
@@ -1800,21 +1856,73 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
     outgoing
 }
 
+/// Strictly match an incoming TCP connection by its kernel-reported remote IPv4/IPv6 address.
+/// Implements RFC 4271 §6.8 collision candidate creation when an outbound handshake is already in flight.
+pub fn DaemonState.accept_incoming_addr(mut d: DaemonState, remote: RemotePeerAddr, now_ms: u64) -> IncomingPeerDecision {
+    let .Some(idx) = d.find_peer_index_remote(remote) else {
+        return .Reject
+    }
+    if d.peers[idx].config.admin_down {
+        return .Reject
+    }
+    let peer_key: u32 = d.peers[idx].config.peer_ip
+    if !d.peers[idx].connected {
+        d.peers[idx].connected = true
+        d.peers[idx].dialing = false
+        d.peers[idx].adj_rib_out_v4.clear()
+        d.peers[idx].adj_rib_out_v6.clear()
+        let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.TcpConnected, now_ms)
+        let init_msgs: Vec<BgpMessage> = d.apply_fsm_actions(idx, now_ms, move actions)
+        return .Accepted { peer_key, init_msgs }
+    }
+    if d.peers[idx].fsm.state is .Established {
+        return .RejectCease7
+    }
+    let gr_opt: Option<u16> = if d.peers[idx].config.gr_enabled { .Some(d.peers[idx].config.gr_restart_time) } else { .None }
+    let cand_fsm: PeerFsm = PeerFsm.new_with_caps(
+        d.local.local_as,
+        d.local.router_id,
+        d.peers[idx].config.remote_as,
+        d.peers[idx].config.hold_time,
+        gr_opt,
+        d.peers[idx].config.add_path_send,
+        d.peers[idx].config.add_path_recv,
+    )
+    let c_actions: Vec<FsmAction> = cand_fsm.step(.TcpConnected, now_ms)
+    let init_msgs: Vec<BgpMessage> = []
+    for act in move c_actions {
+        if act is .Send(m) {
+            init_msgs.push(move m)
+        }
+    }
+    .CollisionCandidate { peer_key, init_msgs, cand_fsm }
+}
+
 /// Strictly match an incoming TCP connection by its kernel-reported remote IPv4 address.
 /// Rejects unconfigured, administratively disabled, or already-connected peers.
 pub fn DaemonState.accept_incoming_peer(mut d: DaemonState, remote_ip: u32, now_ms: u64) -> Option<Vec<BgpMessage>> {
-    let .Some(idx) = d.find_peer_index(remote_ip) else {
-        return .None
+    match d.accept_incoming_addr(.V4(remote_ip), now_ms) {
+        .Accepted { init_msgs, .. } => .Some(move init_msgs),
+        _ => .None,
     }
-    if d.peers[idx].config.admin_down || d.peers[idx].connected {
-        return .None
+}
+
+/// Gracefully shut down all active BGP peers (`NOTIFICATION` Cease/2) and queue BMP `Termination`.
+pub fn DaemonState.begin_graceful_shutdown(mut d: DaemonState, now_ms: u64) {
+    let peer_keys: Vec<u32> = []
+    for p in d.peers {
+        if p.connected || !(p.fsm.state is .Idle) {
+            peer_keys.push(p.config.peer_ip)
+        }
     }
-    d.peers[idx].connected = true
-    d.peers[idx].dialing = false
-    d.peers[idx].adj_rib_out_v4.clear()
-    d.peers[idx].adj_rib_out_v6.clear()
-    let actions: Vec<FsmAction> = d.peers[idx].fsm.step(.TcpConnected, now_ms)
-    .Some(d.apply_fsm_actions(idx, now_ms, move actions))
+    for pk in peer_keys {
+        let _ = d.disable_peer(pk, now_ms)
+    }
+    if !d.bmp_collectors.is_empty() {
+        let tbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        encode_bmp_termination(0u16, mut tbuf)
+        d.enqueue_bmp_frame(std.bytes.Bytes.into_vec(move tbuf))
+    }
 }
 
 /// Drive a peer FSM when a TCP connection attaches.
@@ -1899,6 +2007,22 @@ pub fn DaemonState.on_peer_timer_tick(
         return (outs, false, true)
     }
     ([], false, false)
+}
+
+/// Claim the next eligible active (non-passive) peer due for outbound TCP dialing (IPv4 or IPv6).
+pub fn DaemonState.take_dial_candidate_addr(mut d: DaemonState, now_ms: u64) -> Option<(u32, std.sys.SocketAddr)> {
+    for i in 0u64..d.peers.len() {
+        if !d.peers[i].config.passive
+            && !d.peers[i].config.admin_down
+            && !d.peers[i].connected
+            && !d.peers[i].dialing
+            && now_ms >= d.peers[i].next_connect_ms
+        {
+            d.peers[i].dialing = true
+            return .Some((d.peers[i].config.peer_ip, d.peers[i].config.socket_addr()))
+        }
+    }
+    .None
 }
 
 /// Claim the next eligible active (non-passive) peer due for outbound TCP dialing.
@@ -1988,10 +2112,29 @@ fn send_all_nonblocking(
     }
 }
 
-/// Kernel-reported IPv4 remote peer address for an accepted TCP socket (host byte order).
-fn remote_peer_ipv4(fd: std.os.Fd) -> Option<u32> needs { std.os.Libc } {
-    match (try std.os.peer_addr(fd)) {
-        .Ok(ip) => .Some(ip),
+/// Kernel-reported IPv4 or IPv6 remote peer address for an accepted TCP socket.
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unwrapped to `.V4`.
+fn remote_peer_addr(fd: std.os.Fd) -> Option<RemotePeerAddr> needs { std.os.Libc } {
+    let raw: i32 = fd.borrow().raw_fd()
+    let sin: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
+    let slen: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    loop {
+        match (try std.os.Libc.getpeername(raw, mut sin, mut slen)) {
+            .Ok(_) => break,
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => continue,
+            .Err(_) => return .None,
+        }
+    }
+    match (try std.os.sockaddr_decode(sin, slen.len)) {
+        .Ok(.V4 { ip, .. }) => .Some(.V4(ip.bits())),
+        .Ok(.V6 { ip, .. }) => {
+            let v6: Ipv6Addr = octets_to_v6(ip.octets())
+            if v6.hi == 0u64 && (v6.lo >> 32u64) == 0xFFFFu64 {
+                .Some(.V4((v6.lo & 0xFFFF_FFFFu64).to_u32()))
+            } else {
+                .Some(.V6(v6))
+            }
+        },
         .Err(_) => .None,
     }
 }
@@ -2011,6 +2154,35 @@ linear struct BgpConn {
     last_send_ms: u64,
     watched: std.sys.Interest,
     closing_after_flush: bool,
+    is_inbound: bool = false,
+    collision_candidate: bool = false,
+    cand_fsm: Option<PeerFsm> = .None,
+    superseded: bool = false,
+    max_tx_bytes: u64 = DEFAULT_MAX_TX_BYTES,
+}
+
+/// Return `true` when unsent buffered TX bytes exceed `conn.max_tx_bytes`.
+pub fn check_tx_overflow(conn: BgpConn) -> bool {
+    conn.max_tx_bytes > 0u64
+        && conn.tx.len() > conn.tx_off
+        && (conn.tx.len() - conn.tx_off) > conn.max_tx_bytes
+}
+
+fn mark_tx_overflow(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, peer_ip: u32) {
+    std.sync.Shared.with_mutex(store, { mut d =>
+        d.tx_overflow_drops += 1u64
+        if d.find_peer_index(peer_ip) is .Some(idx) {
+            d.peers[idx].fsm.last_error = "tx buffer overflow"
+        }
+    })
+}
+
+fn cease_collision_notif() -> BgpMessage {
+    .Notification(NotificationMessage {
+        code: ERR_CEASE,
+        subcode: CEASE_SUB_CONNECTION_COLLISION,
+        data: [],
+    })
 }
 
 fn close_bgp_conn(move conn: BgpConn) needs { std.sys.Net } {
@@ -2087,8 +2259,12 @@ fn disconnect_and_close_conn(
     dial_failed: bool,
 ) needs { std.sys.Net, std.sys.Poll } {
     let pip: u32 = conn.peer_ip
+    let skip_fsm: bool = conn.collision_candidate || conn.superseded
     let _ = try std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow())
     close_bgp_conn(move conn)
+    if skip_fsm {
+        return
+    }
     std.sync.Shared.with_mutex(store, { mut d =>
         if dial_failed {
             d.on_dial_failed(pip, now_ms)
@@ -2096,6 +2272,50 @@ fn disconnect_and_close_conn(
             d.on_peer_disconnected(pip, now_ms)
         }
     })
+}
+
+fn send_cease7_and_close(move fd: std.os.Fd) needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    encode_message(cease_collision_notif(), true, mut buf)
+    let _ = try std.sys.Net.send_from(fd, buf, 0u64)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn peer_max_tx(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, peer_ip: u32) -> u64 {
+    std.sync.Shared.with_mutex(store, { d =>
+        match d.find_peer_index(peer_ip) {
+            .Some(i) => d.peers[i].config.max_tx_bytes,
+            .None => DEFAULT_MAX_TX_BYTES,
+        }
+    })
+}
+
+fn supersede_outbound_conn(
+    mut conns: Vec<BgpConn>,
+    mut poller: std.sys.Poller,
+    peer_ip: u32,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let next: Vec<BgpConn> = std.Vec.new_linear<BgpConn>()
+    while !std.Vec.is_empty_linear<BgpConn>(conns) {
+        let c: BgpConn = std.Vec.pop_linear<BgpConn>(mut conns) catch {
+            std.NotFound => break,
+        }
+        if c.peer_ip == peer_ip && !c.is_inbound && !c.superseded {
+            c.superseded = true
+            c.closing_after_flush = true
+            if !c.connecting {
+                enqueue_bgp_msgs(mut c, [cease_collision_notif()])
+                let _ = flush_conn_tx(mut c, now_ms)
+            }
+            let _ = try std.sys.Poll.deregister_fd(mut poller, c.fd.borrow())
+            close_bgp_conn(move c)
+        } else {
+            std.Vec.push_linear<BgpConn>(mut next, move c)
+        }
+    }
+    drain_bgp_conns(move conns)
+    conns = move next
 }
 
 fn apply_rtr_actions(mut d: DaemonState, server_idx: u64, now_ms: u64, actions: Vec<RtrAction>) -> (Vec<Vec<u8>>, Option<str>) {
@@ -2463,9 +2683,10 @@ pub fn run_bmp_worker(
     }
 }
 
-/// Event-driven `std.sys.Poll` BGP-4 reactor supporting unlimited simultaneous peer sessions,
-/// non-blocking buffered `send_from` TX queues, strict remote-IP peer matching,
-/// live timers, plus background RPKI/RTR and BMP workers.
+/// Event-driven `std.sys.Poll` BGP-4 reactor supporting unlimited dual-stack IPv4/IPv6 peer
+/// sessions, non-blocking buffered `send_from` TX queues with slow-peer overflow protection,
+/// strict remote-IP peer matching, RFC 4271 §6.8 collision resolution, live timers,
+/// plus background RPKI/RTR and BMP workers.
 /// Takes ownership of `store` and releases it on exit; caller owns and closes `listener`.
 pub fn run_bgp_engine(
     move store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
@@ -2523,57 +2744,108 @@ pub fn run_bgp_engine(
                         }
                         match acc_res {
                             .Ok(fd) => {
-                                let .Some(remote_ip) = remote_peer_ipv4(fd) else {
+                                let .Some(remote_addr) = remote_peer_addr(fd) else {
                                     std.sys.Net.close_quiet(move fd)
                                     continue
                                 }
-                                let init_opt: Option<Vec<BgpMessage>> = std.sync.Shared.with_mutex(store, { mut d =>
-                                    d.accept_incoming_peer(remote_ip, now_ms)
+                                let decision: IncomingPeerDecision = std.sync.Shared.with_mutex(store, { mut d =>
+                                    d.accept_incoming_addr(remote_addr, now_ms)
                                 })
-                                let .Some(init_msgs) = init_opt else {
-                                    std.sys.Net.close_quiet(move fd)
-                                    continue
+                                match decision {
+                                    .Reject => {
+                                        std.sys.Net.close_quiet(move fd)
+                                        continue
+                                    },
+                                    .RejectCease7 => {
+                                        send_cease7_and_close(move fd)
+                                        continue
+                                    },
+                                    .Accepted { peer_key, init_msgs } => {
+                                        let tok: u64 = next_token
+                                        next_token += 1u64
+                                        let mtx: u64 = peer_max_tx(store, peer_key)
+                                        let conn: BgpConn = BgpConn {
+                                            token: tok,
+                                            fd,
+                                            peer_ip: peer_key,
+                                            connecting: false,
+                                            rx: std.bytes.Bytes.with_capacity(BGP_MAX_MSG_LEN),
+                                            tx: std.bytes.Bytes.with_capacity(1024u64),
+                                            tx_off: 0u64,
+                                            enc_opts: WireOpts {},
+                                            dec_opts: WireOpts {},
+                                            last_recv_ms: now_ms,
+                                            last_send_ms: now_ms,
+                                            watched: std.sys.Interest.of(.Readable),
+                                            closing_after_flush: false,
+                                            is_inbound: true,
+                                            max_tx_bytes: mtx,
+                                        }
+                                        enqueue_bgp_msgs(mut conn, init_msgs)
+                                        let tx_ok: bool = flush_conn_tx(mut conn, now_ms) is .Ok(_)
+                                        if !tx_ok {
+                                            close_bgp_conn(move conn)
+                                            std.sync.Shared.with_mutex(store, { mut d =>
+                                                d.on_peer_disconnected(peer_key, now_ms)
+                                            })
+                                            continue
+                                        }
+                                        let interest: std.sys.Interest = if conn.tx_off < conn.tx.len() {
+                                            std.sys.Interest.of(.Readable).with(.Writable)
+                                        } else {
+                                            std.sys.Interest.of(.Readable)
+                                        }
+                                        conn.watched = interest
+                                        if (try std.sys.Poll.register_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: tok }, interest)) is .Err(_) {
+                                            close_bgp_conn(move conn)
+                                            std.sync.Shared.with_mutex(store, { mut d =>
+                                                d.on_peer_disconnected(peer_key, now_ms)
+                                            })
+                                            continue
+                                        }
+                                        std.Vec.push_linear<BgpConn>(mut conns, move conn)
+                                    },
+                                    .CollisionCandidate { peer_key, init_msgs, cand_fsm } => {
+                                        let tok: u64 = next_token
+                                        next_token += 1u64
+                                        let mtx: u64 = peer_max_tx(store, peer_key)
+                                        let conn: BgpConn = BgpConn {
+                                            token: tok,
+                                            fd,
+                                            peer_ip: peer_key,
+                                            connecting: false,
+                                            rx: std.bytes.Bytes.with_capacity(BGP_MAX_MSG_LEN),
+                                            tx: std.bytes.Bytes.with_capacity(1024u64),
+                                            tx_off: 0u64,
+                                            enc_opts: WireOpts {},
+                                            dec_opts: WireOpts {},
+                                            last_recv_ms: now_ms,
+                                            last_send_ms: now_ms,
+                                            watched: std.sys.Interest.of(.Readable),
+                                            closing_after_flush: false,
+                                            is_inbound: true,
+                                            collision_candidate: true,
+                                            cand_fsm: .Some(cand_fsm),
+                                            max_tx_bytes: mtx,
+                                        }
+                                        enqueue_bgp_msgs(mut conn, init_msgs)
+                                        if flush_conn_tx(mut conn, now_ms) is .Err(_) {
+                                            close_bgp_conn(move conn)
+                                            continue
+                                        }
+                                        let interest: std.sys.Interest = if conn.tx_off < conn.tx.len() {
+                                            std.sys.Interest.of(.Readable).with(.Writable)
+                                        } else {
+                                            std.sys.Interest.of(.Readable)
+                                        }
+                                        conn.watched = interest
+                                        if (try std.sys.Poll.register_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: tok }, interest)) is .Err(_) {
+                                            close_bgp_conn(move conn)
+                                            continue
+                                        }
+                                        std.Vec.push_linear<BgpConn>(mut conns, move conn)
+                                    },
                                 }
-                                let tok: u64 = next_token
-                                next_token += 1u64
-                                let conn: BgpConn = BgpConn {
-                                    token: tok,
-                                    fd,
-                                    peer_ip: remote_ip,
-                                    connecting: false,
-                                    rx: std.bytes.Bytes.with_capacity(BGP_MAX_MSG_LEN),
-                                    tx: std.bytes.Bytes.with_capacity(1024u64),
-                                    tx_off: 0u64,
-                                    enc_opts: WireOpts {},
-                                    dec_opts: WireOpts {},
-                                    last_recv_ms: now_ms,
-                                    last_send_ms: now_ms,
-                                    watched: std.sys.Interest.of(.Readable),
-                                    closing_after_flush: false,
-                                }
-                                enqueue_bgp_msgs(mut conn, init_msgs)
-                                let tx_ok: bool = (flush_conn_tx(mut conn, now_ms)) is .Ok(_)
-                                if !tx_ok {
-                                    close_bgp_conn(move conn)
-                                    std.sync.Shared.with_mutex(store, { mut d =>
-                                        d.on_peer_disconnected(remote_ip, now_ms)
-                                    })
-                                    continue
-                                }
-                                let interest: std.sys.Interest = if conn.tx_off < conn.tx.len() {
-                                    std.sys.Interest.of(.Readable).with(.Writable)
-                                } else {
-                                    std.sys.Interest.of(.Readable)
-                                }
-                                conn.watched = interest
-                                if (try std.sys.Poll.register_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: tok }, interest)) is .Err(_) {
-                                    close_bgp_conn(move conn)
-                                    std.sync.Shared.with_mutex(store, { mut d =>
-                                        d.on_peer_disconnected(remote_ip, now_ms)
-                                    })
-                                    continue
-                                }
-                                std.Vec.push_linear<BgpConn>(mut conns, move conn)
                             },
                             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
                             .Err(_) => break,
@@ -2603,7 +2875,7 @@ pub fn run_bgp_engine(
                                 d.on_peer_connected(pip, now_ms)
                             })
                             enqueue_bgp_msgs(mut conn, init_msgs)
-                            if (flush_conn_tx(mut conn, now_ms)) is .Err(_) {
+                            if flush_conn_tx(mut conn, now_ms) is .Err(_) {
                                 drop_conn = true
                             }
                         },
@@ -2614,9 +2886,12 @@ pub fn run_bgp_engine(
                     }
                 } else {
                     if ev.writable && conn.tx_off < conn.tx.len() {
-                        match (flush_conn_tx(mut conn, now_ms)) {
+                        match flush_conn_tx(mut conn, now_ms) {
                             .Ok(drained) => {
                                 if drained && conn.closing_after_flush {
+                                    drop_conn = true
+                                } else if !drained && check_tx_overflow(conn) {
+                                    mark_tx_overflow(store, conn.peer_ip)
                                     drop_conn = true
                                 }
                             },
@@ -2641,6 +2916,62 @@ pub fn run_bgp_engine(
                                         match decoded {
                                             .Ok((msg, consumed)) => {
                                                 conn.rx.consume(consumed)
+                                                if conn.collision_candidate {
+                                                    if msg is .Open(open) {
+                                                        let local_id: u32 = std.sync.Shared.with_mutex(store, { d => d.local.router_id })
+                                                        if resolve_bgp_collision(local_id, open.bgp_id) {
+                                                            // Outbound wins: reject this inbound candidate with Cease/7.
+                                                            enqueue_bgp_msgs(mut conn, [cease_collision_notif()])
+                                                            let _ = flush_conn_tx(mut conn, now_ms)
+                                                            drop_conn = true
+                                                            break
+                                                        }
+                                                        // Inbound wins: promote candidate FSM and supersede outbound socket.
+                                                        let promoted_fsm_opt: Option<PeerFsm> = std.mem.replace<Option<PeerFsm>>(mut conn.cand_fsm, .None)
+                                                        if promoted_fsm_opt is .Some(pfsm) {
+                                                            supersede_outbound_conn(mut conns, mut poller, pip, now_ms)
+                                                            let (replies, eopts, dopts, still_conn): (Vec<BgpMessage>, WireOpts, WireOpts, bool) = std.sync.Shared.with_mutex(store, { mut d =>
+                                                                if d.find_peer_index(pip) is .Some(pi) {
+                                                                    d.peers[pi].fsm = pfsm
+                                                                    d.peers[pi].connected = true
+                                                                    d.peers[pi].dialing = false
+                                                                    d.peers[pi].adj_rib_out_v4.clear()
+                                                                    d.peers[pi].adj_rib_out_v6.clear()
+                                                                }
+                                                                let outs: Vec<BgpMessage> = d.on_peer_message(pip, .Open(open.clone()), now_ms)
+                                                                let (queued, eo): (Vec<BgpMessage>, WireOpts) = d.drain_peer_outbox_opts(pip)
+                                                                for q in move queued {
+                                                                    outs.push(move q)
+                                                                }
+                                                                let (sc, dop): (bool, WireOpts) = match d.find_peer_index(pip) {
+                                                                    .Some(pi) => (d.peers[pi].connected, d.peers[pi].fsm.decode_opts()),
+                                                                    .None => (false, WireOpts {}),
+                                                                }
+                                                                (outs, eo, dop, sc)
+                                                            })
+                                                            conn.collision_candidate = false
+                                                            conn.enc_opts = eopts
+                                                            conn.dec_opts = dopts
+                                                            enqueue_bgp_msgs(mut conn, replies)
+                                                            match flush_conn_tx(mut conn, now_ms) {
+                                                                .Ok(drained) => {
+                                                                    if !still_conn {
+                                                                        conn.closing_after_flush = true
+                                                                        if drained { drop_conn = true }
+                                                                        break
+                                                                    }
+                                                                },
+                                                                .Err(_) => {
+                                                                    drop_conn = true
+                                                                    break
+                                                                },
+                                                            }
+                                                            continue
+                                                        }
+                                                    }
+                                                    drop_conn = true
+                                                    break
+                                                }
                                                 let (replies, eopts, dopts, still_conn): (Vec<BgpMessage>, WireOpts, WireOpts, bool) = std.sync.Shared.with_mutex(store, { mut d =>
                                                     let outs: Vec<BgpMessage> = d.on_peer_message(pip, move msg, now_ms)
                                                     let (queued, eo): (Vec<BgpMessage>, WireOpts) = d.drain_peer_outbox_opts(pip)
@@ -2656,13 +2987,17 @@ pub fn run_bgp_engine(
                                                 conn.enc_opts = eopts
                                                 conn.dec_opts = dopts
                                                 enqueue_bgp_msgs(mut conn, replies)
-                                                match (flush_conn_tx(mut conn, now_ms)) {
+                                                match flush_conn_tx(mut conn, now_ms) {
                                                     .Ok(drained) => {
                                                         if !still_conn {
                                                             conn.closing_after_flush = true
                                                             if drained {
                                                                 drop_conn = true
                                                             }
+                                                            break
+                                                        } else if !drained && check_tx_overflow(conn) {
+                                                            mark_tx_overflow(store, pip)
+                                                            drop_conn = true
                                                             break
                                                         }
                                                     },
@@ -2674,6 +3009,10 @@ pub fn run_bgp_engine(
                                             },
                                             .Err(.Incomplete) => break,
                                             .Err(err) => {
+                                                if conn.collision_candidate {
+                                                    drop_conn = true
+                                                    break
+                                                }
                                                 let (replies, eopts): (Vec<BgpMessage>, WireOpts) = std.sync.Shared.with_mutex(store, { mut d =>
                                                     let outs: Vec<BgpMessage> = d.on_peer_decode_error(pip, move err, now_ms)
                                                     let eo: WireOpts = match d.find_peer_index(pip) {
@@ -2719,7 +3058,7 @@ pub fn run_bgp_engine(
                     std.NotFound => break,
                 }
                 let drop_conn: bool = false
-                if !conn.connecting {
+                if !conn.connecting && !conn.collision_candidate {
                     let pip: u32 = conn.peer_ip
                     let (queued, eopts, still_conn): (Vec<BgpMessage>, WireOpts, bool) = std.sync.Shared.with_mutex(store, { mut d =>
                         let (q, eo): (Vec<BgpMessage>, WireOpts) = d.drain_peer_outbox_opts(pip)
@@ -2751,9 +3090,12 @@ pub fn run_bgp_engine(
                         }
                     }
                     if conn.tx_off < conn.tx.len() {
-                        match (flush_conn_tx(mut conn, now_ms)) {
+                        match flush_conn_tx(mut conn, now_ms) {
                             .Ok(drained) => {
                                 if drained && conn.closing_after_flush {
+                                    drop_conn = true
+                                } else if !drained && check_tx_overflow(conn) {
+                                    mark_tx_overflow(store, pip)
                                     drop_conn = true
                                 }
                             },
@@ -2773,22 +3115,22 @@ pub fn run_bgp_engine(
             drain_bgp_conns(move conns)
             conns = move next_conns
 
-            // 3. Sweep expired Graceful Restart timers & initiate non-blocking outbound dials.
+            // 3. Sweep expired Graceful Restart timers & initiate non-blocking outbound dials (IPv4/IPv6).
             std.sync.Shared.with_mutex(store, { mut d =>
                 d.sweep_expired_gr(now_ms)
             })
             loop {
-                let cand: Option<(u32, u16)> = std.sync.Shared.with_mutex(store, { mut d =>
-                    d.take_dial_candidate(now_ms)
+                let cand: Option<(u32, std.sys.SocketAddr)> = std.sync.Shared.with_mutex(store, { mut d =>
+                    d.take_dial_candidate_addr(now_ms)
                 })
-                let .Some((peer_ip, peer_port)) = cand else {
+                let .Some((peer_ip, addr)) = cand else {
                     break
                 }
-                let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(peer_ip), peer_port)
                 match (try std.sys.Net.connect_start(addr)) {
                     .Ok(.Connected { fd }) => {
                         let tok: u64 = next_token
                         next_token += 1u64
+                        let mtx: u64 = peer_max_tx(store, peer_ip)
                         let init_msgs: Vec<BgpMessage> = std.sync.Shared.with_mutex(store, { mut d =>
                             d.on_peer_connected(peer_ip, now_ms)
                         })
@@ -2806,9 +3148,10 @@ pub fn run_bgp_engine(
                             last_send_ms: now_ms,
                             watched: std.sys.Interest.of(.Readable),
                             closing_after_flush: false,
+                            max_tx_bytes: mtx,
                         }
                         enqueue_bgp_msgs(mut conn, init_msgs)
-                        let tx_ok: bool = (flush_conn_tx(mut conn, now_ms)) is .Ok(_)
+                        let tx_ok: bool = flush_conn_tx(mut conn, now_ms) is .Ok(_)
                         if !tx_ok {
                             close_bgp_conn(move conn)
                             std.sync.Shared.with_mutex(store, { mut d =>
@@ -2834,6 +3177,7 @@ pub fn run_bgp_engine(
                     .Ok(.InProgress { fd }) => {
                         let tok: u64 = next_token
                         next_token += 1u64
+                        let mtx: u64 = peer_max_tx(store, peer_ip)
                         let interest: std.sys.Interest = std.sys.Interest.of(.Writable)
                         if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: tok }, interest)) is .Err(_) {
                             std.sys.Net.close_quiet(move fd)
@@ -2856,6 +3200,7 @@ pub fn run_bgp_engine(
                             last_send_ms: now_ms,
                             watched: interest,
                             closing_after_flush: false,
+                            max_tx_bytes: mtx,
                         }
                         std.Vec.push_linear<BgpConn>(mut conns, move conn)
                     },

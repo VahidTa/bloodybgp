@@ -65,6 +65,9 @@ pub const ERR_HOLD_TIMER: u8 = 4u8
 pub const ERR_FSM: u8 = 5u8
 pub const ERR_CEASE: u8 = 6u8
 pub const CEASE_SUB_MAX_PREFIXES: u8 = 1u8
+pub const CEASE_SUB_ADMIN_SHUTDOWN: u8 = 2u8
+pub const CEASE_SUB_ADMIN_RESET: u8 = 4u8
+pub const CEASE_SUB_CONNECTION_COLLISION: u8 = 7u8
 
 // NOTIFICATION OPEN error subcodes
 pub const OPEN_SUB_UNSUPPORTED_VERSION: u8 = 1u8
@@ -194,6 +197,64 @@ pub fn Ipv6Addr.to_bytes(ip: Ipv6Addr) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
     ip.push_bytes(mut b)
     std.bytes.Bytes.into_vec(move b)
+}
+
+/// Convert a 128-bit [[Ipv6Addr]] to big-endian octets `[u8; 16]`.
+pub fn v6_to_octets(ip: Ipv6Addr) -> [u8; 16] {
+    [
+        ((ip.hi >> 56u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 48u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 40u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 32u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 24u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 16u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 8u64) & 0xFFu64).to_u8(),
+        (ip.hi & 0xFFu64).to_u8(),
+        ((ip.lo >> 56u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 48u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 40u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 32u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 24u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 16u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 8u64) & 0xFFu64).to_u8(),
+        (ip.lo & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Convert big-endian octets `[u8; 16]` into an [[Ipv6Addr]].
+pub fn octets_to_v6(b: [u8; 16]) -> Ipv6Addr {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0u64..8u64 {
+        hi = (hi << 8u64) | b[i].to_u64()
+        lo = (lo << 8u64) | b[i + 8u64].to_u64()
+    }
+    Ipv6Addr { hi, lo }
+}
+
+/// Deterministic non-zero 32-bit internal peer key for an IPv6 neighbor address.
+pub fn v6_peer_key(ip: Ipv6Addr) -> u32 {
+    let h: u64 = ip.hi ^ ip.lo
+    let folded: u32 = ((h >> 32u64) ^ (h & 0xFFFF_FFFFu64)).to_u32() | 0x8000_0000u32
+    if folded == 0u32 { 0x8000_0001u32 } else { folded }
+}
+
+/// Parse an IPv4 or IPv6 literal address and port into a `std.sys.SocketAddr`.
+pub fn parse_ip_socket_addr(addr_s: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    if addr_s.contains(":") {
+        let v6: Ipv6Addr = parse_ipv6(addr_s)?
+        std.sys.SocketAddr.V6 {
+            ip: std.sys.Ipv6Addr.from_octets(v6_to_octets(v6)),
+            port,
+            scope_id: 0u32,
+        }
+    } else {
+        let v4: u32 = parse_ipv4(addr_s)?
+        std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.from_bits(v4),
+            port,
+        }
+    }
 }
 
 fn parse_hex_group(s: str) -> u16 fails { std.Malformed } {

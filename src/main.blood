@@ -103,16 +103,25 @@ pub fn main() -> u8 {
         let local_as: u32 = env_u32("BLOODYBGP_AS", def_as)
         let router_id: u32 = env_ipv4("BLOODYBGP_ROUTER_ID", def_rid)
         let listen_addr: str = std.sys.Env.var("BLOODYBGP_LISTEN") ?? def_listen
-        let listen_ip: u32 = try {
-            parse_ipv4(listen_addr)?
+        let bgp_port: u16 = env_u16("BLOODYBGP_PORT", def_bgp_port)
+        let http_port: u16 = env_u16("BLOODYBGP_HTTP_PORT", def_http_port)
+
+        let bgp_bind: std.sys.SocketAddr = try {
+            parse_ip_socket_addr(listen_addr, bgp_port)?
         } catch {
             std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("bloodybgp: invalid listen address: $listen_addr")
                 return 1u8
             },
         }
-        let bgp_port: u16 = env_u16("BLOODYBGP_PORT", def_bgp_port)
-        let http_port: u16 = env_u16("BLOODYBGP_HTTP_PORT", def_http_port)
+        let http_bind: std.sys.SocketAddr = try {
+            parse_ip_socket_addr(listen_addr, http_port)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodybgp: invalid listen address: $listen_addr")
+                return 1u8
+            },
+        }
 
         let cfg: LocalConfig = LocalConfig {
             local_as,
@@ -135,7 +144,6 @@ pub fn main() -> u8 {
         let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move initial_state)
 
         let bind_opts: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: true }
-        let bgp_bind: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(listen_ip), bgp_port)
         let listener_res: Result<std.os.Fd, std.sys.IoError> = try {
             std.sys.Net.listen(bgp_bind, bind_opts)?
         }
@@ -150,7 +158,6 @@ pub fn main() -> u8 {
         defer release_daemon_store(move store)
         defer std.sys.Net.close_quiet(move listener)
 
-        let http_bind: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(listen_ip), http_port)
         let http_listener_res: Result<std.os.Fd, std.sys.IoError> = try {
             std.sys.Net.listen(http_bind, bind_opts)?
         }
@@ -163,6 +170,14 @@ pub fn main() -> u8 {
         }
         defer std.sys.Net.close_quiet(move http_listener)
 
+        let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        }
+        let sig_watcher_opt: Option<std.sys.SignalWatcher> = match sig_res {
+            .Ok(w) => .Some(move w),
+            .Err(_) => .None,
+        }
+
         std.sys.Stdio.eprintln("bloodybgp AS$local_as (router-id ${format_ipv4(router_id)})")
         std.sys.Stdio.eprintln("  BGP-4 TCP:   $listen_addr:$bgp_port")
         std.sys.Stdio.eprintln("  Control API: http://$listen_addr:$http_port")
@@ -174,21 +189,45 @@ pub fn main() -> u8 {
                 run_bgp_engine(store.share(), listener, 10i64)
             }
             provide { ApiApp(move api_store) } {
-                let served: u8 = try {
-                    http.serve_on(http_listener, http.ServeOptions {}, { _ => http.TickAction.Continue })?
-                    0u8
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("bloodybgp: HTTP server error")
-                        1u8
+                let served: u8 = match move sig_watcher_opt {
+                    .Some(sw) => {
+                        let res: u8 = try {
+                            http.serve_on_signals(http_listener, sw, http.ServeOptions {}, { _ => http.TickAction.Continue })?
+                            0u8
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Stdio.eprintln("bloodybgp: HTTP server error")
+                                1u8
+                            },
+                            err => {
+                                std.sys.Stdio.eprintln("bloodybgp: route error: ${std.text.show(err)}")
+                                1u8
+                            },
+                        }
+                        let _ = try std.sys.Signals.close(move sw)
+                        res
                     },
-                    err => {
-                        std.sys.Stdio.eprintln("bloodybgp: route error: ${std.text.show(err)}")
-                        1u8
+                    .None => try {
+                        http.serve_on(http_listener, http.ServeOptions {}, { _ => http.TickAction.Continue })?
+                        0u8
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("bloodybgp: HTTP server error")
+                            1u8
+                        },
+                        err => {
+                            std.sys.Stdio.eprintln("bloodybgp: route error: ${std.text.show(err)}")
+                            1u8
+                        },
                     },
                 }
                 exit_code = served
             }
+            let shut_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            std.sync.Shared.with_mutex(store, { mut d =>
+                d.begin_graceful_shutdown(shut_ms)
+            })
+            let _ = try std.tasks.sleep(std.time.millis(150i64))
             std.tasks.Task.cancel(move bgp_task)
         }
         exit_code

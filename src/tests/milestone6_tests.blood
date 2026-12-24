@@ -1,0 +1,290 @@
+/// Milestone 6 tests: RFC 4271 §6.8 collision resolution, slow-peer TX backpressure cap,
+/// dual-stack IPv6 TCP neighbor peering, and graceful shutdown (`Cease/2` + BMP `Termination`).
+namespace bloodybgp
+
+test "RFC 4271 collision tie-breaker and accept_incoming_addr decisions" {
+    let lo_id: u32 = parse_ipv4("1.1.1.1")?
+    let hi_id: u32 = parse_ipv4("2.2.2.2")?
+    assert resolve_bgp_collision(hi_id, lo_id)
+    assert !resolve_bgp_collision(lo_id, hi_id)
+    assert !resolve_bgp_collision(lo_id, lo_id)
+
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let peer_ip: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig {
+        peer_ip,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: false,
+        description: "coll-peer",
+    })
+
+    // First inbound attach succeeds normally.
+    assert d.accept_incoming_addr(.V4(peer_ip), 10u64) is .Accepted { .. }
+
+    // While in OpenSent (not Established), second inbound becomes a CollisionCandidate.
+    assert d.accept_incoming_addr(.V4(peer_ip), 11u64) is .CollisionCandidate { .. }
+
+    // Once Established, another inbound gets RejectCease7.
+    let _ = d.on_peer_message(peer_ip, .Open(OpenMessage.new(65002u32, 90u16, parse_ipv4("2.2.2.2")?)), 12u64)
+    let _ = d.on_peer_message(peer_ip, .Keepalive, 13u64)
+    assert d.accept_incoming_addr(.V4(peer_ip), 14u64) is .RejectCease7
+}
+
+test "slow-peer TX buffer overflow cap detection" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..1200u64 {
+        tx.push_byte(0x41u8)
+    }
+    let conn: BgpConn = BgpConn {
+        token: 1u64,
+        fd: std.os.from_raw(-1),
+        peer_ip: parse_ipv4("10.0.0.2")?,
+        connecting: false,
+        rx: std.bytes.Bytes.new(),
+        tx,
+        tx_off: 0u64,
+        enc_opts: WireOpts {},
+        dec_opts: WireOpts {},
+        last_recv_ms: 0u64,
+        last_send_ms: 0u64,
+        watched: std.sys.Interest.of(.Readable),
+        closing_after_flush: false,
+        max_tx_bytes: 1024u64,
+    }
+    assert check_tx_overflow(conn)
+    conn.tx_off = 300u64
+    assert !check_tx_overflow(conn)
+    let BgpConn { fd, .. } = move conn
+    let _ = std.os.into_raw(move fd)
+}
+
+test "graceful shutdown queues Cease/2 NOTIFICATION and BMP Termination" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let peer_ip: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig {
+        peer_ip,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: true,
+        description: "shut-peer",
+    })
+    assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port: 11019u16 }) is .Ok(_)
+    let _ = d.on_peer_connected(peer_ip, 10u64)
+    let _ = d.on_peer_message(peer_ip, .Open(OpenMessage.new(65002u32, 90u16, peer_ip)), 11u64)
+    let _ = d.on_peer_message(peer_ip, .Keepalive, 12u64)
+    let _ = d.drain_peer_outbox(peer_ip)
+
+    d.begin_graceful_shutdown(100u64)
+
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(peer_ip)
+    let saw_cease2: bool = false
+    for m in out {
+        if m is .Notification(n) {
+            if n.code == ERR_CEASE && n.subcode == CEASE_SUB_ADMIN_SHUTDOWN {
+                saw_cease2 = true
+            }
+        }
+    }
+    assert saw_cease2
+
+    let saw_term: bool = false
+    for frame in d.bmp_collectors[0u64].outbox {
+        if decode_bmp_header(frame.view_of()) is .Ok((_, _, t)) && t == BMP_TYPE_TERMINATION {
+            saw_term = true
+        }
+    }
+    assert saw_term
+}
+
+test "live simultaneous-connect collision resolves cleanly and exchanges routes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let la: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move la)
+        let lb: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lb)
+        let pa: u16 = std.sys.Net.local_port(la)?
+        let pb: u16 = std.sys.Net.local_port(lb)?
+        let loop_ip: u32 = parse_ipv4("127.0.0.1")?
+
+        let da: DaemonState = DaemonState.new(LocalConfig {
+            local_as: 65001u32,
+            router_id: parse_ipv4("1.1.1.1")?,
+            listen_addr: "127.0.0.1",
+            bgp_port: pa,
+            http_port: 0u16,
+        })
+        let db: DaemonState = DaemonState.new(LocalConfig {
+            local_as: 65002u32,
+            router_id: parse_ipv4("2.2.2.2")?,
+            listen_addr: "127.0.0.1",
+            bgp_port: pb,
+            http_port: 0u16,
+        })
+        // Both sides actively dial each other at startup (collision window).
+        assert da.add_peer_with_retry(PeerConfig {
+            peer_ip: loop_ip,
+            peer_port: pb,
+            remote_as: 65002u32,
+            hold_time: 30u16,
+            passive: false,
+            description: "b",
+        }, 50u64)
+        assert db.add_peer_with_retry(PeerConfig {
+            peer_ip: loop_ip,
+            peer_port: pa,
+            remote_as: 65001u32,
+            hold_time: 30u16,
+            passive: false,
+            description: "a",
+        }, 50u64)
+
+        let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+        da.inject_route(Path {
+            prefix: pfx,
+            peer_ip: parse_ipv4("1.1.1.1")?,
+            peer_bgp_id: parse_ipv4("1.1.1.1")?,
+            is_ibgp: true,
+            origin: .Igp,
+            as_path: [],
+            next_hop: parse_ipv4("1.1.1.1")?,
+            med: .None,
+            local_pref: 100u32,
+            communities: [],
+            received_at_ms: 0u64,
+        })
+
+        let store_a: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move da)
+        defer release_daemon_store(move store_a)
+        let store_b: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move db)
+        defer release_daemon_store(move store_b)
+
+        let converged: bool = false
+        scope {
+            let ea = fork { run_bgp_engine(store_a.share(), la, 5i64) }
+            let eb = fork { run_bgp_engine(store_b.share(), lb, 5i64) }
+            defer std.tasks.Task.cancel(move ea)
+            defer std.tasks.Task.cancel(move eb)
+
+            for _ in 0u64..400u64 {
+                let a_est: u64 = std.sync.Shared.with_mutex(store_a, { d => d.status().established_count })
+                let b_est: u64 = std.sync.Shared.with_mutex(store_b, { d => d.status().established_count })
+                let b_has: bool = std.sync.Shared.with_mutex(store_b, { d => d.rib.best_path(pfx) is .Some(_) })
+                if a_est == 1u64 && b_est == 1u64 && b_has {
+                    converged = true
+                    break
+                }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+        }
+        assert converged
+    }
+}
+
+test "live IPv6 TCP neighbor peering over [::1] exchanges IPv6 unicast routes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let bind_v6: std.sys.SocketAddr = std.sys.SocketAddr.V6 {
+            ip: std.sys.Ipv6Addr.LOCALHOST,
+            port: 0u16,
+            scope_id: 0u32,
+        }
+        let la: std.os.Fd = std.sys.Net.listen(bind_v6, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move la)
+        let lb: std.os.Fd = std.sys.Net.listen(bind_v6, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lb)
+        let pa: u16 = std.sys.Net.local_port(la)?
+        let pb: u16 = std.sys.Net.local_port(lb)?
+        let v6_loop: Ipv6Addr = parse_ipv6("::1")?
+        let v6_key: u32 = v6_peer_key(v6_loop)
+
+        let da: DaemonState = DaemonState.new(LocalConfig {
+            local_as: 65001u32,
+            router_id: parse_ipv4("1.1.1.1")?,
+            listen_addr: "::1",
+            bgp_port: pa,
+            http_port: 0u16,
+        })
+        let db: DaemonState = DaemonState.new(LocalConfig {
+            local_as: 65002u32,
+            router_id: parse_ipv4("2.2.2.2")?,
+            listen_addr: "::1",
+            bgp_port: pb,
+            http_port: 0u16,
+        })
+        assert da.add_peer_with_retry(PeerConfig {
+            peer_ip: v6_key,
+            peer_port: pb,
+            remote_as: 65002u32,
+            hold_time: 30u16,
+            passive: false,
+            description: "v6-b",
+            peer_ip_v6: .Some(v6_loop),
+        }, 50u64)
+        assert db.add_peer(PeerConfig {
+            peer_ip: v6_key,
+            peer_port: pa,
+            remote_as: 65001u32,
+            hold_time: 30u16,
+            passive: true,
+            description: "v6-a",
+            peer_ip_v6: .Some(v6_loop),
+        })
+
+        let pfx6: Ipv6Prefix = parse_ipv6_prefix("2001:db8:cafe::/48")?
+        da.inject_v6_route(Ipv6Path {
+            prefix: pfx6,
+            peer_ip: parse_ipv4("1.1.1.1")?,
+            peer_bgp_id: parse_ipv4("1.1.1.1")?,
+            is_ibgp: true,
+            origin: .Igp,
+            as_path: [],
+            next_hop: parse_ipv6("2001:db8::1")?,
+            med: .None,
+            local_pref: 100u32,
+            communities: [],
+            received_at_ms: 0u64,
+        })
+
+        let store_a: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move da)
+        defer release_daemon_store(move store_a)
+        let store_b: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move db)
+        defer release_daemon_store(move store_b)
+
+        let ok: bool = false
+        scope {
+            let ea = fork { run_bgp_engine(store_a.share(), la, 5i64) }
+            let eb = fork { run_bgp_engine(store_b.share(), lb, 5i64) }
+            defer std.tasks.Task.cancel(move ea)
+            defer std.tasks.Task.cancel(move eb)
+
+            for _ in 0u64..400u64 {
+                let b_has: bool = std.sync.Shared.with_mutex(store_b, { d => d.rib.best_v6_path(pfx6) is .Some(_) })
+                if b_has {
+                    ok = true
+                    break
+                }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+        }
+        assert ok
+    }
+}
+
+test "HTTP API supports IPv6 neighbor CRUD using URL-encoded address" {
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "1.1.1.1")?)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
+        let add: http.Response = http.call(
+            http.Method.Post,
+            "/peers",
+            "Content-Type: application/json\r\n",
+            r#"{"peer_ip":"::1","remote_as":65002,"max_tx_bytes":8192}"#,
+        )
+        assert add.status == 201u16
+        let ps: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(http.call(http.Method.Get, "/peers/%3A%3A1").body.as_bytes())?)?
+        assert ps.peer_ip == "::1"
+        assert ps.max_tx_bytes == 8192u64
+        assert http.call(http.Method.Delete, "/peers/%3A%3A1").status == 204u16
+    }
+}

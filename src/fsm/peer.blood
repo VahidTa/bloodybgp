@@ -33,6 +33,9 @@ pub struct LocalConfig {
     pub http_port: u16,
 }
 
+/// Default per-peer outbound TX buffer limit (16 MiB) before resetting a stalled peer.
+pub const DEFAULT_MAX_TX_BYTES: u64 = 16_777_216u64
+
 /// Configured BGP peer definition.
 @derive(Eq, Show)
 pub struct PeerConfig {
@@ -54,6 +57,38 @@ pub struct PeerConfig {
     pub add_path_max_paths: u8 = 4u8,
     pub max_prefixes: u64 = 0u64,
     pub admin_down: bool = false,
+    pub peer_ip_v6: Option<Ipv6Addr> = .None,
+    pub max_tx_bytes: u64 = DEFAULT_MAX_TX_BYTES,
+}
+
+/// Canonical string form of the peer's transport IP address (IPv4 or IPv6).
+pub fn PeerConfig.addr_str(c: PeerConfig) -> str {
+    match c.peer_ip_v6 {
+        .Some(v6) => format_ipv6(v6),
+        .None => format_ipv4(c.peer_ip),
+    }
+}
+
+/// Transport `SocketAddr` for dialing this peer over IPv4 or IPv6 TCP.
+pub fn PeerConfig.socket_addr(c: PeerConfig) -> std.sys.SocketAddr {
+    match c.peer_ip_v6 {
+        .Some(v6) => std.sys.SocketAddr.V6 {
+            ip: std.sys.Ipv6Addr.from_octets(v6_to_octets(v6)),
+            port: c.peer_port,
+            scope_id: 0u32,
+        },
+        .None => std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.from_bits(c.peer_ip),
+            port: c.peer_port,
+        },
+    }
+}
+
+/// RFC 4271 §6.8 connection collision tie-breaker:
+/// returns `true` if the locally initiated (outbound) connection wins (`local_bgp_id > remote_bgp_id`),
+/// or `false` if the remotely initiated (inbound) connection wins.
+pub fn resolve_bgp_collision(local_bgp_id: u32, remote_bgp_id: u32) -> bool {
+    local_bgp_id > remote_bgp_id
 }
 
 /// Input event driving [[PeerFsm.step]].
