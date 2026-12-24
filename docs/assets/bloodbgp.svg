@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 140" role="img" aria-label="BloodBGP">
+  <title>BloodBGP</title>
+  <filter id="ink" x="-5%" y="-10%" width="110%" height="120%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.012 0.018" numOctaves="2" seed="7" result="n"/>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="2.2" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <g filter="url(#ink)">
+    <!-- Droplet emblem with internal BGP routing nodes -->
+    <path d="M58 14 C58 14 102 64 102 90 C102 114.3 82.3 132 58 132 C33.7 132 14 114.3 14 90 C14 64 58 14 58 14 Z" fill="#dc1f3a"/>
+    <g stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" opacity="0.92">
+      <line x1="58" y1="62" x2="40" y2="96"/>
+      <line x1="58" y1="62" x2="76" y2="96"/>
+      <line x1="40" y1="96" x2="76" y2="96"/>
+    </g>
+    <circle cx="58" cy="62" r="7.5" fill="#ffffff"/>
+    <circle cx="40" cy="96" r="7.5" fill="#ffffff"/>
+    <circle cx="76" cy="96" r="7.5" fill="#ffffff"/>
+
+    <!-- Condensed bold wordmark -->
+    <text x="128" y="106"
+          fill="#dc1f3a"
+          font-family="'Impact', 'Arial Narrow', 'Haettenschweiler', 'Franklin Gothic Condensed', ui-sans-serif, system-ui, sans-serif"
+          font-size="94"
+          font-weight="900"
+          letter-spacing="1.5">BLOOD<tspan fill="#dc1f3a" opacity="0.88">BGP</tspan></text>
+  </g>
+</svg>
