@@ -10,8 +10,9 @@ You must have:
 - Git
 - `curl`
 - Blood 0.0.22
+- Approximately 6 GB of free memory to build the daemon
 
-TCP MD5 passwords and TTL security operate only on Linux.
+TCP MD5 passwords, TTL security, and [system routes](system-routes.md) operate only on Linux.
 
 ## Install Blood
 

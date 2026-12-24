@@ -98,6 +98,8 @@ pub struct FamilyRouteRequest {
     pub neighbor_ip: str = "",
     /// `name=value` or `type=0xHEX`, as listed in `ls_attributes` of a view.
     pub ls_attributes: Vec<str> = [],
+    /// The route goes through this VRF.
+    pub vrf: str = "",
 }
 
 fn format_family_ext_comms(ecs: Vec<ExtCommunity>) -> Vec<str> {
@@ -538,6 +540,9 @@ fn handle_family_rib_post(
     } catch {
         http.Answered { answer } => return answer,
     }
+    if !payload.vrf.is_empty() {
+        return vrf_rib_post(store, family, payload, now_ms)
+    }
     let path: FamilyPath = match family_path_from_request(family, payload, now_ms) {
         .Ok(p) => p.clone(),
         .Err(m) => return http.Response.error_json(400u16, "invalid_route", m),
@@ -561,6 +566,9 @@ fn handle_family_rib_delete(
         req.json<FamilyRouteRequest>()?
     } catch {
         http.Answered { answer } => return answer,
+    }
+    if !payload.vrf.is_empty() {
+        return vrf_rib_delete(store, family, payload)
     }
     let nlri: FamilyNlri = match family_nlri_from_request(family, payload, true) {
         .Ok(n) => n.clone(),

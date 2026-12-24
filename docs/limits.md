@@ -6,18 +6,20 @@ The tables compare BloodyBGP with RustyBGP (`3492572`) and GoBGP (3.12.0) on an 
 
 | Operation | BloodyBGP | RustyBGP | GoBGP |
 |---|---:|---:|---:|
-| Decode an IPv4 UPDATE message | 183 | 286 | 1079 |
-| Encode an IPv4 UPDATE message | 64 | 119 | 757 |
-| Decode an IPv6 UPDATE message | 228 | 423 | 1323 |
-| Encode an IPv6 UPDATE message | 86 | 134 | 869 |
-| Decode an UPDATE message and add its route | 480 | 522 | 2778 |
-| Add an IPv4 route | 76 | 183 | 709 |
-| Add an IPv6 route | 98 | 200 | 744 |
-| Add an IPv4 route with a policy | 69 | 330 | 925 |
-| Remove an IPv4 route | 141 | 149 | 871 |
-| Remove an IPv6 route | 165 | 148 | 926 |
+| Decode an IPv4 UPDATE message | 160 | 286 | 1069 |
+| Encode an IPv4 UPDATE message | 63 | 118 | 760 |
+| Decode an IPv6 UPDATE message | 192 | 425 | 1302 |
+| Encode an IPv6 UPDATE message | 62 | 133 | 854 |
+| Decode an UPDATE message and add its route | 452 | 514 | 2759 |
+| Add an IPv4 route | 72 | 176 | 727 |
+| Add an IPv6 route | 50 | 195 | 741 |
+| Add an IPv4 route with a policy | 65 | 326 | 933 |
+| Remove an IPv4 route | 137 | 146 | 860 |
+| Remove an IPv6 route | 54 | 144 | 930 |
 
-RustyBGP removes routes in 82 nanoseconds if all routes of a peer have the same attributes. It keeps such attributes only one time. BloodyBGP keeps a copy for each route.
+RustyBGP removes IPv4 routes in 82 nanoseconds if all routes of a peer have the same attributes. It keeps such attributes only one time. BloodyBGP does this only for IPv6 routes. For IPv4, it keeps a copy for each route.
+
+The value for "Remove an IPv6 route" is the average for two peers. BloodyBGP removes the routes of the last peer in one step. If you remove only one of the peers, the time can be two times as long.
 
 > **Note:** These tests measure the libraries, not daemons with peers. Results on your computer can be different.
 
@@ -25,8 +27,10 @@ RustyBGP removes routes in 82 nanoseconds if all routes of a peer have the same 
 
 ### Network
 
-- BloodyBGP does not install routes in the operating system. It does not forward traffic.
-- There are no VRFs, peer groups, or dynamic peers.
+- BloodyBGP installs routes in the kernel only on Linux, and only one path for each prefix. Refer to [System routes](system-routes.md#limits).
+- If system routes are disabled, BloodyBGP does not examine if a next hop is reachable.
+- There are no peer groups or dynamic peers.
+- A peer cannot be a member of a [VRF](vrf.md#limits).
 - IPv4 routes on an IPv6 session have the router ID as the next hop. If the peer cannot use it, set the next hop with an export policy.
 - IPv6 routes on an IPv4 session have the IPv4 address in an IPv6 format (`::ffff:a.b.c.d`) as the next hop.
 - In the lists of routes, an IPv6 peer has an internal address in `240.0.0.0/4`.

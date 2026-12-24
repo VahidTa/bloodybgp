@@ -30,6 +30,8 @@ pub struct FamilyPath {
     pub is_local: bool = false,
     /// Flowspec only: not (yet) feasible under RFC 8955 §6, so never selected or advertised.
     pub infeasible: bool = false,
+    /// The next hop cannot be reached, so the route is kept but not used (see [[NextHopTracker]]).
+    pub nh_unusable: bool = false,
 }
 
 /// Who sent an UPDATE, and the local identity it is checked against.
@@ -54,10 +56,15 @@ pub struct FamilyRib {
     peer_counts: Map<u32, u64>,
     /// Number of stored flowspec paths that are subject to feasibility validation.
     checked_flowspec: u64,
+    pub track: NextHopTracker,
+    /// While VRFs exist: VPN paths that changed, as table key and peer, until `vrf_sync` takes them.
+    /// A VRF may use a path that is not the best one of its key.
+    track_vpn: bool = false,
+    vpn_touched: Vec<(Vec<u8>, u32)> = [],
 }
 
 pub fn FamilyRib.new() -> FamilyRib {
-    FamilyRib { entries: Map.new(), peer_counts: Map.new(), checked_flowspec: 0u64 }
+    FamilyRib { entries: Map.new(), peer_counts: Map.new(), checked_flowspec: 0u64, track: NextHopTracker.new() }
 }
 
 /// MAC Mobility of an EVPN type 2 route: static flag and sequence number. A route without the
@@ -93,6 +100,9 @@ fn compare_mac_mobility(a: (bool, u32), b: (bool, u32)) -> Ordering {
 pub fn compare_family_paths(a: FamilyPath, b: FamilyPath) -> Ordering {
     if a.infeasible != b.infeasible {
         return if b.infeasible { .Less } else { .Greater }
+    }
+    if a.nh_unusable != b.nh_unusable {
+        return if b.nh_unusable { .Less } else { .Greater }
     }
     if is_mac_route(a.nlri) {
         let moved: Ordering = compare_mac_mobility(mac_mobility(a), mac_mobility(b))
@@ -177,7 +187,7 @@ fn compare_pe_address(a: Vec<u8>, b: Vec<u8>) -> Ordering {
 }
 
 fn usable_best(ps: Vec<FamilyPath>) -> Option<FamilyPath> {
-    if ps.is_empty() || ps[0u64].infeasible { .None } else { .Some(ps[0u64].clone()) }
+    if ps.is_empty() || ps[0u64].infeasible || ps[0u64].nh_unusable { .None } else { .Some(ps[0u64].clone()) }
 }
 
 /// Whether two best paths would be advertised identically. Arrival time and Graceful Restart
@@ -225,8 +235,11 @@ fn family_path_checked(p: FamilyPath) -> bool {
 /// usable route changed.
 pub fn FamilyRib.insert_path(mut t: FamilyRib, move path: FamilyPath) -> bool {
     let key: Vec<u8> = path.nlri.table_key()
+    path.nh_unusable = t.track.on && path.tracked_next_hop() is .Some(ip) && t.track.unusable(ip)
     let peer_ip: u32 = path.peer_ip
     let checked: bool = family_path_checked(path)
+    let track: bool = t.track_vpn && family_is_vpn(path.nlri.family)
+    let touched: Vec<u8> = if track { key.clone() } else { [] }
     let idx: u64 = t.entries.ensure(key, [])
     let before: Option<FamilyPath> = .None
     let after: Option<FamilyPath> = .None
@@ -235,6 +248,7 @@ pub fn FamilyRib.insert_path(mut t: FamilyRib, move path: FamilyPath) -> bool {
         before = usable_best(ps)
         for i in 0u64..ps.len() {
             if ps[i].peer_ip == peer_ip {
+                track = track && !same_family_route(.Some(ps[i].clone()), .Some(path.clone()))
                 ps[i] = path.clone()
                 replaced = true
                 break
@@ -248,6 +262,9 @@ pub fn FamilyRib.insert_path(mut t: FamilyRib, move path: FamilyPath) -> bool {
     }
     if !replaced {
         t.count_add(peer_ip, checked)
+    }
+    if track {
+        t.vpn_touched.push((touched, peer_ip))
     }
     !same_family_route(before, after)
 }
@@ -282,6 +299,9 @@ pub fn FamilyRib.withdraw_key(mut t: FamilyRib, key: Vec<u8>, peer_ip: u32) -> b
     }
     if removed {
         t.count_sub(peer_ip, checked)
+        if t.track_vpn && family_is_vpn(key[0u64]) {
+            t.vpn_touched.push((key.clone(), peer_ip))
+        }
     }
     !same_family_route(before, after)
 }
@@ -1002,19 +1022,14 @@ fn more_specific_flow_check(rib: RibTable, mut checks: Vec<FlowCheck>) {
         }
     }
     if !by6.is_empty() {
-        rib.v6_entries.for_each { _k, ps =>
-            if !ps.is_empty() {
-                let u: Ipv6Prefix = ps[0u64].prefix
-                for l in lens6 {
-                    if l < u.len {
-                        if by6.get_view(Ipv6Prefix { addr: mask_ipv6(u.addr, l), len: l }) is .Some(ids) {
-                            for x in 0u64..ps.len() {
-                                let nbr: Option<u32> = first_as(ps[x].as_path)
-                                for j in 0u64..ids.len() {
-                                    if checks[ids[j]].best is .Some(b) && b.neighbor_as != nbr {
-                                        let _ = conflicts.insert(ids[j])
-                                    }
-                                }
+        rib.for_each_v6_route { u, r =>
+            let nbr: Option<u32> = if r.rank.has_neighbor { .Some(r.rank.neighbor_as) } else { .None }
+            for l in lens6 {
+                if l < u.len {
+                    if by6.get_view(Ipv6Prefix { addr: mask_ipv6(u.addr, l), len: l }) is .Some(ids) {
+                        for j in 0u64..ids.len() {
+                            if checks[ids[j]].best is .Some(b) && b.neighbor_as != nbr {
+                                let _ = conflicts.insert(ids[j])
                             }
                         }
                     }

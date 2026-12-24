@@ -1,0 +1,277 @@
+/// The task that talks to the Linux kernel over netlink: reads its tables, follows changes, and
+/// applies what `fib.blood` decides. Linux only.
+namespace bloodybgp
+
+const AF_NETLINK_FAMILY: i32 = 16
+const SOCK_RAW_TYPE: i32 = 3
+const SOL_NETLINK: i32 = 270
+const NETLINK_ADD_MEMBERSHIP: i32 = 1
+const NETLINK_CAP_ACK: i32 = 10
+const SOL_SOCKET_LINUX: i32 = 1
+const SO_RCVBUFFORCE: i32 = 33
+/// Multicast groups: interfaces, IPv4 and IPv6 addresses, IPv4 and IPv6 routes.
+const NL_GROUPS: [u32; 5] = [1u32, 5u32, 9u32, 7u32, 11u32]
+
+const ERRNO_INTR: i32 = 4
+const ERRNO_AGAIN: i32 = 11
+const ERRNO_NOBUFS: i32 = 105
+/// Changes per message to the kernel. Their answers must fit in the receive buffer.
+const FIB_BATCH: u64 = 64u64
+/// Changes per round, so that new routes do not hold up the reading of kernel events.
+const FIB_ROUND: u64 = 4_096u64
+/// Wait before the next attempt when the kernel cannot be used.
+const FIB_RETRY_MS: i64 = 5_000i64
+/// Metric of the route that ends a lookup inside a VRF, from the Linux VRF documentation.
+const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272u32
+
+fn nl_option(raw: i32, level: i32, name: i32, value: u32) needs { SockOptBytes } fails { std.os.Errno } {
+    let b: Vec<u8> = []
+    push_le(value.to_u64(), 4u64, mut b)
+    let _ = SockOptBytes.set(raw, level, name, b.view_of())?
+}
+
+fn open_netlink(events: bool) -> std.os.Fd needs { std.os.Libc, SockOptBytes, std.sys.Net } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let raw: i32 = std.os.Libc.socket(AF_NETLINK_FAMILY, SOCK_RAW_TYPE | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC, 0)?
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let done: Result<(), std.os.Errno> = try {
+        std.os.fcntl_nonblocking(raw, true)?
+        if events {
+            // Without permission the default size is used.
+            let _ = try nl_option(raw, SOL_SOCKET_LINUX, SO_RCVBUFFORCE, 4_194_304u32)
+            for g in NL_GROUPS { nl_option(raw, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, g)? }
+            // Linux sends no events to a socket without an address.
+            let _ = std.os.Libc.write(raw, encode_noop().view_of())?
+        } else {
+            let _ = try nl_option(raw, SOL_NETLINK, NETLINK_CAP_ACK, 1u32)
+        }
+    }
+    if done is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+/// Everything that waits on a socket, without waiting for more.
+fn read_netlink(fd: std.os.Fd) -> Vec<KernelEvent> needs { std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<KernelEvent> = []
+    let buf: Vec<u8> = Vec.with_capacity<u8>(65_536u64)
+    loop {
+        buf.clear()
+        let got: Result<u64, std.os.Errno> = try { std.Vec.read_from_fd(mut buf, fd, 65_536u64)? }
+        match got {
+            .Ok(0u64) => return out,
+            .Ok(_) => for ev in decode_netlink(buf.view_of()) { out.push(ev.clone()) },
+            .Err(std.os.Errno { code }) => {
+                if code == ERRNO_AGAIN { return out }
+                if code == ERRNO_INTR { continue }
+                if code == ERRNO_NOBUFS {
+                    // The kernel had more to say than fits; the tables are read again.
+                    out.push(.Lost)
+                    continue
+                }
+                fail std.os.Errno { code }
+            },
+        }
+    }
+}
+
+/// Netlink request socket with its sequence number.
+linear struct NlRequests {
+    fd: std.os.Fd,
+    seq: u32,
+}
+
+fn NlRequests.next_seq(mut q: NlRequests) -> u32 {
+    q.seq = if q.seq >= 0x7fff_fff0u32 { 1u32 } else { q.seq + 1u32 }
+    q.seq
+}
+
+/// Send requests and collect one answer for each sequence number from `first`. The kernel handles
+/// them while they are being sent, so the answers are there at once.
+fn NlRequests.exchange(q: NlRequests, bytes: Vec<u8>, first: u32, count: u64) -> Vec<i32> needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let _ = std.os.Libc.write(q.fd.borrow().raw_fd(), bytes.view_of())?
+    let codes: Vec<i32> = Vec.with_capacity<i32>(count)
+    for _ in 0u64..count { codes.push(-1) }
+    let left: u64 = count
+    let waits: u64 = 0u64
+    loop {
+        for ev in read_netlink(q.fd)? {
+            if ev is .Ack { seq, errno } && seq >= first && (seq - first).to_u64() < count {
+                let i: u64 = (seq - first).to_u64()
+                if codes[i] == -1 { left -= 1u64 }
+                codes[i] = errno
+            }
+        }
+        if left == 0u64 { return codes }
+        waits += 1u64
+        if waits > 200u64 { fail std.os.Errno { code: ERRNO_AGAIN } }
+        let _ = try std.tasks.sleep(std.time.millis(5i64))
+    }
+}
+
+/// Read one table completely. `false` when it changed on the way and must be read again.
+fn NlRequests.dump(mut q: NlRequests, typ: u16, family: u8, mut into: KernelSnapshot) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let seq: u32 = q.next_seq()
+    let ask: Vec<u8> = encode_dump(typ, family, seq)
+    let _ = std.os.Libc.write(q.fd.borrow().raw_fd(), ask.view_of())?
+    let intact: bool = true
+    let waits: u64 = 0u64
+    loop {
+        for ev in read_netlink(q.fd)? {
+            match ev {
+                .Done { .. } => return intact,
+                .Ack { errno, .. } => fail std.os.Errno { code: errno },
+                .Lost => intact = false,
+                _ => into.add(ev.clone()),
+            }
+        }
+        waits += 1u64
+        if waits > 2_000u64 { fail std.os.Errno { code: ERRNO_AGAIN } }
+        let _ = try std.tasks.sleep(std.time.millis(1i64))
+    }
+}
+
+fn NlRequests.snapshot(mut q: NlRequests) -> KernelSnapshot needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let tries: u64 = 0u64
+    loop {
+        let s: KernelSnapshot = KernelSnapshot {}
+        let whole: bool = q.dump(RTM_GETLINK, AF_UNSPEC, mut s)?
+        whole = q.dump(RTM_GETADDR, AF_UNSPEC, mut s)? && whole
+        whole = q.dump(RTM_GETROUTE, AF_INET, mut s)? && whole
+        // A host may have IPv6 switched off.
+        whole = (match (try q.dump(RTM_GETROUTE, AF_INET6, mut s)) { .Ok(ok) => ok, .Err(_) => true }) && whole
+        tries += 1u64
+        // Tables that never stand still are used as they are; the events correct them.
+        if whole || tries >= 5u64 { return s }
+    }
+}
+
+/// End lookups in a VRF table, so that packets do not go on to the main table and leave the VPN.
+fn vrf_guard(table: u32, v6: bool) -> KernelRoute {
+    KernelRoute {
+        table, dst: IpNet { addr: IpKey { v6, hi: 0u64, lo: 0u64 }, len: 0u8 },
+        protocol: RTPROT_STATIC, kind: RTN_UNREACHABLE, metric: VRF_UNREACHABLE_METRIC,
+    }
+}
+
+fn encode_fib_op(op: FibOp, seq: u32) -> Vec<u8> {
+    match op {
+        .Set { key, entry } => encode_route_set(KernelRoute {
+            table: key.table, dst: key.dst, protocol: RTPROT_BGP, metric: entry.metric,
+            gateway: .Some(entry.hop.gateway), oif: entry.hop.oif, labels: entry.hop.labels.clone(),
+        }, seq),
+        .Remove { key, metric } => encode_route_del(key.table, key.dst, RTPROT_BGP, metric, seq),
+        .AddVrf { name, table } => encode_vrf_add(name, table, seq),
+        .RemoveVrf { index, .. } => encode_link_del(index, seq),
+        .LinkUp { index } => encode_link_up(index, seq),
+        .SetLabel { label, index } => encode_label_set(label, index, seq),
+        .RemoveLabel { label } => encode_label_del(label, seq),
+    }
+}
+
+fn NlRequests.apply(mut q: NlRequests, ops: Vec<FibOp>) -> Vec<(FibOp, i32)> needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let out: Vec<(FibOp, i32)> = Vec.with_capacity<(FibOp, i32)>(ops.len())
+    let at: u64 = 0u64
+    while at < ops.len() {
+        let end: u64 = std.num.min(at + FIB_BATCH, ops.len())
+        let bytes: Vec<u8> = []
+        if q.seq > 0x7fff_ff00u32 { q.seq = 0u32 }
+        let first: u32 = q.seq + 1u32
+        for i in at..end { push_all(encode_fib_op(ops[i], q.next_seq()).view_of(), mut bytes) }
+        let codes: Vec<i32> = q.exchange(bytes, first, end - at)?
+        for i in at..end { out.push((ops[i].clone(), codes[i - at])) }
+        at = end
+    }
+    // Follow-up for VRF devices; a failure here leaves the VRF usable.
+    for (op, code) in out {
+        if code != 0 { continue }
+        for v6 in [false, true] {
+            if op is .AddVrf { table, .. } {
+                let seq: u32 = q.next_seq()
+                let _ = try q.exchange(encode_route_set(vrf_guard(table, v6), seq), seq, 1u64)
+            } else if op is .RemoveVrf { table, .. } && table != 0u32 {
+                let seq: u32 = q.next_seq()
+                let _ = try q.exchange(encode_route_del(table, vrf_guard(table, v6).dst, RTPROT_STATIC, VRF_UNREACHABLE_METRIC, seq), seq, 1u64)
+            }
+        }
+    }
+    out
+}
+
+/// Work with the kernel until the feature is switched off or the daemon stops.
+fn run_fib_session(
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    cancel: std.tasks.CancelSource,
+    events: std.os.Fd,
+    mut q: NlRequests,
+    poll_ms: i64,
+) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let must_read: bool = true
+    loop {
+        let stopping: bool = cancel.token().is_cancelled()
+        // After a planned restart that is graceful, the routes keep forwarding (RFC 4724 §4.1).
+        let (enabled, keep): (bool, bool) = std.sync.Shared.with_mutex(store, { d => (d.fib.settings.enabled, d.graceful_restart) })
+        if stopping && keep { return }
+        if stopping || !enabled {
+            let last: Vec<FibOp> = std.sync.Shared.with_mutex(store, { mut d => d.fib_stop() })
+            let _ = q.apply(last)?
+            return
+        }
+        let seen: Vec<KernelEvent> = read_netlink(events)?
+        if !seen.is_empty() { std.sync.Shared.with_mutex(store, { mut d => d.fib_events(seen) }) }
+        if must_read || std.sync.Shared.with_mutex(store, { d => d.fib.resync }) {
+            let s: KernelSnapshot = q.snapshot()?
+            std.sync.Shared.with_mutex(store, { mut d => d.fib_load(move s) })
+            must_read = false
+        }
+        let work: Vec<FibOp> = std.sync.Shared.with_mutex(store, { mut d => d.fib_take_work(FIB_ROUND) })
+        if !work.is_empty() {
+            let results: Vec<(FibOp, i32)> = q.apply(work)?
+            std.sync.Shared.with_mutex(store, { mut d => d.fib_done(results) })
+        }
+        // A stop is noticed at the top, where the last changes are made.
+        if work.len() < FIB_ROUND && !cancel.token().is_cancelled() { let _ = try std.tasks.sleep(std.time.millis(poll_ms)) }
+    }
+}
+
+fn close_requests(move q: NlRequests) needs { std.sys.Net } {
+    let NlRequests { fd, .. } = move q
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Background task for the kernel routes. Does nothing until the feature is enabled.
+pub fn run_fib_worker(
+    move store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move cancel_src: std.tasks.CancelSource,
+    poll_ms: i64,
+) needs { std.sys.Net, std.os.Libc, SockOptBytes, std.tasks.Tasks } {
+    defer release_daemon_store(move store)
+    defer std.tasks.CancelSource.close(move cancel_src)
+    while !cancel_src.token().is_cancelled() {
+        if !std.sync.Shared.with_mutex(store, { d => d.fib.settings.enabled }) {
+            if (try std.tasks.sleep(std.time.millis(poll_ms))) is .Err(_) { return }
+            continue
+        }
+        let ended: Result<(), std.os.Errno> = try {
+            let events: std.os.Fd = open_netlink(true)?
+            defer std.sys.Net.close_quiet(move events)
+            let q: NlRequests = NlRequests { fd: open_netlink(false)?, seq: 0u32 }
+            defer close_requests(move q)
+            run_fib_session(store, cancel_src, events, mut q, poll_ms)?
+        }
+        if ended is .Err(std.os.Errno { code }) {
+            let why: str = if code == std.os.ENOSYS { "kernel routes are supported on Linux only" } else { "netlink: ${errno_text(code)}" }
+            std.sync.Shared.with_mutex(store, { mut d =>
+                let _ = d.fib_stop()
+                d.fib.error = why
+            })
+            let waited: i64 = 0i64
+            while waited < FIB_RETRY_MS && !cancel_src.token().is_cancelled() {
+                if (try std.tasks.sleep(std.time.millis(poll_ms))) is .Err(_) { return }
+                waited += std.num.max(poll_ms, 1i64)
+            }
+        }
+    }
+}

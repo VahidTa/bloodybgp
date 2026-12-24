@@ -127,9 +127,16 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                     "GET /bmp",
                     "POST /bmp",
                     "DELETE /bmp/{addr}",
+                    "GET /kernel",
+                    "POST /kernel",
+                    "GET /kernel/routes",
                     "GET /rib",
                     "POST /rib",
                     "DELETE /rib",
+                    "GET /vrfs",
+                    "POST /vrfs",
+                    "DELETE /vrfs/{name}",
+                    "GET /vrfs/{name}/rib",
                     "GET /policies/prefix-sets",
                     "POST /policies/prefix-sets",
                     "DELETE /policies/prefix-sets/{name}",
@@ -251,6 +258,7 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 .None => http.Response.error_json(500u16, "internal", "peer disappeared"),
             }
         },
+        37u32 | 38u32 | 39u32 | 40u32 => handle_vrf_request(store, req),
         36u32 => {
             if req.body_bytes().len() == 0u64 {
                 return http.Response.error_json(400u16, "empty_body", "request body is required")
@@ -320,6 +328,9 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 req.json<InjectRouteRequest>()?
             } catch {
                 http.Answered { answer } => return answer,
+            }
+            if !payload.vrf.is_empty() {
+                return handle_family_rib_post(store, req, FAM_NONE, now_ms)
             }
             let origin: Origin = try {
                 parse_origin(payload.origin)?
@@ -434,6 +445,9 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 req.json<WithdrawRouteRequest>()?
             } catch {
                 http.Answered { answer } => return answer,
+            }
+            if !payload.vrf.is_empty() {
+                return handle_family_rib_delete(store, req, FAM_NONE)
             }
             if payload.prefix.contains(":") {
                 let pfx6: Ipv6Prefix = try {
@@ -866,6 +880,22 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 http.Response.error_json(404u16, "not_found", "BMP collector not found")
             }
         },
+        60u32 => http.Response.json(200u16, std.sync.Shared.with_mutex(store, { d => d.kernel_status() })),
+        61u32 => {
+            if req.body_bytes().len() == 0u64 {
+                return http.Response.error_json(400u16, "empty_body", "request body is required")
+            }
+            let payload: KernelUpdateRequest = try {
+                req.json<KernelUpdateRequest>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            match std.sync.Shared.with_mutex(store, { mut d => d.update_kernel_settings(payload) }) {
+                .Ok(st) => http.Response.json(200u16, st),
+                .Err(msg) => http.Response.error_json(400u16, "invalid_kernel_settings", msg),
+            }
+        },
+        62u32 => http.Response.json(200u16, std.sync.Shared.with_mutex(store, { d => d.kernel_routes() })),
         _ => http.Response.error_json(404u16, "not_found", "route not found"),
     }
 }
@@ -913,6 +943,13 @@ fn add_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Get, "/bmp", 33u32)?
     b.add(http.Method.Post, "/bmp", 34u32)?
     b.add(http.Method.Delete, "/bmp/{addr}", 35u32)?
+    b.add(http.Method.Get, "/kernel", 60u32)?
+    b.add(http.Method.Post, "/kernel", 61u32)?
+    b.add(http.Method.Get, "/kernel/routes", 62u32)?
+    b.add(http.Method.Get, "/vrfs", 37u32)?
+    b.add(http.Method.Post, "/vrfs", 38u32)?
+    b.add(http.Method.Delete, "/vrfs/{name}", 39u32)?
+    b.add(http.Method.Get, "/vrfs/{name}/rib", 40u32)?
 }
 
 /// `GET /health`, the only route served without a token.

@@ -99,30 +99,57 @@ pub fn export_v6_path(
     path: Ipv6Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<Ipv6Path> {
-    if path.peer_ip == peer_ip || blocks_advertisement(path.communities, peer_is_ibgp) {
-        return .None
-    }
-    if path.is_ibgp && !path.is_local && peer_is_ibgp && !path.from_rr_client && !peer_is_rr_client {
+    if !v6_path_may_go(peer_ip, peer_is_ibgp, peer_is_rr_client, path) {
         return .None
     }
     let w: Ipv6Path = path.clone()
-    if !peer_is_ibgp && !path.is_local {
+    if v6_path_as_sent(local_as, local_v6, peer_ip, peer_is_ibgp, export_policy, mut w) { .Some(w) } else { .None }
+}
+
+/// Split horizon, reflection rules (RFC 4456) and well-known communities.
+fn v6_path_may_go(peer_ip: u32, peer_is_ibgp: bool, peer_is_rr_client: bool, path: Ipv6Path) -> bool {
+    path.peer_ip != peer_ip && !blocks_advertisement(path.communities, peer_is_ibgp)
+        && !(path.is_ibgp && !path.is_local && peer_is_ibgp && !path.from_rr_client && !peer_is_rr_client)
+}
+
+/// Change `w` into what the peer gets. Returns `false` if export policy keeps it back.
+fn v6_path_as_sent(
+    local_as: u32,
+    local_v6: Option<Ipv6Addr>,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    export_policy: Option<CompiledPolicyChain>,
+    mut w: Ipv6Path,
+) -> bool {
+    if !peer_is_ibgp && !w.is_local {
         w.med = .None
     }
-    if local_v6 is .Some(own) && uses_self_next_hop(path.is_local, path.next_hop == V6_UNSPECIFIED, peer_is_ibgp) {
+    if local_v6 is .Some(own) && uses_self_next_hop(w.is_local, w.next_hop == V6_UNSPECIFIED, peer_is_ibgp) {
         w.next_hop = own
     }
     if export_policy is .Some(chain) {
         let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut w, peer_ip)
         if disp is .Reject {
-            return .None
+            return false
         }
     }
     if !peer_is_ibgp {
-        w.as_path = prepend_as_path(w.as_path, local_as)
+        prepend_own_as(mut w.as_path, local_as)
         drop_non_transitive(mut w.ext_communities)
     }
-    .Some(w)
+    true
+}
+
+/// [[prepend_as_path]] on a path of our own.
+fn prepend_own_as(mut segs: Vec<AsPathSegment>, local_as: u32) {
+    if segs.is_empty() || segs[0u64].is_set || segs[0u64].asns.len() >= 255u64 {
+        segs = prepend_as_path(segs, local_as)
+        return
+    }
+    let asns: Vec<u32> = Vec.with_capacity<u32>(segs[0u64].asns.len() + 1u64)
+    asns.push(local_as)
+    asns.append_copy(segs[0u64].asns)
+    segs[0u64].asns = asns
 }
 
 /// Upper bound on the encoded size of `u`, without encoding it.

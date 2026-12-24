@@ -422,10 +422,21 @@ pub fn mask_ipv6(addr: Ipv6Addr, len: u8) -> Ipv6Addr {
 }
 
 /// Canonical IPv6 CIDR prefix with masked host bits.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Show)
 pub struct Ipv6Prefix {
     pub addr: Ipv6Addr,
     pub len: u8,
+}
+
+/// Mixes whole words; the derived hash goes byte by byte.
+impl Hash for Ipv6Prefix {
+    @inline
+    @overflow(wrap)
+    fn hash(v: Ipv6Prefix) -> u64 {
+        let h: u64 = (v.addr.hi ^ v.len.to_u64()) * 0x9E37_79B9_7F4A_7C15u64
+        let g: u64 = (h ^ (h >> 32u64) ^ v.addr.lo) * 0xD6E8_FEB8_6659_FD93u64
+        g ^ (g >> 32u64)
+    }
 }
 
 pub fn Ipv6Prefix.new(addr: Ipv6Addr, len: u8) -> Ipv6Prefix fails { std.Malformed } {
@@ -1007,15 +1018,11 @@ fn push_ipv6_prefix(p: Ipv6Prefix, mut out: std.bytes.Bytes) {
     out.push_byte(p.len)
     let nbytes: u64 = (p.len.to_u64() + 7u64) / 8u64
     let masked: Ipv6Addr = mask_ipv6(p.addr, p.len)
-    for i in 0u64..nbytes {
-        if i < 8u64 {
-            let shift: u64 = (7u64 - i) * 8u64
-            out.push_byte(((masked.hi >> shift) & 0xffu64).to_u8())
-        } else {
-            let shift: u64 = (15u64 - i) * 8u64
-            out.push_byte(((masked.lo >> shift) & 0xffu64).to_u8())
-        }
-    }
+    let end: u64 = out.len() + nbytes
+    // Whole words, then cut off what the prefix length does not cover.
+    out.push_u64_be(masked.hi)
+    if nbytes > 8u64 { out.push_u64_be(masked.lo) }
+    out.truncate(end)
 }
 
 fn decode_ipv6_prefix(mut r: std.bytes.Reader) -> Ipv6Prefix fails { DecodeError } {
@@ -1027,16 +1034,23 @@ fn decode_ipv6_prefix(mut r: std.bytes.Reader) -> Ipv6Prefix fails { DecodeError
     let .Some(raw) = r.take(nbytes) else { fail DecodeError.BadUpdate { subcode: 10u8 } }
     let hi: u64 = 0u64
     let lo: u64 = 0u64
-    for i in 0u64..nbytes {
-        if i < 8u64 {
-            let shift: u64 = (7u64 - i) * 8u64
-            hi = hi | (raw[i].to_u64() << shift)
-        } else {
-            let shift: u64 = (15u64 - i) * 8u64
-            lo = lo | (raw[i].to_u64() << shift)
-        }
+    if nbytes >= 8u64 {
+        hi = std.bytes.load_u64_be(raw, 0u64)
+        for i in 8u64..nbytes { lo = (lo << 8u64) | raw[i].to_u64() }
+        if nbytes > 8u64 { lo = lo << ((16u64 - nbytes) * 8u64) }
+    } else if nbytes > 0u64 {
+        for b in raw { hi = (hi << 8u64) | b.to_u64() }
+        hi = hi << ((8u64 - nbytes) * 8u64)
     }
     Ipv6Prefix { addr: mask_ipv6(Ipv6Addr { hi, lo }, plen), len: plen }
+}
+
+/// How many IPv6 NLRI `left` octets at the end of `val` hold, if all are as long as the first one.
+/// Only a hint for the allocation, so it is limited.
+fn nlri_estimate(val: [u8], left: u64) -> u64 {
+    if left == 0u64 { return 0u64 }
+    let first: u64 = 1u64 + (val[val.len() - left].to_u64() + 7u64) / 8u64
+    std.num.min(left / first, left / 5u64) + 1u64
 }
 
 fn push_attr_header(flags: u8, code: u8, payload_len: u64, mut out: std.bytes.Bytes) {
@@ -1533,7 +1547,7 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
 
     let .Some(alen) = r.u16_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
     let .Some(abytes) = r.take(alen.to_u64()) else { fail DecodeError.BadUpdate { subcode: 1u8 } }
-    let attrs: Vec<PathAttr> = []
+    let attrs: Vec<PathAttr> = Vec.with_capacity<PathAttr>(if abytes.is_empty() { 0u64 } else { 8u64 })
     let mp_reach_path_ids: Vec<u32> = []
     let mp_unreach_path_ids: Vec<u32> = []
     let ar: std.bytes.Reader = std.bytes.Reader.new(abytes)
@@ -1725,7 +1739,7 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
                     continue
                 }
             }
-            let mp_nlri: Vec<Ipv6Prefix> = []
+            let mp_nlri: Vec<Ipv6Prefix> = Vec.with_capacity<Ipv6Prefix>(nlri_estimate(val, mpr.remaining()))
             if afi == AFI_IPV6 && safi == SAFI_UNICAST {
                 if nh_len != 16u8 && nh_len != 32u8 {
                     fail DecodeError.BadUpdate { subcode: 1u8 }

@@ -58,6 +58,9 @@ pub struct GrpcRoute {
     pub withdrawn: bool = false,
     /// Kept, but not usable: a flowspec rule that is not feasible under RFC 8955 section 6.
     pub filtered: bool = false,
+    pub nexthop_invalid: bool = false,
+    /// Name of the table entry, if it is not that of `nlri`.
+    pub dest: str = "",
 }
 
 /// Peer data needed to label routes, copied out of the daemon state.
@@ -745,6 +748,7 @@ pub fn grpc_route_from_v4(p: Path, best: bool, have_roas: bool) -> GrpcRoute {
         rpki: if have_roas { .Some(p.rpki_state) } else { .None },
         best,
         stale: p.stale,
+        nexthop_invalid: p.nh_unusable,
     }
 }
 
@@ -773,6 +777,7 @@ pub fn grpc_route_from_v6(p: Ipv6Path, best: bool, have_roas: bool) -> GrpcRoute
         rpki: if have_roas { .Some(p.rpki_state) } else { .None },
         best,
         stale: p.stale,
+        nexthop_invalid: p.nh_unusable,
     }
 }
 
@@ -783,6 +788,7 @@ pub fn grpc_route_to_api(r: GrpcRoute, ctx: GrpcRouteCtx) -> api.Path {
         best: r.best,
         stale: r.stale,
         is_withdraw: r.withdrawn,
+        is_nexthop_invalid: r.nexthop_invalid,
         identifier: r.path_id,
         source_asn: ctx.local_as,
     }
@@ -843,6 +849,8 @@ pub struct GrpcLocalRoute {
     pub nlri: GrpcNlri,
     pub attrs: GrpcAttrs,
     pub withdraw: bool,
+    /// The VRF it goes through; `nlri` and `attrs` are then already those of the VPN route.
+    pub vrf: Option<Vrf> = .None,
 }
 
 /// Decode and check an `api.Path` for `AddPath`, `AddPathStream` or `DeletePath`. Fields that only

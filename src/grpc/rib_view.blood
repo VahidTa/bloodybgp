@@ -115,7 +115,7 @@ pub fn DaemonState.grpc_add_route(mut d: DaemonState, r: GrpcLocalRoute, id: Opt
             ext_communities: r.attrs.ext_communities.clone(),
             large_communities: r.attrs.large_communities.clone(),
         }),
-        .Other(n) => if d.grpc_add_family_route(n, r.attrs, now_ms) is .Err(why) {
+        .Other(n) => if d.grpc_add_family_route(n, r.attrs, r.vrf, now_ms) is .Err(why) {
             return .Err(why)
         },
     }
@@ -127,8 +127,11 @@ pub fn DaemonState.grpc_add_route(mut d: DaemonState, r: GrpcLocalRoute, id: Opt
 }
 
 /// Kept apart from [[DaemonState.grpc_add_route]] so that unicast routes do not pay for its stack frame.
-fn DaemonState.grpc_add_family_route(mut d: DaemonState, n: FamilyNlri, attrs: GrpcAttrs, now_ms: u64) -> Result<(), str> {
+fn DaemonState.grpc_add_family_route(mut d: DaemonState, n: FamilyNlri, attrs: GrpcAttrs, vrf: Option<Vrf>, now_ms: u64) -> Result<(), str> {
     let rid: u32 = d.local.router_id
+    if vrf is .Some(v) {
+        return d.inject_vrf_route(v, grpc_family_path(n, attrs, rid, now_ms))
+    }
     if d.inject_family_route(grpc_family_path(n, attrs, rid, now_ms)) is .Err(why) {
         return .Err(why.clone())
     }
@@ -166,11 +169,9 @@ pub fn grpc_delete_all_routes(store: std.sync.Shared<std.sync.Mutex<DaemonState>
             }
         }
         if v6 {
-            d.rib.v6_entries.for_each { _k, ps =>
-                for p in ps {
-                    if p.is_local {
-                        out.push(.V6(p.prefix))
-                    }
+            d.rib.for_each_v6_route { p, r =>
+                if r.is_local {
+                    out.push(.V6(p))
                 }
             }
         }
@@ -197,6 +198,8 @@ pub enum GrpcTable {
     Global,
     AdjIn(u32),
     AdjOut(u32),
+    /// The VRF with this label.
+    Vrf(u32),
 }
 
 /// Position of a running table listing. Keys are plain values, so it holds no borrow of the daemon.
@@ -244,9 +247,9 @@ fn grpc_compare_v6(a: Ipv6Prefix, b: Ipv6Prefix) -> std.Ordering {
 fn DaemonState.grpc_keys(d: DaemonState, table: GrpcTable, family: GrpcFamily) -> (Vec<u64>, Vec<Ipv6Prefix>) {
     match (table, family) {
         (.Global, .V4) => (d.rib.entries.keys(), []),
-        (.Global, .V6) => ([], d.rib.v6_entries.keys()),
+        (.Global, .V6) => ([], d.rib.v6_prefixes()),
         (.AdjIn(ip), .V4) => (d.rib.peer_v4.lookup(ip) ?? [], []),
-        (.AdjIn(ip), .V6) => ([], d.rib.peer_v6.lookup(ip) ?? []),
+        (.AdjIn(ip), .V6) => ([], d.rib.v6_peer_prefixes(ip)),
         (.AdjOut(ip), .V4) => match d.find_peer_index(ip) {
             .Some(i) => (d.peers[i].adj_rib_out_v4.keys(), []),
             .None => ([], []),
@@ -255,7 +258,7 @@ fn DaemonState.grpc_keys(d: DaemonState, table: GrpcTable, family: GrpcFamily) -
             .Some(i) => ([], d.peers[i].adj_rib_out_v6.keys()),
             .None => ([], []),
         },
-        (_, .Other(_)) => ([], []),
+        (_, .Other(_)) | (.Vrf(_), _) => ([], []),
     }
 }
 
@@ -268,6 +271,7 @@ fn DaemonState.grpc_family_keys(d: DaemonState, table: GrpcTable, f: u8) -> Vec<
     match table {
         .Global => d.fam_rib.family_keys(f),
         .AdjIn(ip) => d.fam_rib.peer_keys(ip, family_bit(f), false),
+        .Vrf(_) => [],
         .AdjOut(ip) => {
             let out: Vec<Vec<u8>> = []
             if d.find_peer_index(ip) is .Some(i) {
@@ -555,18 +559,18 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
         (.Global, .V4(p)) => {
             if d.rib.entries.get_view(p.to_key()) is .Some(ps) {
                 for i in 0u64..ps.len() {
-                    if i == 0u64 || !best_only {
-                        out.push(grpc_route_from_v4(ps[i], i == 0u64, have_roas))
+                    let best: bool = i == 0u64 && !ps[i].nh_unusable
+                    if best || !best_only {
+                        out.push(grpc_route_from_v4(ps[i], best, have_roas))
                     }
                 }
             }
         },
         (.Global, .V6(p)) => {
-            if d.rib.v6_entries.get_view(p) is .Some(ps) {
-                for i in 0u64..ps.len() {
-                    if i == 0u64 || !best_only {
-                        out.push(grpc_route_from_v6(ps[i], i == 0u64, have_roas))
-                    }
+            let ps: Vec<Ipv6Path> = d.rib.stored_v6_paths(p, .None)
+            for i in 0u64..ps.len() {
+                if (i == 0u64 && !ps[i].nh_unusable) || !best_only {
+                    out.push(grpc_route_from_v6(ps[i], i == 0u64 && !ps[i].nh_unusable, have_roas))
                 }
             }
         },
@@ -580,12 +584,8 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
             }
         },
         (.AdjIn(ip), .V6(p)) => {
-            if d.rib.v6_entries.get_view(p) is .Some(ps) {
-                for i in 0u64..ps.len() {
-                    if ps[i].peer_ip == ip {
-                        out.push(grpc_route_from_v6(ps[i], false, have_roas))
-                    }
-                }
+            for own in d.rib.stored_v6_paths(p, .Some(ip)) {
+                out.push(grpc_route_from_v6(own, false, have_roas))
             }
         },
         (.AdjOut(ip), .V4(p)) => {
@@ -620,6 +620,7 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
                 }
             }
         },
+        (.Vrf(label), _) => return d.grpc_vrf_routes_at(label, nlri),
         (.AdjOut(ip), .Other(n)) => {
             let key: Vec<u8> = n.table_key()
             if d.find_peer_index(ip) is .Some(i) && d.peers[i].adj_rib_out_fam.contains(key) && d.fam_rib.best_by_key(key) is .Some(best) {
@@ -634,7 +635,7 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
                     let first: bool = i == 0u64
                     let keep: bool = match table {
                         .AdjIn(ip) => ps[i].peer_ip == ip,
-                        _ => !best_only || (first && !ps[i].infeasible),
+                        _ => !best_only || (first && !ps[i].infeasible && !ps[i].nh_unusable),
                     }
                     if keep {
                         out.push(grpc_route_from_family(ps[i], first && table is .Global))
@@ -703,12 +704,16 @@ pub fn grpc_list_path(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
     for p in req.prefixes {
         lookups.push(grpc_lookup_from_api(p, family)?)
     }
-    let c: PathCursor = grpc_open_paths(store, table, family, lookups)
+    let c: PathCursor = if table is .Vrf(label) {
+        grpc_open_vrf_paths(store, label, family, lookups)?
+    } else {
+        grpc_open_paths(store, table, family, lookups)
+    }
     c.binary = GrpcBinary { nlri: req.enable_nlri_binary, attrs: req.enable_attribute_binary, only: req.enable_only_binary }
     c
 }
 
-/// Resolve a table selector; `name` is the neighbor address for the per-peer tables.
+/// Resolve a table selector; `name` is the neighbor address for the per-peer tables, or a VRF name.
 pub fn grpc_table_from_api(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, table: api.TableType, name: str) -> GrpcTable fails { grpc.Status } {
     match table {
         .Global => GrpcTable.Global,
@@ -726,7 +731,7 @@ pub fn grpc_table_from_api(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, 
             }
             if table is .AdjIn { GrpcTable.AdjIn(ip) } else { GrpcTable.AdjOut(ip) }
         },
-        .Vrf => fail grpc.Status.unimplemented("VRFs are not supported"),
+        .Vrf => grpc_vrf_table(store, name)?,
         .Unspecified => fail grpc.Status.invalid_argument("table_type is required"),
         .Unknown(v) => fail grpc.Status.invalid_argument("unknown table_type $v"),
     }
@@ -739,7 +744,7 @@ pub fn grpc_encode_destination(routes: Vec<GrpcRoute>, ctx: GrpcRouteCtx) -> Vec
         paths.push(grpc_route_to_api(r, ctx))
     }
     api.ListPathResponse.encode(api.ListPathResponse {
-        destination: .Some(api.Destination { prefix: routes[0u64].nlri.to_text(), paths }),
+        destination: .Some(api.Destination { prefix: if routes[0u64].dest.is_empty() { routes[0u64].nlri.to_text() } else { routes[0u64].dest.clone() }, paths }),
     })
 }
 
@@ -750,6 +755,9 @@ pub fn grpc_get_table(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
     }
     let family: GrpcFamily = grpc_family_from_api(req.family)?
     let table: GrpcTable = grpc_table_from_api(store, req.table_type, req.name)?
+    if table is .Vrf(label) {
+        return grpc_vrf_table_counts(store, label, family)?
+    }
     std.sync.Shared.with_mutex(store, { d =>
         let dests: u64 = 0u64
         let paths: u64 = 0u64
@@ -770,13 +778,9 @@ pub fn grpc_get_table(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 paths += n
                 if n > 0u64 { dests += 1u64 }
             },
-            (.AdjIn(ip), .V6) => d.rib.v6_entries.for_each { _k, ps =>
-                let n: u64 = 0u64
-                for p in ps {
-                    if p.peer_ip == ip { n += 1u64 }
-                }
-                paths += n
-                if n > 0u64 { dests += 1u64 }
+            (.AdjIn(ip), .V6) => {
+                dests = d.rib.v6_peer_prefixes(ip).len()
+                paths = d.rib.v6_peer_route_count(ip)
             },
             (.AdjOut(ip), .V4) => {
                 if d.find_peer_index(ip) is .Some(i) {
@@ -799,6 +803,7 @@ pub fn grpc_get_table(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                 dests = routes
                 paths = all
             },
+            (.Vrf(_), _) => (),
             (_, .Other(f)) => {
                 dests = d.grpc_family_keys(table, f).len()
                 paths = dests

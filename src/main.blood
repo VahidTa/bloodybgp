@@ -244,6 +244,16 @@ pub fn main() -> u8 {
                 return 1u8
             },
         }
+        match env_flag("BLOODYBGP_KERNEL_ROUTES") {
+            .Ok(v) => {
+                initial_state.fib.env = v
+                initial_state.fib.settings.enabled = v ?? false
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodybgp: $msg")
+                return 1u8
+            },
+        }
         if loaded_cfg is .Some(dc) {
             let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
             if apply_daemon_config(mut initial_state, dc, now_ms) is .Err(msg) {

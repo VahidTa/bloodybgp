@@ -290,7 +290,7 @@ test "gRPC routing: all 59 RPCs have a path; unsupported ones answer UNIMPLEMENT
                 assert r.code != "12"
             }
         }
-        assert unsupported == 21u64
+        assert unsupported == 17u64
 
         let id: u32 = tg_start(mut c, "/apipb.GobgpApi/GetBgp", .None)?
         tg_send(mut c, id, [], true)?
@@ -401,7 +401,7 @@ test "gRPC paths: add, list, look up and delete IPv4 and IPv6 routes" {
 
         // Refused, not ignored.
         assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Global, enable_filtered: true }))? == "12"
-        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Vrf, name: "red", family: .Some(v4.clone()) }))? == "12"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Vrf, name: "red", family: .Some(v4.clone()) }))? == "5"
         assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Global, family: .Some(api.Family { afi: .L2vpn, safi: .Vpls }) }))? == "12"
         assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Global }))? == "3"
         assert tg_code(mut c, .GetTable, api.GetTableRequest.encode(api.GetTableRequest { table_type: .Global }))? == "3"

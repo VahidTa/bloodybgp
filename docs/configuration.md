@@ -22,6 +22,8 @@ Every field has a default value, but a peer must have `peer_ip` and `remote_as`.
 | `static_roas` | A list of ROAs with `prefix`, `asn`, and `max_len` |
 | `rtr_servers` | A list of RPKI caches with `address` and `port` (default 3323) |
 | `bmp_collectors` | A list of BMP collectors with `address`, `port`, and `policy` (`pre`, `post`, or `both`) |
+| `vrfs` | A list of [VRFs](vrf.md) with `name`, `id`, `rd`, `import_rt`, and `export_rt` |
+| `kernel` | The [system routes](system-routes.md) with `enabled`, `metric`, and `redistribute` |
 
 ## Options and environment variables
 
@@ -44,6 +46,7 @@ An environment variable has priority over the configuration file.
 | `BLOODYBGP_API_TOKEN_FILE` | `api_token_file` | none | File that contains the token |
 | `BLOODYBGP_EBGP_REQUIRES_POLICY` | `ebgp_requires_policy` | `false` | External peers must have a policy (RFC 8212) |
 | `--graceful-restart`, `-r`, `BLOODYBGP_GRACEFUL_RESTART` | `graceful_restart` | `false` | Refer to [Graceful Restart](graceful-restart.md) |
+| `BLOODYBGP_KERNEL_ROUTES` | `enabled` in `kernel` | `false` | Install routes in the Linux kernel. Refer to [System routes](system-routes.md) |
 | – | `gr_deferral_time` | `360` | Maximum time in seconds to hold the routes after a restart |
 
 To accept connections on all IPv4 and IPv6 addresses, use the listen address `::`.

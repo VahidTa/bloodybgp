@@ -112,6 +112,19 @@ If one setting is not correct, `bldctl` changes nothing.
 
 For VPN, EVPN, flowspec, and BGP-LS routes, refer to [Address families](address-families.md).
 
+## VRFs
+
+| Command | Function |
+|---|---|
+| `vrf` | Show the VRFs |
+| `vrf add <name> [id <table>] rd <rd> [rt import\|export\|both <rt>...]` | Add a VRF |
+| `vrf del <name>` | Remove a VRF and the routes that you added to it |
+| `vrf <name> rib` | Show the best routes of a VRF |
+| `vrf <name> rib add <prefix> [nexthop <ip>] [options]` | Add a route to a VRF |
+| `vrf <name> rib del <prefix>` | Remove a route that you added |
+
+Refer to [VRFs](vrf.md).
+
 ## Policies
 
 | Command | Function |
@@ -147,6 +160,17 @@ Refer to [Route policies](route-policies.md) for the options and for examples.
 | `bmp del <ip>` | Remove a collector |
 
 The policy is `pre`, `post`, or `both`. Refer to [Monitoring](monitoring.md#bmp).
+
+## System routes
+
+| Command | Function |
+|---|---|
+| `kernel` | Show the status, the next hops, and the VRFs |
+| `kernel routes` | Show the installed and the refused routes |
+| `kernel enable [--metric <n>] [--redistribute <types>]` | Install routes in the kernel. The types are a list with commas, or `none` |
+| `kernel disable` | Remove the installed routes and stop |
+
+Refer to [System routes](system-routes.md).
 
 ## Configuration
 

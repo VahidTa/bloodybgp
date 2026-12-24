@@ -83,4 +83,4 @@ curl http://127.0.0.1:8080/global
 
 - BloodyBGP does not support Graceful Restart after a NOTIFICATION message (RFC 8538).
 - BloodyBGP does not support Long-Lived Graceful Restart (RFC 9494).
-- The Forwarding State bit is always set after a restart, as in GoBGP. BloodyBGP does not forward traffic. Thus, a restart does not stop the traffic between the other routers.
+- The Forwarding State bit is always set after a restart, as in GoBGP. With [system routes](system-routes.md), the installed routes stay in the kernel during the restart. Without them, BloodyBGP does not forward traffic.

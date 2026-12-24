@@ -1,0 +1,570 @@
+/// Linux rtnetlink messages (`NETLINK_ROUTE`): routes, interfaces, addresses, VRF devices, and MPLS
+/// labels. Only bytes in and out, no system calls, so everything here runs on every system.
+/// Numbers are in host order, which is little-endian on all supported Linux targets.
+namespace bloodybgp
+
+/// IPv4 or IPv6 address.
+@derive(Copy, Eq, Hash, Show)
+pub struct IpKey {
+    pub v6: bool,
+    pub hi: u64,
+    /// An IPv4 address uses the low 32 bits only.
+    pub lo: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct IpNet {
+    pub addr: IpKey,
+    pub len: u8,
+}
+
+pub fn IpKey.v4(ip: u32) -> IpKey {
+    IpKey { v6: false, hi: 0u64, lo: ip.to_u64() }
+}
+
+pub fn IpKey.v6(ip: Ipv6Addr) -> IpKey {
+    IpKey { v6: true, hi: ip.hi, lo: ip.lo }
+}
+
+/// 4 or 16 octets; anything else gives `None`.
+pub fn IpKey.from_octets(b: [u8]) -> Option<IpKey> {
+    if b.len() == 4u64 {
+        .Some(IpKey { v6: false, hi: 0u64, lo: read_uint_be(b) })
+    } else if b.len() == 16u64 {
+        .Some(IpKey { v6: true, hi: read_uint_be(b[0u64..8u64]), lo: read_uint_be(b[8u64..16u64]) })
+    } else {
+        .None
+    }
+}
+
+/// An IPv4-mapped address (`::ffff:a.b.c.d`), the VPNv6 next hop in an IPv4 core (RFC 4659
+/// §3.2.1.2), as plain IPv4.
+pub fn IpKey.unmapped(ip: IpKey) -> IpKey {
+    if ip.v6 && ip.hi == 0u64 && (ip.lo >> 32u64) == 0xffffu64 {
+        IpKey { v6: false, hi: 0u64, lo: ip.lo & 0xffff_ffffu64 }
+    } else {
+        ip
+    }
+}
+
+pub fn IpKey.octets(ip: IpKey) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    if ip.v6 {
+        push_u64_bytes(ip.hi, 8u64, mut out)
+        push_u64_bytes(ip.lo, 8u64, mut out)
+    } else {
+        push_u64_bytes(ip.lo, 4u64, mut out)
+    }
+    out
+}
+
+pub fn IpKey.to_text(ip: IpKey) -> str {
+    if ip.v6 { format_ipv6(Ipv6Addr { hi: ip.hi, lo: ip.lo }) } else { format_ipv4(ip.lo.to_u32()) }
+}
+
+pub fn IpKey.bits(ip: IpKey) -> u8 {
+    if ip.v6 { 128u8 } else { 32u8 }
+}
+
+pub fn IpKey.masked(ip: IpKey, len: u8) -> IpKey {
+    if ip.v6 {
+        IpKey.v6(mask_ipv6(Ipv6Addr { hi: ip.hi, lo: ip.lo }, len))
+    } else {
+        IpKey.v4(mask_ipv4(ip.lo.to_u32(), len))
+    }
+}
+
+pub fn IpKey.is_link_local(ip: IpKey) -> bool {
+    if ip.v6 { (ip.hi >> 54u64) == 0x3fau64 } else { (ip.lo >> 16u64) == 0xa9feu64 }
+}
+
+pub fn IpKey.is_loopback(ip: IpKey) -> bool {
+    if ip.v6 { ip.hi == 0u64 && ip.lo == 1u64 } else { (ip.lo >> 24u64) == 127u64 }
+}
+
+pub fn IpKey.is_unspecified(ip: IpKey) -> bool {
+    ip.hi == 0u64 && ip.lo == 0u64
+}
+
+pub fn IpNet.new(addr: IpKey, len: u8) -> IpNet {
+    IpNet { addr: addr.masked(len), len }
+}
+
+pub fn IpNet.to_text(n: IpNet) -> str {
+    "${n.addr.to_text()}/${n.len}"
+}
+
+// Messages ---------------------------------------------------------------------------------------
+
+const NLMSG_NOOP: u16 = 1u16
+const NLMSG_ERROR: u16 = 2u16
+const NLMSG_DONE: u16 = 3u16
+const NLMSG_OVERRUN: u16 = 4u16
+
+pub const RTM_NEWLINK: u16 = 16u16
+pub const RTM_DELLINK: u16 = 17u16
+pub const RTM_GETLINK: u16 = 18u16
+pub const RTM_NEWADDR: u16 = 20u16
+pub const RTM_DELADDR: u16 = 21u16
+pub const RTM_GETADDR: u16 = 22u16
+pub const RTM_NEWROUTE: u16 = 24u16
+pub const RTM_DELROUTE: u16 = 25u16
+pub const RTM_GETROUTE: u16 = 26u16
+
+const NLM_F_REQUEST: u16 = 0x1u16
+const NLM_F_ACK: u16 = 0x4u16
+const NLM_F_DUMP_INTR: u16 = 0x10u16
+const NLM_F_REPLACE: u16 = 0x100u16
+const NLM_F_DUMP: u16 = 0x300u16
+const NLM_F_EXCL: u16 = 0x200u16
+const NLM_F_CREATE: u16 = 0x400u16
+
+pub const AF_UNSPEC: u8 = 0u8
+pub const AF_INET: u8 = 2u8
+pub const AF_INET6: u8 = 10u8
+pub const AF_MPLS: u8 = 28u8
+
+/// Main routing table, and the table with the addresses of this host.
+pub const RT_TABLE_MAIN: u32 = 254u32
+pub const RT_TABLE_LOCAL: u32 = 255u32
+
+pub const RTPROT_KERNEL: u8 = 2u8
+pub const RTPROT_BOOT: u8 = 3u8
+pub const RTPROT_STATIC: u8 = 4u8
+/// The protocol number of the routes that BloodyBGP installs, the same as RustyBGP and FRR.
+pub const RTPROT_BGP: u8 = 186u8
+
+pub const RTN_UNICAST: u8 = 1u8
+pub const RTN_LOCAL: u8 = 2u8
+pub const RTN_UNREACHABLE: u8 = 7u8
+
+const RT_SCOPE_UNIVERSE: u8 = 0u8
+const RTM_F_CLONED: u32 = 0x200u32
+/// `RTNH_F_DEAD | RTNH_F_LINKDOWN`.
+const RTNH_F_GONE: u32 = 0x11u32
+
+const RTA_DST: u16 = 1u16
+const RTA_OIF: u16 = 4u16
+const RTA_GATEWAY: u16 = 5u16
+const RTA_PRIORITY: u16 = 6u16
+const RTA_MULTIPATH: u16 = 9u16
+const RTA_TABLE: u16 = 15u16
+const RTA_VIA: u16 = 18u16
+const RTA_ENCAP_TYPE: u16 = 21u16
+const RTA_ENCAP: u16 = 22u16
+const LWTUNNEL_ENCAP_MPLS: u16 = 1u16
+const MPLS_IPTUNNEL_DST: u16 = 1u16
+
+const IFLA_IFNAME: u16 = 3u16
+const IFLA_MASTER: u16 = 10u16
+const IFLA_LINKINFO: u16 = 18u16
+const IFLA_INFO_KIND: u16 = 1u16
+const IFLA_INFO_DATA: u16 = 2u16
+const IFLA_VRF_TABLE: u16 = 1u16
+const IFF_UP: u32 = 1u32
+
+const IFA_ADDRESS: u16 = 1u16
+const IFA_LOCAL: u16 = 2u16
+
+/// Attribute types carry flags in the two highest bits.
+const NLA_TYPE_MASK: u16 = 0x3fffu16
+const NLA_F_NESTED: u16 = 0x8000u16
+
+/// A route in a kernel table. With several next hops only the first usable one is kept.
+@derive(Eq, Show)
+pub struct KernelRoute {
+    pub table: u32,
+    pub dst: IpNet,
+    pub protocol: u8,
+    pub kind: u8 = RTN_UNICAST,
+    pub metric: u32 = 0u32,
+    pub gateway: Option<IpKey> = .None,
+    pub oif: u32 = 0u32,
+    /// MPLS labels the kernel adds to packets on this route, outermost first.
+    pub labels: Vec<u32> = [],
+    /// The interface is down.
+    pub gone: bool = false,
+    /// In an event: takes the place of the route with the same prefix, table and metric.
+    pub replaces: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct KernelLink {
+    pub index: u32,
+    pub name: str,
+    pub up: bool,
+    /// Index of the bridge, bond or VRF this interface belongs to, or 0.
+    pub master: u32 = 0u32,
+    /// Routing table, for a VRF device.
+    pub vrf_table: Option<u32> = .None,
+}
+
+/// An address of this host.
+@derive(Copy, Eq, Show)
+pub struct KernelAddr {
+    pub index: u32,
+    pub addr: IpKey,
+    pub len: u8,
+}
+
+@derive(Eq, Show)
+pub enum KernelEvent {
+    RouteAdded(KernelRoute),
+    RouteRemoved(KernelRoute),
+    LinkAdded(KernelLink),
+    LinkRemoved(u32),
+    AddrAdded(KernelAddr),
+    AddrRemoved(KernelAddr),
+    /// Answer to a request: 0, or an errno.
+    Ack { seq: u32, errno: i32 },
+    /// End of a listing.
+    Done { seq: u32 },
+    /// The kernel had to drop messages, or a listing is not consistent.
+    Lost,
+}
+
+fn read_le(b: [u8]) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..b.len() { v = v | (b[i].to_u64() << (8u64 * i)) }
+    v
+}
+
+fn push_le(v: u64, n: u64, mut out: Vec<u8>) {
+    for i in 0u64..n { out.push(((v >> (8u64 * i)) & 0xffu64).to_u8()) }
+}
+
+fn pad4(mut out: Vec<u8>) {
+    while out.len() % 4u64 != 0u64 { out.push(0u8) }
+}
+
+fn push_attr(typ: u16, data: [u8], mut out: Vec<u8>) {
+    push_le(4u64 + data.len(), 2u64, mut out)
+    push_le(typ.to_u64(), 2u64, mut out)
+    push_all(data, mut out)
+    pad4(mut out)
+}
+
+fn push_attr_u32(typ: u16, v: u32, mut out: Vec<u8>) {
+    let raw: Vec<u8> = []
+    push_le(v.to_u64(), 4u64, mut raw)
+    push_attr(typ, raw.view_of(), mut out)
+}
+
+/// One message with its header; `body` starts with the family-specific part.
+fn nl_message(typ: u16, flags: u16, seq: u32, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(20u64 + body.len())
+    push_le(16u64 + body.len(), 4u64, mut out)
+    push_le(typ.to_u64(), 2u64, mut out)
+    push_le((flags | NLM_F_REQUEST).to_u64(), 2u64, mut out)
+    push_le(seq.to_u64(), 4u64, mut out)
+    push_le(0u64, 4u64, mut out)
+    push_all(body.view_of(), mut out)
+    pad4(mut out)
+    out
+}
+
+/// Label stack in network order, with the bottom-of-stack bit on the last label (RFC 3032 §2.1).
+/// TTL 0 lets the kernel fill in its own.
+fn label_stack(labels: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..labels.len() {
+        let bottom: u64 = if i + 1u64 == labels.len() { 0x100u64 } else { 0u64 }
+        push_u64_bytes((labels[i].to_u64() << 12u64) | bottom, 4u64, mut out)
+    }
+    out
+}
+
+fn parse_label_stack(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0u64
+    while at + 4u64 <= b.len() {
+        out.push((read_uint_be(b[at..at + 4u64]) >> 12u64).to_u32())
+        at += 4u64
+    }
+    out
+}
+
+fn route_body(r: KernelRoute) -> Vec<u8> {
+    let v6: bool = r.dst.addr.v6
+    let b: Vec<u8> = [
+        if v6 { AF_INET6 } else { AF_INET }, r.dst.len, 0u8, 0u8,
+        // Table numbers above 255 are only in the attribute.
+        if r.table < 256u32 { r.table.to_u8() } else { 0u8 },
+        r.protocol, RT_SCOPE_UNIVERSE, r.kind,
+    ]
+    push_le(0u64, 4u64, mut b)
+    let dst: Vec<u8> = r.dst.addr.octets()
+    push_attr(RTA_DST, dst.view_of(), mut b)
+    push_attr_u32(RTA_TABLE, r.table, mut b)
+    push_attr_u32(RTA_PRIORITY, r.metric, mut b)
+    if r.gateway is .Some(gw) {
+        let raw: Vec<u8> = gw.octets()
+        if gw.v6 == v6 {
+            push_attr(RTA_GATEWAY, raw.view_of(), mut b)
+        } else {
+            let via: Vec<u8> = []
+            push_le((if gw.v6 { AF_INET6 } else { AF_INET }).to_u64(), 2u64, mut via)
+            push_all(raw.view_of(), mut via)
+            push_attr(RTA_VIA, via.view_of(), mut b)
+        }
+    }
+    if r.oif != 0u32 { push_attr_u32(RTA_OIF, r.oif, mut b) }
+    if !r.labels.is_empty() {
+        let kind: Vec<u8> = []
+        push_le(LWTUNNEL_ENCAP_MPLS.to_u64(), 2u64, mut kind)
+        push_attr(RTA_ENCAP_TYPE, kind.view_of(), mut b)
+        let stack: Vec<u8> = label_stack(r.labels)
+        let encap: Vec<u8> = []
+        push_attr(MPLS_IPTUNNEL_DST, stack.view_of(), mut encap)
+        push_attr(RTA_ENCAP | NLA_F_NESTED, encap.view_of(), mut b)
+    }
+    b
+}
+
+/// Add a route, or replace the one with the same prefix, table and metric.
+pub fn encode_route_set(r: KernelRoute, seq: u32) -> Vec<u8> {
+    nl_message(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, seq, route_body(r))
+}
+
+/// Remove a route. Protocol and metric are part of the match, so routes of others stay.
+pub fn encode_route_del(table: u32, dst: IpNet, protocol: u8, metric: u32, seq: u32) -> Vec<u8> {
+    // Kind 0 matches every kind of route.
+    nl_message(RTM_DELROUTE, NLM_F_ACK, seq, route_body(KernelRoute { table, dst, protocol, metric, kind: 0u8 }))
+}
+
+/// Label route: remove the label and hand the packet to a VRF device.
+fn label_body(label: u32, oif: u32) -> Vec<u8> {
+    let b: Vec<u8> = [AF_MPLS, 20u8, 0u8, 0u8, RT_TABLE_MAIN.to_u8(), RTPROT_BGP, RT_SCOPE_UNIVERSE, RTN_UNICAST]
+    push_le(0u64, 4u64, mut b)
+    let raw: Vec<u8> = label_stack([label])
+    push_attr(RTA_DST, raw.view_of(), mut b)
+    if oif != 0u32 { push_attr_u32(RTA_OIF, oif, mut b) }
+    b
+}
+
+pub fn encode_label_set(label: u32, oif: u32, seq: u32) -> Vec<u8> {
+    nl_message(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE, seq, label_body(label, oif))
+}
+
+pub fn encode_label_del(label: u32, seq: u32) -> Vec<u8> {
+    nl_message(RTM_DELROUTE, NLM_F_ACK, seq, label_body(label, 0u32))
+}
+
+fn link_header(index: u32, up: bool) -> Vec<u8> {
+    let b: Vec<u8> = [AF_UNSPEC, 0u8, 0u8, 0u8]
+    push_le(index.to_u64(), 4u64, mut b)
+    let flag: u64 = if up { IFF_UP.to_u64() } else { 0u64 }
+    push_le(flag, 4u64, mut b)
+    push_le(flag, 4u64, mut b)
+    b
+}
+
+/// Create a VRF device for a routing table and switch it on.
+pub fn encode_vrf_add(name: str, table: u32, seq: u32) -> Vec<u8> {
+    let b: Vec<u8> = link_header(0u32, true)
+    let label: Vec<u8> = []
+    let text: [u8] = name
+    push_all(text, mut label)
+    label.push(0u8)
+    push_attr(IFLA_IFNAME, label.view_of(), mut b)
+    let data: Vec<u8> = []
+    push_attr_u32(IFLA_VRF_TABLE, table, mut data)
+    let info: Vec<u8> = []
+    let kind: [u8; 3] = ['v', 'r', 'f']
+    push_attr(IFLA_INFO_KIND, kind, mut info)
+    push_attr(IFLA_INFO_DATA | NLA_F_NESTED, data.view_of(), mut info)
+    push_attr(IFLA_LINKINFO | NLA_F_NESTED, info.view_of(), mut b)
+    nl_message(RTM_NEWLINK, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, seq, b)
+}
+
+pub fn encode_link_up(index: u32, seq: u32) -> Vec<u8> {
+    nl_message(RTM_NEWLINK, NLM_F_ACK, seq, link_header(index, true))
+}
+
+pub fn encode_link_del(index: u32, seq: u32) -> Vec<u8> {
+    nl_message(RTM_DELLINK, NLM_F_ACK, seq, link_header(index, false))
+}
+
+/// A message that the kernel ignores. Sending it gives the socket an address.
+pub fn encode_noop() -> Vec<u8> {
+    nl_message(NLMSG_NOOP, 0u16, 0u32, [])
+}
+
+/// Ask for a listing: `RTM_GETROUTE`, `RTM_GETADDR` or `RTM_GETLINK`.
+pub fn encode_dump(typ: u16, family: u8, seq: u32) -> Vec<u8> {
+    let b: Vec<u8> = [family]
+    let size: u64 = if typ == RTM_GETROUTE { 12u64 } else if typ == RTM_GETADDR { 8u64 } else { 16u64 }
+    while b.len() < size { b.push(0u8) }
+    nl_message(typ, NLM_F_DUMP, seq, b)
+}
+
+/// Attributes of a message part, as (type without flags, start, end). Stops at a malformed one.
+fn parse_attrs(b: [u8], from_at: u64) -> Vec<(u16, u64, u64)> {
+    let out: Vec<(u16, u64, u64)> = []
+    let at: u64 = from_at
+    while at + 4u64 <= b.len() {
+        let len: u64 = read_le(b[at..at + 2u64])
+        if len < 4u64 || at + len > b.len() { break }
+        out.push((read_le(b[at + 2u64..at + 4u64]).to_u16() & NLA_TYPE_MASK, at + 4u64, at + len))
+        at += (len + 3u64) / 4u64 * 4u64
+    }
+    out
+}
+
+/// Where a route goes: the attributes shared by a route and by each hop of a multipath route.
+fn read_hop(b: [u8], attrs: Vec<(u16, u64, u64)>, mut r: KernelRoute) {
+    for (t, from_at, to_at) in attrs {
+        let v: [u8] = b[from_at..to_at]
+        if t == RTA_GATEWAY {
+            r.gateway = IpKey.from_octets(v)
+        } else if t == RTA_VIA && v.len() > 2u64 {
+            r.gateway = IpKey.from_octets(v[2u64..v.len()])
+        } else if t == RTA_OIF && v.len() == 4u64 {
+            r.oif = read_le(v).to_u32()
+        } else if t == RTA_ENCAP {
+            // Of the tunnel types only MPLS matters; `RTA_ENCAP_TYPE` is checked by the caller.
+            for (it, ifrom, ito) in parse_attrs(v, 0u64) {
+                if it == MPLS_IPTUNNEL_DST { r.labels = parse_label_stack(v[ifrom..ito]) }
+            }
+        }
+    }
+}
+
+fn is_mpls_encap(b: [u8], attrs: Vec<(u16, u64, u64)>) -> bool {
+    for (t, from_at, to_at) in attrs {
+        if t == RTA_ENCAP_TYPE { return read_le(b[from_at..to_at]) == LWTUNNEL_ENCAP_MPLS.to_u64() }
+    }
+    true
+}
+
+/// `None` for other address families, cached routes, and routes through a tunnel we do not know.
+fn decode_route(b: [u8]) -> Option<KernelRoute> {
+    if b.len() < 12u64 || (b[0u64] != AF_INET && b[0u64] != AF_INET6) { return .None }
+    let flags: u32 = read_le(b[8u64..12u64]).to_u32()
+    if (flags & RTM_F_CLONED) != 0u32 { return .None }
+    let v6: bool = b[0u64] == AF_INET6
+    let r: KernelRoute = KernelRoute {
+        table: b[4u64].to_u32(),
+        dst: IpNet { addr: IpKey { v6, hi: 0u64, lo: 0u64 }, len: b[1u64] },
+        protocol: b[5u64],
+        kind: b[7u64],
+        gone: (flags & RTNH_F_GONE) != 0u32,
+    }
+    let attrs: Vec<(u16, u64, u64)> = parse_attrs(b, 12u64)
+    if !is_mpls_encap(b, attrs) { return .None }
+    read_hop(b, attrs, mut r)
+    for (t, from_at, to_at) in attrs {
+        let v: [u8] = b[from_at..to_at]
+        if t == RTA_DST {
+            let .Some(a) = IpKey.from_octets(v) else { return .None }
+            r.dst.addr = a
+        } else if t == RTA_TABLE && v.len() == 4u64 {
+            r.table = read_le(v).to_u32()
+        } else if t == RTA_PRIORITY && v.len() == 4u64 {
+            r.metric = read_le(v).to_u32()
+        } else if t == RTA_MULTIPATH {
+            // struct rtnexthop: length, flags, hops, interface; then the attributes of the hop.
+            let at: u64 = 0u64
+            r.gone = true
+            while at + 8u64 <= v.len() {
+                let len: u64 = read_le(v[at..at + 2u64])
+                if len < 8u64 || at + len > v.len() { break }
+                if (v[at + 2u64].to_u32() & RTNH_F_GONE) == 0u32 {
+                    let hop: [u8] = v[at..at + len]
+                    let hop_attrs: Vec<(u16, u64, u64)> = parse_attrs(hop, 8u64)
+                    if is_mpls_encap(hop, hop_attrs) {
+                        r.oif = read_le(hop[4u64..8u64]).to_u32()
+                        read_hop(hop, hop_attrs, mut r)
+                        r.gone = false
+                        break
+                    }
+                }
+                at += (len + 3u64) / 4u64 * 4u64
+            }
+        }
+    }
+    .Some(r)
+}
+
+fn decode_link(b: [u8]) -> Option<KernelLink> {
+    if b.len() < 16u64 { return .None }
+    let l: KernelLink = KernelLink {
+        index: read_le(b[4u64..8u64]).to_u32(),
+        name: "",
+        up: (read_le(b[8u64..12u64]).to_u32() & IFF_UP) != 0u32,
+    }
+    for (t, from_at, to_at) in parse_attrs(b, 16u64) {
+        let v: [u8] = b[from_at..to_at]
+        if t == IFLA_IFNAME && !v.is_empty() {
+            l.name = std.bytes.to_str(v[0u64..v.len() - 1u64]) ?? ""
+        } else if t == IFLA_MASTER && v.len() == 4u64 {
+            l.master = read_le(v).to_u32()
+        } else if t == IFLA_LINKINFO {
+            let is_vrf: bool = false
+            for (it, ifrom, ito) in parse_attrs(v, 0u64) {
+                let iv: [u8] = v[ifrom..ito]
+                if it == IFLA_INFO_KIND {
+                    // With or without the final zero.
+                    is_vrf = iv.len() >= 3u64 && iv.len() <= 4u64 && iv[0u64] == 'v' && iv[1u64] == 'r' && iv[2u64] == 'f'
+                } else if it == IFLA_INFO_DATA && is_vrf {
+                    for (dt, dfrom, dto) in parse_attrs(iv, 0u64) {
+                        if dt == IFLA_VRF_TABLE { l.vrf_table = .Some(read_le(iv[dfrom..dto]).to_u32()) }
+                    }
+                }
+            }
+        }
+    }
+    .Some(l)
+}
+
+fn decode_addr(b: [u8]) -> Option<KernelAddr> {
+    if b.len() < 8u64 || (b[0u64] != AF_INET && b[0u64] != AF_INET6) { return .None }
+    let own: Option<IpKey> = .None
+    for (t, from_at, to_at) in parse_attrs(b, 8u64) {
+        // On a point-to-point link `IFA_ADDRESS` is the other end.
+        if t == IFA_LOCAL || (t == IFA_ADDRESS && own is .None) { own = IpKey.from_octets(b[from_at..to_at]) }
+    }
+    let .Some(addr) = own else { return .None }
+    .Some(KernelAddr { index: read_le(b[4u64..8u64]).to_u32(), addr, len: b[1u64] })
+}
+
+/// Everything in one datagram from the kernel. Messages we have no use for are left out.
+pub fn decode_netlink(b: [u8]) -> Vec<KernelEvent> {
+    let out: Vec<KernelEvent> = []
+    let at: u64 = 0u64
+    while at + 16u64 <= b.len() {
+        let len: u64 = read_le(b[at..at + 4u64])
+        if len < 16u64 || at + len > b.len() {
+            out.push(.Lost)
+            break
+        }
+        let typ: u16 = read_le(b[at + 4u64..at + 6u64]).to_u16()
+        let flags: u16 = read_le(b[at + 6u64..at + 8u64]).to_u16()
+        let seq: u32 = read_le(b[at + 8u64..at + 12u64]).to_u32()
+        let body: [u8] = b[at + 16u64..at + len]
+        // The kernel marks one message of a listing, not always the last, when it is inconsistent.
+        if typ == NLMSG_OVERRUN || (flags & NLM_F_DUMP_INTR) != 0u16 { out.push(.Lost) }
+        if typ == NLMSG_DONE {
+            out.push(.Done { seq })
+        } else if typ == NLMSG_ERROR && body.len() >= 4u64 {
+            // Negative errno in two's complement.
+            let raw: u64 = read_le(body[0u64..4u64])
+            out.push(.Ack { seq, errno: if raw == 0u64 { 0 } else { (0x1_0000_0000u64 - raw).to_i32() } })
+        } else if typ == RTM_NEWROUTE || typ == RTM_DELROUTE {
+            if decode_route(body) is .Some(r) {
+                r.replaces = typ == RTM_NEWROUTE && (flags & NLM_F_REPLACE) != 0u16
+                out.push(if typ == RTM_NEWROUTE { .RouteAdded(r.clone()) } else { .RouteRemoved(r.clone()) })
+            }
+        } else if typ == RTM_NEWLINK || typ == RTM_DELLINK {
+            if decode_link(body) is .Some(l) {
+                out.push(if typ == RTM_NEWLINK { .LinkAdded(l.clone()) } else { .LinkRemoved(l.index) })
+            }
+        } else if typ == RTM_NEWADDR || typ == RTM_DELADDR {
+            if decode_addr(body) is .Some(a) {
+                out.push(if typ == RTM_NEWADDR { .AddrAdded(a) } else { .AddrRemoved(a) })
+            }
+        }
+        at += (len + 3u64) / 4u64 * 4u64
+    }
+    out
+}

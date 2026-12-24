@@ -1,0 +1,474 @@
+/// VRFs: route targets, labels, choice over route distinguishers, and what peers receive.
+namespace bloodybgp
+
+fn tv_vrf(name: str, id: u32, rd: str, import_rt: Vec<str>, export_rt: Vec<str>) -> Vrf fails { std.Malformed } {
+    let v: Vrf = Vrf { name: name.clone(), id, rd: parse_rd(rd)? }
+    for s in import_rt { v.import_rt.push(parse_route_target(s)?) }
+    for s in export_rt { v.export_rt.push(parse_route_target(s)?) }
+    v
+}
+
+fn tv_add(mut d: DaemonState, name: str, id: u32, rd: str, import_rt: Vec<str>, export_rt: Vec<str>) -> Vrf fails { std.Malformed } {
+    match d.add_vrf(tv_vrf(name, id, rd, import_rt, export_rt)?) {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            assert e.text() == ""
+            fail std.Malformed { at: 0u64 }
+        },
+    }
+}
+
+/// A VPN UPDATE as a peer would send it.
+fn tv_reach(rd: str, prefix: str, label: u32, rts: Vec<str>, local_pref: u32) -> UpdateMessage fails { std.Malformed } {
+    let ecs: Vec<ExtCommunity> = []
+    for s in rts { ecs.push(parse_route_target(s)?) }
+    let n: FamilyNlri = fam_vpn_nlri(rd, prefix, label)?
+    let hop: Vec<u8> = family_next_hop_octets(n.family, [192u8, 0u8, 2u8, 1u8])
+    let attrs: Vec<PathAttr> = [
+        .MpReachFamily { family: n.family, next_hop: hop, nlri: [n] },
+        .Origin(.Igp),
+        .AsPath([]),
+        .LocalPref(local_pref),
+    ]
+    if !ecs.is_empty() { attrs.push(.ExtCommunities(ecs)) }
+    UpdateMessage { withdrawn: [], attrs, nlri: [] }
+}
+
+fn tv_unreach(rd: str, prefix: str) -> UpdateMessage fails { std.Malformed } {
+    let n: FamilyNlri = fam_vpn_nlri(rd, prefix, 0u32)?
+    UpdateMessage { withdrawn: [], attrs: [.MpUnreachFamily { family: n.family, withdrawn: [n] }], nlri: [] }
+}
+
+/// A daemon in AS 65001 with internal peers 10.0.0.2 and 10.0.0.3 that take every family.
+fn tv_daemon() -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    for t in ["10.0.0.2", "10.0.0.3"] {
+        let ip: u32 = parse_ipv4(t)?
+        assert d.add_peer(fam_peer_cfg(ip, 65001u32))
+        let _ = fam_up(mut d, ip, 65001u32, ALL_FAMILIES, 1u64)
+    }
+    d
+}
+
+fn tv_best(d: DaemonState, table_id: u32, prefix: str) -> str fails { std.Malformed } {
+    let (octets, len, is_v6): (Vec<u8>, u8, bool) = parse_prefix_octets(prefix)?
+    match d.vrf_best_route(table_id, is_v6, octets, len) {
+        .Some(p) => "${p.nlri.to_text()} ${vpn_nlri_label(p.nlri) ?? 0u32}",
+        .None => "",
+    }
+}
+
+/// A local customer route, tagged as every API does it.
+fn tv_local(v: Vrf, prefix: str, now: u64) -> FamilyPath fails { std.Malformed } {
+    let (octets, len, is_v6): (Vec<u8>, u8, bool) = parse_prefix_octets(prefix)?
+    let nlri: FamilyNlri = v.vpn_nlri(is_v6, octets, len)
+    let ecs: Vec<ExtCommunity> = []
+    v.tag(mut ecs)
+    FamilyPath {
+        next_hop: family_next_hop_octets(nlri.family, [1u8, 1u8, 1u8, 1u8]), nlri, peer_ip: 0u32, peer_bgp_id: 0u32,
+        is_ibgp: false, origin: .Igp, as_path: [], ext_communities: ecs, received_at_ms: now, is_local: true,
+    }
+}
+
+test "VRF names, route targets and route distinguishers" {
+    assert vrf_name_problem("red") is .None
+    assert vrf_name_problem("abcdefghijklmno") is .None
+    for bad in ["", "abcdefghijklmnop", "a/b", "a b", "a:b", ".", "..", "a\tb"] {
+        assert vrf_name_problem(bad) is .Some(_)
+    }
+    assert parse_route_target("65000:1")?.raw == 0x0002_fde8_0000_0001u64
+    assert parse_route_target("rt:1.2.3.4:5")?.raw == 0x0102_0102_0304_0005u64
+    assert parse_route_target("70000:7")?.raw == 0x0202_0001_1170_0007u64
+    for bad in ["", "65000", "65000:1:2", "70000:65536", "0x0003fde800000001", "0x4002fde800000001"] {
+        assert (try parse_route_target(bad)) is .Err(_)
+    }
+    // A 4-octet AS number that would also fit in two octets keeps its type.
+    for raw in [0x0002_fde8_0000_0001u64, 0x0102_0102_0304_0005u64, 0x0202_0001_1170_0007u64, 0x0202_0000_0064_0007u64] {
+        assert parse_route_target(format_route_target(ExtCommunity { raw }))?.raw == raw
+    }
+    for raw in [0x0000_fde8_0000_0001u64, 0x0001_0102_0304_0005u64, 0x0002_0001_1170_0007u64, 0x0002_0000_0064_0007u64] {
+        assert parse_rd(format_rd_exact(RouteDistinguisher { raw }))?.raw == raw
+    }
+}
+
+test "a VRF imports only by transitive route targets" {
+    let v: Vrf = tv_vrf("red", 0u32, "65000:1", ["65000:1"], [])?
+    assert v.can_import([ExtCommunity { raw: 0x0002_fde8_0000_0001u64 }])
+    // Another target, the non-transitive twin, a route origin, and a value that is no target at all.
+    for raw in [0x0002_fde8_0000_0002u64, 0x4002_fde8_0000_0001u64, 0x0003_fde8_0000_0001u64, 0x030c_0000_0000_0008u64] {
+        assert !v.can_import([ExtCommunity { raw }])
+    }
+    assert !v.can_import([])
+    // Even if a target of another type got into the list, it does not count.
+    v.import_rt.push(ExtCommunity { raw: 0x4002_fde8_0000_0009u64 })
+    assert !v.can_import([ExtCommunity { raw: 0x4002_fde8_0000_0009u64 }])
+}
+
+test "VRF add and delete: names, tables and labels" {
+    let d: DaemonState = tv_daemon()?
+    let red: Vrf = tv_add(mut d, "red", 100u32, "65000:1", ["65000:1"], ["65000:1"])?
+    let blue: Vrf = tv_add(mut d, "blue", 0u32, "65000:2", [], [])?
+    assert red.label == 16u32 && blue.label == 17u32
+    assert d.add_vrf(tv_vrf("red", 7u32, "65000:9", [], [])?) is .Err(.Exists(_))
+    assert d.add_vrf(tv_vrf("green", 100u32, "65000:9", [], [])?) is .Err(.Exists(_))
+    assert d.add_vrf(tv_vrf("local", 255u32, "65000:9", [], [])?) is .Err(.Invalid(_))
+    assert d.add_vrf(tv_vrf("a/b", 0u32, "65000:9", [], [])?) is .Err(.Invalid(_))
+    let odd: Vrf = tv_vrf("odd", 0u32, "65000:9", [], [])?
+    odd.export_rt.push(ExtCommunity { raw: 0x0003_fde8_0000_0001u64 })
+    assert d.add_vrf(move odd) is .Err(.Invalid(_))
+    // Two VRFs without a table, and with the same route distinguisher, are fine.
+    let green: Vrf = tv_add(mut d, "green", 0u32, "65000:2", [], [])?
+    assert green.label == 18u32
+    assert d.vrfs.len() == 3u64
+    // A label is not handed out again while others are fresh, and never while it is in use.
+    assert d.delete_vrf("red")
+    assert !d.delete_vrf("red")
+    assert tv_add(mut d, "red", 100u32, "65000:1", [], [])?.label == 19u32
+    d.vrf_tables.next_label = VRF_LABEL_MAX
+    assert tv_add(mut d, "x1", 0u32, "65000:3", [], [])?.label == VRF_LABEL_MAX
+    // 16 is free since "red" went; 17 to 19 are taken.
+    assert tv_add(mut d, "x2", 0u32, "65000:3", [], [])?.label == 16u32
+    assert tv_add(mut d, "x3", 0u32, "65000:3", [], [])?.label == 20u32
+}
+
+test "VRF route choice goes over every route distinguisher" {
+    let d: DaemonState = tv_daemon()?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let _ = tv_add(mut d, "red", 100u32, "65000:1", ["65000:1"], [])?
+    // The same customer prefix from two routers, each with its own route distinguisher.
+    let _ = d.on_peer_message(a, .Update(tv_reach("65000:11", "10.1.0.0/16", 111u32, ["65000:1"], 200u32)?), 5u64)
+    let _ = d.on_peer_message(b, .Update(tv_reach("65000:12", "10.1.0.0/16", 112u32, ["65000:1"], 100u32)?), 5u64)
+    let _ = d.on_peer_message(b, .Update(tv_reach("65000:13", "10.1.0.0/16", 113u32, ["65000:7"], 900u32)?), 5u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:11:10.1.0.0/16 111"
+    assert d.vrf_prefixes(100u32) == [(false, [10u8, 1u8], 16u8)]
+    // Withdrawing the best falls back to the other route distinguisher.
+    let _ = d.on_peer_message(a, .Update(tv_unreach("65000:11", "10.1.0.0/16")?), 6u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:12:10.1.0.0/16 112"
+    // A better one comes back, then its peer goes away for good.
+    let _ = d.on_peer_message(a, .Update(tv_reach("65000:11", "10.1.0.0/16", 111u32, ["65000:1"], 200u32)?), 7u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:11:10.1.0.0/16 111"
+    d.drop_family_routes(a)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:12:10.1.0.0/16 112"
+    // A route that loses its target leaves the VRF, but not the VPN table.
+    let _ = d.on_peer_message(b, .Update(tv_reach("65000:12", "10.1.0.0/16", 112u32, ["65000:7"], 100u32)?), 8u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == ""
+    assert d.vrf_prefixes(100u32).is_empty()
+    assert d.family_routes(FAM_VPNV4).len() == 2u64
+    // Unknown tables, and prefixes that make no sense.
+    assert d.vrf_prefixes(0u32).is_empty() && d.vrf_prefixes(7u32).is_empty()
+    assert d.vrf_best_route(100u32, false, [10u8], 16u8) is .None
+    assert d.vrf_best_route(100u32, false, [10u8, 1u8, 0u8, 0u8, 0u8], 33u8) is .None
+}
+
+test "a VRF uses a path that is not the best of its route distinguisher" {
+    let d: DaemonState = tv_daemon()?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    let _ = tv_add(mut d, "red", 100u32, "65000:1", ["65000:1"], [])?
+    let _ = d.on_peer_message(a, .Update(tv_reach("65000:11", "10.1.0.0/16", 111u32, ["65000:7"], 200u32)?), 5u64)
+    let _ = d.on_peer_message(b, .Update(tv_reach("65000:11", "10.1.0.0/16", 112u32, ["65000:1"], 100u32)?), 5u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:11:10.1.0.0/16 112"
+    // These two changes leave the best path of the VPN route alone.
+    let _ = d.on_peer_message(b, .Update(tv_reach("65000:11", "10.1.0.0/16", 113u32, ["65000:1"], 100u32)?), 6u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:11:10.1.0.0/16 113"
+    let _ = d.on_peer_message(b, .Update(tv_unreach("65000:11", "10.1.0.0/16")?), 7u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == ""
+}
+
+test "a VRF that comes late gets the routes that are there" {
+    let d: DaemonState = tv_daemon()?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let _ = d.on_peer_message(a, .Update(tv_reach("65000:12", "2001:db8:1::/48", 112u32, ["65000:1"], 100u32)?), 5u64)
+    let _ = d.on_peer_message(a, .Update(tv_reach("65000:11", "2001:db8:1::/48", 111u32, ["65000:1"], 100u32)?), 5u64)
+    let _ = d.on_peer_message(a, .Update(tv_reach("65000:11", "0.0.0.0/0", 111u32, ["65000:1", "65000:2"], 100u32)?), 5u64)
+    assert d.fam_rib.vpn_touched.is_empty()
+    let _ = tv_add(mut d, "red", 100u32, "65000:1", ["65000:1"], [])?
+    let _ = tv_add(mut d, "blue", 200u32, "65000:2", ["65000:2"], [])?
+    // Equal routes of one peer: the lower route distinguisher.
+    assert tv_best(d, 100u32, "2001:db8:1::/48")? == "65000:11:2001:db8:1::/48 111"
+    assert tv_best(d, 100u32, "0.0.0.0/0")? == "65000:11:0.0.0.0/0 111"
+    assert tv_best(d, 200u32, "2001:db8:1::/48")? == ""
+    assert d.vrf_prefixes(200u32) == [(false, [], 0u8)]
+    // Without a VRF nothing is tracked.
+    assert d.delete_vrf("red") && d.delete_vrf("blue")
+    assert d.vrf_tables.rds.is_empty()
+    let _ = d.on_peer_message(a, .Update(tv_unreach("65000:11", "0.0.0.0/0")?), 6u64)
+    assert d.fam_rib.vpn_touched.is_empty()
+}
+
+test "a route through a VRF reaches peers as a VPN route" {
+    let d: DaemonState = tv_daemon()?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let red: Vrf = tv_add(mut d, "red", 100u32, "65000:1", ["65000:1"], ["65000:1", "65000:3"])?
+    let _ = d.drain_peer_outbox(a)
+    assert d.inject_vrf_route(red, tv_local(red, "10.1.0.0/16", 5u64)?) is .Ok(_)
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    assert out.len() == 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message_with_opts(out[0u64], fam_wire_opts(), mut buf)
+    let hex: str = std.enc.hex_str(buf.view_of())
+    // MP_REACH_NLRI: AFI 1, SAFI 128, next hop with a zero route distinguisher; then length 104,
+    // label 16 with the bottom-of-stack bit, route distinguisher 0:65000:1, prefix 10.1.
+    assert hex.contains("0001800c00000000000000000101010100680001010000fde8000000010a01")
+    // EXTENDED_COMMUNITIES with both export targets.
+    assert hex.contains("c010100002fde8000000010002fde800000003")
+
+    assert d.inject_vrf_route(red, tv_local(red, "2001:db8:1::/48", 5u64)?) is .Ok(_)
+    let (out6, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+    let buf6: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message_with_opts(out6[0u64], fam_wire_opts(), mut buf6)
+    // RFC 4659: a 24-octet next hop, here an IPv4-mapped address.
+    assert std.enc.hex_str(buf6.view_of()).contains("00028018000000000000000000000000000000000000ffff0101010100880001010000fde80000000120010db80001")
+
+    // Deleting the VRF withdraws both, and leaves a route of the same name space alone.
+    let other: FamilyPath = tv_local(red, "10.9.0.0/16", 5u64)?
+    other.nlri = fam_vpn_nlri("65000:1", "10.9.0.0/16", 999u32)?
+    assert d.inject_family_route(move other) is .Ok(_)
+    let _ = d.drain_peer_outbox(a)
+    assert d.delete_vrf("red")
+    let (up, down): (Vec<str>, Vec<str>) = fam_sent(mut d, a)
+    down.sort_by { x, y => std.bytes.cmp(std.bytes.of_str(x).view_of(), std.bytes.of_str(y).view_of()) }
+    assert up.is_empty()
+    assert down == ["65000:1:10.1.0.0/16", "65000:1:2001:db8:1::/48"]
+    assert d.family_routes(FAM_VPNV4).len() == 1u64
+}
+
+test "VRFs with one route distinguisher keep their routes apart, and leak by target" {
+    let d: DaemonState = tv_daemon()?
+    let red: Vrf = tv_add(mut d, "red", 100u32, "65000:1", ["65000:8"], ["65000:1"])?
+    let blue: Vrf = tv_add(mut d, "blue", 200u32, "65000:1", ["65000:1"], [])?
+    assert d.inject_vrf_route(red, tv_local(red, "10.1.0.0/16", 5u64)?) is .Ok(_)
+    // A hub does not import its own target, but has its own routes (RFC 4364 section 4.3.2).
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:1:10.1.0.0/16 16"
+    assert tv_best(d, 200u32, "10.1.0.0/16")? == "65000:1:10.1.0.0/16 16"
+    // The table has room for one local route per route distinguisher and prefix.
+    assert d.inject_vrf_route(blue, tv_local(blue, "10.1.0.0/16", 6u64)?) is .Err(_)
+    assert !d.withdraw_vrf_route(blue, blue.vpn_nlri(false, [10u8, 1u8], 16u8))
+    assert d.inject_vrf_route(blue, tv_local(blue, "10.2.0.0/16", 6u64)?) is .Ok(_)
+    // Without an export target the route stays in its VRF.
+    assert tv_best(d, 100u32, "10.2.0.0/16")? == ""
+    assert d.delete_vrf("blue")
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:1:10.1.0.0/16 16"
+    assert d.family_routes(FAM_VPNV4).len() == 1u64
+    // The deleted VRF takes no more routes.
+    assert d.inject_vrf_route(blue, tv_local(blue, "10.2.0.0/16", 7u64)?) is .Err(_)
+    assert d.withdraw_vrf_route(red, red.vpn_nlri(false, [10u8, 1u8], 16u8))
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == ""
+    assert !d.withdraw_vrf_route(red, red.vpn_nlri(false, [10u8, 1u8], 16u8))
+}
+
+test "EVPN routes get the route distinguisher of the VRF" {
+    let v: Vrf = tv_vrf("red", 0u32, "65000:77", [], [])?
+    let mac: EvpnRoute = .MacIp { rd: parse_rd("1:1")?, esi: [0u8; 10].to_vec(), etag: 5u32, mac: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8], ip: [], label1: 7u32, label2: .None }
+    match v.evpn_nlri(mac.to_nlri()) {
+        .Ok(n) => assert n.to_text() == "[type:mac-ip][rd:65000:77][etag:5][mac:00:01:02:03:04:05][ip:]",
+        .Err(_) => assert false,
+    }
+    let ad: EvpnRoute = .EthernetAd { rd: parse_rd("1:1")?, esi: [1u8; 10].to_vec(), etag: 0u32, label: 7u32 }
+    assert v.evpn_nlri(ad.to_nlri()) is .Err(_)
+}
+
+/// What a VRF should use for a customer prefix, straight from the whole table.
+fn tv_expected(d: DaemonState, v: Vrf, customer: Vec<u8>) -> Option<FamilyPath> {
+    let all: Vec<FamilyPath> = d.fam_rib.list_family(FAM_VPNV4, false)
+    let win: Option<FamilyPath> = .None
+    for p in all {
+        if vpn_customer_key(p.nlri.table_key()) != customer || !v.takes(p) { continue }
+        if win is .Some(w) && !(compare_family_paths(p, w) is .Less) { continue }
+        win = .Some(p.clone())
+    }
+    win
+}
+
+test "VRF tables agree with a full scan after many random changes" {
+    let d: DaemonState = tv_daemon()?
+    let peers: Vec<u32> = [parse_ipv4("10.0.0.2")?, parse_ipv4("10.0.0.3")?]
+    let _ = tv_add(mut d, "red", 100u32, "65000:1", ["65000:1"], ["65000:1"])?
+    let seed: u64 = 12345u64
+    for step in 0u64..3000u64 {
+        seed = (seed * 1103515245u64 + 12345u64) & 0x7fff_ffffu64
+        let r: u64 = seed >> 8u64
+        let rd: str = "65000:${10u64 + r % 3u64}"
+        let prefix: str = "10.${(r >> 2u64) % 4u64}.0.0/16"
+        let from: u32 = peers[(r >> 4u64) % 2u64]
+        let what: u64 = (r >> 5u64) % 16u64
+        if what < 9u64 {
+            let rts: Vec<str> = if (r >> 9u64) % 3u64 == 0u64 { ["65000:1"] } else if (r >> 9u64) % 3u64 == 1u64 { ["65000:2"] } else { ["65000:1", "65000:2"] }
+            let _ = d.on_peer_message(from, .Update(tv_reach(rd, prefix, 100u32 + ((r >> 11u64) % 4u64).to_u32(), rts, 100u32 + ((r >> 13u64) % 3u64).to_u32())?), step + 10u64)
+        } else if what < 13u64 {
+            let _ = d.on_peer_message(from, .Update(tv_unreach(rd, prefix)?), step + 10u64)
+        } else if what == 13u64 {
+            if d.vrf_by_name("blue") is .Some(_) {
+                assert d.delete_vrf("blue")
+            } else {
+                let _ = tv_add(mut d, "blue", 200u32, "65000:2", ["65000:2"], ["65000:2"])?
+            }
+        } else if what == 14u64 {
+            for v in d.vrfs.clone() {
+                if r % 2u64 == 0u64 {
+                    assert d.inject_vrf_route(v, tv_local(v, prefix, step)?) is .Ok(_)
+                } else {
+                    let (o, l, _): (Vec<u8>, u8, bool) = parse_prefix_octets(prefix)?
+                    let _ = d.withdraw_vrf_route(v, v.vpn_nlri(false, o, l))
+                }
+            }
+        } else if step % 5u64 == 0u64 {
+            d.drop_family_routes(from)
+        }
+        for i in 0u64..d.vrfs.len() {
+            let v: Vrf = d.vrfs[i].clone()
+            let have: u64 = 0u64
+            for x in 0u8..4u8 {
+                let want: Option<FamilyPath> = tv_expected(d, v, [FAM_VPNV4, 16u8, 10u8, x])
+                assert same_family_route(d.vrf_best_route(v.id, false, [10u8, x], 16u8), want)
+                if want is .Some(_) { have += 1u64 }
+            }
+            assert d.vrf_prefixes(v.id).len() == have
+        }
+        assert d.fam_rib.vpn_touched.is_empty()
+    }
+}
+
+fn tv_views(res: http.Response) -> Vec<FamilyRouteView> fails { std.Malformed, std.json.Bad } {
+    std.json.decode<Vec<FamilyRouteView>>(std.bytes.to_str(res.body.as_bytes())?)?
+}
+
+test "VRFs over HTTP: add, list, routes, delete, errors" {
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "1.1.1.1")?)
+    let json: str = "Content-Type: application/json\r\n"
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
+        let red: str = r#"{"name":"red","id":100,"rd":"65000:1","import_rt":["65000:1"],"export_rt":["65000:1","rt:1.2.3.4:5"]}"#
+        let added: http.Response = http.call(http.Method.Post, "/vrfs", json, red)
+        assert added.status == 201u16
+        let v: VrfView = std.json.decode<VrfView>(std.bytes.to_str(added.body.as_bytes())?)?
+        assert v.name == "red" && v.id == 100u32 && v.rd == "65000:1" && v.label == 16u32
+        assert v.export_rt == ["65000:1", "1.2.3.4:5"]
+        assert http.call(http.Method.Post, "/vrfs", json, red).status == 409u16
+        assert http.call(http.Method.Post, "/vrfs", json, r#"{"name":"b","id":100,"rd":"65000:2"}"#).status == 409u16
+        for bad in [r#"{"name":"b"}"#, r#"{"name":"b","rd":""}"#, r#"{"name":"b","rd":"1"}"#, r#"{"name":"","rd":"1:1"}"#, r#"{"name":"b","rd":"1:1","import_rt":["x"]}"#, r#"{"name":"b","rd":"1:1","export_rt":["0x0003000100000001"]}"#] {
+            let s: u16 = http.call(http.Method.Post, "/vrfs", json, bad).status
+            assert s == 400u16 || s == 422u16
+        }
+        // A route with the fields of `POST /rib`, IPv4 and IPv6.
+        let r4: str = r#"{"vrf":"red","prefix":"10.1.0.0/16","next_hop":"0.0.0.0","communities":["65001:7"]}"#
+        assert http.call(http.Method.Post, "/rib", json, r4).status == 201u16
+        assert http.call(http.Method.Post, "/rib", json, r#"{"vrf":"red","prefix":"2001:db8:1::/48","next_hop":"2001:db8::9"}"#).status == 201u16
+        let rib: Vec<FamilyRouteView> = tv_views(http.call(http.Method.Get, "/vrfs/red/rib"))?
+        assert rib.len() == 2u64
+        assert rib[0u64].prefix == "10.1.0.0/16" && rib[0u64].rd == "65000:1" && rib[0u64].labels == [16u32]
+        assert rib[0u64].next_hop == "1.1.1.1" && rib[0u64].communities == ["65001:7"]
+        assert rib[0u64].ext_communities == ["rt:65000:1", "rt:1.2.3.4:5"]
+        assert rib[1u64].prefix == "2001:db8:1::/48" && rib[1u64].next_hop == "2001:db8::9"
+        // They are VPN routes, not routes of the global table.
+        assert tv_views(http.call(http.Method.Get, "/rib?family=vpnv4"))?.len() == 1u64
+        assert std.bytes.to_str(http.call(http.Method.Get, "/rib").body.as_bytes())? == "[]"
+        // EVPN takes the route distinguisher of the VRF, and the tunnel endpoint is this router.
+        assert http.call(http.Method.Post, "/rib?family=evpn", json, r#"{"vrf":"red","route_type":"multicast","ip":"192.0.2.1","pmsi_label":300,"next_hop":"0.0.0.0"}"#).status == 201u16
+        let evpn: Vec<FamilyRouteView> = tv_views(http.call(http.Method.Get, "/rib?family=evpn"))?
+        assert evpn[0u64].rd == "65000:1" && evpn[0u64].next_hop == "1.1.1.1"
+        assert evpn[0u64].other_attributes == ["22:0x000600012c01010101"]
+        for bad in [
+            r#"{"vrf":"red","prefix":"10.1.0.0/16","next_hop":"nope"}"#,
+            r#"{"vrf":"red","prefix":"10.1.0.0","next_hop":"0.0.0.0"}"#,
+            r#"{"vrf":"red","prefix":"10.1.0.0/16","next_hop":"0.0.0.0","rd":"1:1"}"#,
+        ] {
+            assert http.call(http.Method.Post, "/rib", json, bad).status == 400u16
+        }
+        assert http.call(http.Method.Post, "/rib?family=vpnv4", json, r4).status == 400u16
+        assert http.call(http.Method.Post, "/rib", json, r#"{"vrf":"blue","prefix":"10.1.0.0/16","next_hop":"0.0.0.0"}"#).status == 404u16
+        assert http.call(http.Method.Delete, "/rib", json, r#"{"vrf":"blue","prefix":"10.1.0.0/16"}"#).status == 404u16
+        assert http.call(http.Method.Delete, "/rib", json, r#"{"vrf":"red","prefix":"10.1.0.0/16"}"#).status == 204u16
+        assert http.call(http.Method.Delete, "/rib", json, r#"{"vrf":"red","prefix":"10.1.0.0/16"}"#).status == 404u16
+        // The VRF takes the rest of its routes along.
+        assert http.call(http.Method.Delete, "/vrfs/red").status == 204u16
+        assert http.call(http.Method.Delete, "/vrfs/red").status == 404u16
+        assert http.call(http.Method.Get, "/vrfs/red/rib").status == 404u16
+        assert std.bytes.to_str(http.call(http.Method.Get, "/vrfs").body.as_bytes())? == "[]"
+        assert tv_views(http.call(http.Method.Get, "/rib?family=vpnv6"))?.is_empty()
+        assert tv_views(http.call(http.Method.Get, "/rib?family=evpn"))?.is_empty()
+    }
+}
+
+fn tv_cfg(list: Vec<VrfConfig>) -> DaemonConfig {
+    DaemonConfig { vrfs: list.clone() }
+}
+
+test "VRFs in the configuration: load, export, change, errors" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let red: VrfConfig = VrfConfig { name: "red", id: 100u32, rd: "65000:1", import_rt: ["65000:1"], export_rt: ["65000:1"] }
+    let blue: VrfConfig = VrfConfig { name: "blue", rd: "0x0002000000640007", export_rt: ["0x0202000000640007"] }
+    assert apply_daemon_config(mut d, tv_cfg([red.clone(), blue.clone()]), 1u64) is .Ok(s) && s.vrfs == 2u64
+    assert export_daemon_config(d).vrfs == [red.clone(), blue.clone()]
+    let v: Vrf = d.vrf_by_name("red") ?? tv_vrf("none", 0u32, "1:1", [], [])?
+    assert d.inject_vrf_route(v, tv_local(v, "10.1.0.0/16", 5u64)?) is .Ok(_)
+    // The same file again, then other import targets: the routes and the label stay.
+    assert apply_daemon_config(mut d, tv_cfg([red.clone(), blue.clone()]), 2u64) is .Ok(_)
+    red.import_rt = ["65000:9"]
+    assert apply_daemon_config(mut d, tv_cfg([red.clone(), blue.clone()]), 3u64) is .Ok(_)
+    assert d.vrfs[0u64].label == v.label && d.vrfs[0u64].import_rt == [parse_route_target("65000:9")?]
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65000:1:10.1.0.0/16 16"
+    // Two VRFs can trade their tables in one step.
+    red.id = 0u32
+    blue.id = 100u32
+    assert apply_daemon_config(mut d, tv_cfg([red.clone(), blue.clone()]), 4u64) is .Ok(_)
+    assert d.vrf_by_name("blue") is .Some(b) && b.id == 100u32
+    assert d.family_routes(FAM_VPNV4).is_empty()
+    // A bad section changes nothing.
+    for bad in [
+        VrfConfig { name: "red", rd: "65000:3" },
+        VrfConfig { name: "x", id: 100u32, rd: "65000:3" },
+        VrfConfig { name: "x", rd: "65000" },
+        VrfConfig { name: "a b", rd: "65000:3" },
+        VrfConfig { name: "x", rd: "65000:3", import_rt: ["1"] },
+    ] {
+        assert apply_daemon_config(mut d, tv_cfg([red.clone(), blue.clone(), bad.clone()]), 5u64) is .Err(_)
+    }
+    assert d.vrfs.len() == 2u64
+    assert apply_daemon_config(mut d, tv_cfg([]), 6u64) is .Ok(_)
+    assert d.vrfs.is_empty()
+}
+
+test "bldctl vrf arguments" {
+    match parse_vrf_args(["red", "id", "100", "rd", "65000:1", "rt", "both", "65000:1", "65000:2", "import", "65000:3", "rt", "export", "1.2.3.4:5"]) {
+        .Ok(v) => {
+            assert v.name == "red" && v.id == 100u32 && v.rd == "65000:1"
+            assert v.import_rt == ["65000:1", "65000:2", "65000:3"]
+            assert v.export_rt == ["65000:1", "65000:2", "1.2.3.4:5"]
+        },
+        .Err(_) => assert false,
+    }
+    let bad: Vec<Vec<str>> = [[], ["red"], ["red", "rd"], ["red", "rd", "1:1", "rt"], ["red", "rd", "1:1", "rt", "65000:1"], ["red", "rd", "1:1", "rt", "both", "x"], ["red", "rd", "1:1", "colour"], ["red", "id", "x", "rd", "1:1"]]
+    for b in bad { assert parse_vrf_args(b) is .Err(_) }
+}
+
+test "bldctl vrf shows and changes VRFs" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    let cfg = http.ClientStubConfig.with_route(move cfg, http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/vrfs" }, 200u16,
+        r#"[{"name":"red","id":100,"rd":"65000:1","import_rt":["65000:1","65000:2"],"export_rt":[],"label":16,"routes":3}]"#))
+    let cfg = http.ClientStubConfig.with_route(move cfg, http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/vrfs" }, 201u16, "{}"))
+    let cfg = http.ClientStubConfig.with_route(move cfg, http.StubRoute.text(http.Method.Delete, http.StubMatch.Exact { path: "/vrfs/red" }, 204u16, ""))
+    let cfg = http.ClientStubConfig.with_route(move cfg, http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/rib" }, 201u16, "{}"))
+    let cfg = http.ClientStubConfig.with_route(move cfg, http.StubRoute.text(http.Method.Delete, http.StubMatch.Exact { path: "/rib" }, 204u16, ""))
+    let cfg = http.ClientStubConfig.with_route(move cfg, http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/vrfs/red/rib" }, 200u16,
+        r#"[{"family":"l3vpn-ipv4-unicast","nlri":"65000:1:10.1.0.0/16","nlri_hex":"","next_hop":"1.1.1.1","peer_ip":"local","origin":"igp","as_path":"","local_pref":100,"labels":[16]}]"#))
+    let at: str = "http://127.0.0.1:8080"
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, http.Client.Stub(move cfg) } {
+        assert run_bldctl(["vrf"], at) == 0u8
+        assert run_bldctl(["vrf", "red", "rib"], at) == 0u8
+        assert run_bldctl(["vrf", "rib", "red"], at) == 0u8
+        assert run_bldctl(["vrf", "add", "red", "rd", "65000:1", "rt", "both", "65000:1"], at) == 0u8
+        assert run_bldctl(["vrf", "red", "rib", "add", "10.1.0.0/16", "nexthop", "192.0.2.1", "community", "1:2"], at) == 0u8
+        assert run_bldctl(["vrf", "red", "rib", "del", "10.1.0.0/16"], at) == 0u8
+        assert run_bldctl(["vrf", "del", "red"], at) == 0u8
+        assert run_bldctl(["vrf", "del", "blue"], at) == 1u8
+        let wrong: Vec<Vec<str>> = [["vrf", "add"], ["vrf", "del"], ["vrf", "red"], ["vrf", "red", "rob"], ["vrf", "red", "rib", "add"], ["vrf", "red", "rib", "show"]]
+        for bad in wrong {
+            assert run_bldctl(bad, at) == 2u8
+        }
+        let text: str = std.sys.Stdio.Capture.stdout_text()?
+        for part in ["${pad_right("red", 17u64)}${pad_right("65000:1", 23u64)}${pad_right("100", 11u64)}16       3", "import 65000:1,65000:2", "export -", "65000:1:10.1.0.0/16", "added VRF red", "deleted VRF red", "withdrawn"] {
+            assert text.contains(part)
+        }
+    }
+}

@@ -14,6 +14,8 @@
 - [RPKI origin validation](rpki.md)
 - [Monitoring](monitoring.md)
 - [Address families](address-families.md)
+- [VRFs](vrf.md)
+- [System routes](system-routes.md)
 - [Graceful Restart](graceful-restart.md)
 - [TCP MD5 passwords](tcp-md5.md)
 - [Multihop and TTL security](multihop-ttl.md)

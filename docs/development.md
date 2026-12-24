@@ -16,6 +16,7 @@
 |---|---|
 | `src/packet` | Encoders and decoders for BGP messages |
 | `src/fsm` | The state machine of a peer |
+| `src/kernel` | The messages of the Linux kernel (netlink) |
 | `src/table` | Route tables, best route selection, and policies |
 | `src/daemon` | TCP connections, timers, and the common state |
 | `src/api` | The HTTP API |

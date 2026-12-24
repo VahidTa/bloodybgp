@@ -66,6 +66,24 @@ BloodyBGP accepts connections only from the addresses in its configuration. The 
    - The route has the community `NO_EXPORT` or `NO_ADVERTISE`.
    - The route came from the same peer.
 
+## A route is not in the Linux kernel
+
+1. Make sure that the status is `active`:
+
+   ```sh
+   bldctl kernel
+   ```
+
+2. Look for the route and the cause:
+
+   ```sh
+   bldctl kernel routes
+   ```
+
+3. If the cause is `not permitted (CAP_NET_ADMIN is needed)`, start the daemon as `root` or [set the capability](system-routes.md#enable-the-function).
+4. If the next hop is `unreachable`, add a kernel route to it. BGP routes do not make a next hop reachable.
+5. If the route is in the table but not in the list, make sure that it came from a peer. BloodyBGP does not install the routes that you added.
+
 ## The daemon does not start
 
 | Message | Correction |

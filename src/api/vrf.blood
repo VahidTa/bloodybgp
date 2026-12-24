@@ -1,0 +1,249 @@
+/// VRFs in the HTTP API and the configuration file.
+namespace bloodybgp
+
+/// One VRF, as in the `vrfs` section of the configuration and in `POST /vrfs`.
+@derive(std.Json, Eq, Show)
+pub struct VrfConfig {
+    pub name: str,
+    /// Linux routing table, or 0 for none.
+    pub id: u32 = 0u32,
+    pub rd: str,
+    pub import_rt: Vec<str> = [],
+    pub export_rt: Vec<str> = [],
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VrfView {
+    pub name: str,
+    pub id: u32 = 0u32,
+    pub rd: str,
+    pub import_rt: Vec<str> = [],
+    pub export_rt: Vec<str> = [],
+    /// MPLS label of the routes that enter through this VRF.
+    pub label: u32 = 0u32,
+    /// Customer prefixes with a usable route.
+    pub routes: u64 = 0u64,
+}
+
+fn route_target_texts(list: Vec<ExtCommunity>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in list { out.push(format_route_target(c)) }
+    out
+}
+
+fn parse_route_targets(list: Vec<str>) -> Result<Vec<ExtCommunity>, str> {
+    let out: Vec<ExtCommunity> = []
+    for s in list {
+        let .Ok(c) = (try parse_route_target(s)) else { return .Err("invalid route target: $s") }
+        if !out.contains(c) { out.push(c) }
+    }
+    .Ok(out)
+}
+
+/// Check the form of one VRF. [[vrf_problem]] checks it next to the others.
+pub fn vrf_from_config(c: VrfConfig) -> Result<Vrf, str> {
+    let .Ok(rd) = (try parse_rd(c.rd)) else { return .Err("invalid rd: ${c.rd}") }
+    let import_rt: Vec<ExtCommunity> = match parse_route_targets(c.import_rt) {
+        .Ok(l) => l.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let export_rt: Vec<ExtCommunity> = match parse_route_targets(c.export_rt) {
+        .Ok(l) => l.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    .Ok(Vrf { name: c.name.clone(), id: c.id, rd, import_rt, export_rt })
+}
+
+pub fn vrf_to_config(v: Vrf) -> VrfConfig {
+    VrfConfig {
+        name: v.name.clone(),
+        id: v.id,
+        rd: format_rd_exact(v.rd),
+        import_rt: route_target_texts(v.import_rt),
+        export_rt: route_target_texts(v.export_rt),
+    }
+}
+
+fn DaemonState.vrf_views(d: DaemonState) -> Vec<VrfView> {
+    let out: Vec<VrfView> = []
+    for i in 0u64..d.vrfs.len() {
+        let c: VrfConfig = vrf_to_config(d.vrfs[i])
+        out.push(VrfView {
+            name: c.name.clone(),
+            id: c.id,
+            rd: c.rd.clone(),
+            import_rt: c.import_rt.clone(),
+            export_rt: c.export_rt.clone(),
+            label: d.vrfs[i].label,
+            routes: d.vrf_tables.routes[i].best.len(),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------------------------
+
+/// Check the whole `vrfs` section without touching the daemon.
+fn parse_vrf_section(list: Vec<VrfConfig>) -> Result<Vec<Vrf>, str> {
+    let out: Vec<Vrf> = []
+    for c in list {
+        let v: Vrf = match vrf_from_config(c) {
+            .Ok(v) => v.clone(),
+            .Err(m) => return .Err("VRF ${c.name}: $m"),
+        }
+        if vrf_problem(v, out) is .Some(e) {
+            return .Err("VRF ${c.name}: ${e.text()}")
+        }
+        out.push(move v)
+    }
+    .Ok(out)
+}
+
+/// Make the VRFs those of `want`. A VRF that stays the same, or differs only in its import targets,
+/// keeps its label and the routes that were added to it. Any other change replaces it.
+fn DaemonState.reconcile_vrfs(mut d: DaemonState, want: Vec<Vrf>) {
+    let drop: Vec<str> = []
+    for have in d.vrfs {
+        let keep: bool = false
+        for w in want {
+            keep = keep || (w.name == have.name && w.id == have.id && w.rd == have.rd && w.export_rt == have.export_rt)
+        }
+        if !keep { drop.push(have.name.clone()) }
+    }
+    for name in drop {
+        let _ = d.delete_vrf(name)
+    }
+    for w in want {
+        match d.vrf_index(w.name) {
+            .Some(_) => d.set_vrf_import(w.name, w.import_rt),
+            .None => {
+                if d.add_vrf(w.clone()) is .Err(e) {
+                    d.log_lines.push("VRF ${w.name}: ${e.text()}")
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------------------------
+
+/// The VPN or EVPN route for a route that a request adds through a VRF. `family` is that of the
+/// query, where none means IPv4 or IPv6 unicast.
+fn vrf_path_from_request(v: Vrf, family: u8, req: FamilyRouteRequest, router_id: u32, now_ms: u64) -> Result<FamilyPath, str> {
+    let nlri: FamilyNlri = match vrf_nlri_from_request(v, family, req, false) {
+        .Ok(n) => n.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let full: FamilyRouteRequest = req.clone()
+    full.nlri_hex = std.enc.hex_str(nlri.raw.view_of())
+    // The unspecified address means "this router".
+    if (try parse_ip_octets(full.next_hop)) is .Ok(hop) && octets_all_zero(hop.view_of()) {
+        full.next_hop = format_ipv4(router_id)
+    }
+    match family_path_from_request(nlri.family, full, now_ms) {
+        .Ok(p) => {
+            let path: FamilyPath = p.clone()
+            v.tag(mut path.ext_communities)
+            .Ok(path)
+        },
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+fn vrf_nlri_from_request(v: Vrf, family: u8, req: FamilyRouteRequest, withdrawing: bool) -> Result<FamilyNlri, str> {
+    if family == FAM_EVPN {
+        let typed: FamilyRouteRequest = req.clone()
+        if typed.rd.is_empty() { typed.rd = "0:0" }
+        return match family_nlri_from_request(FAM_EVPN, typed, withdrawing) {
+            .Ok(n) => v.evpn_nlri(n),
+            .Err(m) => .Err(m.clone()),
+        }
+    }
+    if family != FAM_NONE {
+        return .Err("a VRF takes only ipv4, ipv6 and l2vpn-evpn routes")
+    }
+    if !req.rd.is_empty() || !req.labels.is_empty() || !req.nlri_hex.is_empty() {
+        return .Err("the VRF sets the rd and the label of the route")
+    }
+    let .Ok((octets, len, is_v6)) = (try parse_prefix_octets(req.prefix)) else { return .Err("invalid or missing prefix") }
+    .Ok(v.vpn_nlri(is_v6, octets, len))
+}
+
+fn vrf_not_found(name: str) -> http.Response {
+    http.Response.error_json(404u16, "not_found", "VRF $name not found")
+}
+
+fn vrf_rib_post(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, family: u8, req: FamilyRouteRequest, now_ms: u64) -> http.Response {
+    let (found, rid): (Option<Vrf>, u32) = std.sync.Shared.with_mutex(store, { d => (d.vrf_by_name(req.vrf), d.local.router_id) })
+    let .Some(v) = found else { return vrf_not_found(req.vrf) }
+    let path: FamilyPath = match vrf_path_from_request(v, family, req, rid, now_ms) {
+        .Ok(p) => p.clone(),
+        .Err(m) => return http.Response.error_json(400u16, "invalid_route", m),
+    }
+    let (view, res): (FamilyRouteView, Result<(), str>) = std.sync.Shared.with_mutex(store, { mut d =>
+        let view: FamilyRouteView = family_path_view(path, d.family_peer_name(path))
+        (view, d.inject_vrf_route(v, path.clone()))
+    })
+    match res {
+        .Ok(_) => http.Response.json(201u16, view),
+        .Err(m) => http.Response.error_json(400u16, "invalid_route", m),
+    }
+}
+
+fn vrf_rib_delete(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, family: u8, req: FamilyRouteRequest) -> http.Response {
+    let found: Option<Vrf> = std.sync.Shared.with_mutex(store, { d => d.vrf_by_name(req.vrf) })
+    let .Some(v) = found else { return vrf_not_found(req.vrf) }
+    let nlri: FamilyNlri = match vrf_nlri_from_request(v, family, req, true) {
+        .Ok(n) => n.clone(),
+        .Err(m) => return http.Response.error_json(400u16, "invalid_route", m),
+    }
+    if std.sync.Shared.with_mutex(store, { mut d => d.withdraw_vrf_route(v, nlri) }) {
+        http.Response.no_content()
+    } else {
+        http.Response.error_json(404u16, "not_found", "local route not found")
+    }
+}
+
+fn handle_vrf_post(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: http.Request) -> http.Response {
+    let payload: VrfConfig = try {
+        req.json<VrfConfig>()?
+    } catch {
+        http.Answered { answer } => return answer,
+    }
+    let v: Vrf = match vrf_from_config(payload) {
+        .Ok(v) => v.clone(),
+        .Err(m) => return http.Response.error_json(400u16, "invalid_vrf", m),
+    }
+    let (res, views): (Result<Vrf, VrfError>, Vec<VrfView>) = std.sync.Shared.with_mutex(store, { mut d =>
+        let r: Result<Vrf, VrfError> = d.add_vrf(v.clone())
+        (r, d.vrf_views())
+    })
+    match res {
+        .Ok(_) => http.Response.json(201u16, views[views.len() - 1u64]),
+        .Err(.Exists(m)) => http.Response.error_json(409u16, "vrf_exists", m),
+        .Err(.Invalid(m)) => http.Response.error_json(400u16, "invalid_vrf", m),
+    }
+}
+
+/// `GET /vrfs`, `POST /vrfs`, `DELETE /vrfs/{name}` and `GET /vrfs/{name}/rib`.
+fn handle_vrf_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: http.Request) -> http.Response {
+    let name: str = url_decode_param(req.param(0u64) ?? "")
+    match req.route_id() {
+        37u32 => http.Response.json(200u16, std.sync.Shared.with_mutex(store, { d => d.vrf_views() })),
+        38u32 => handle_vrf_post(store, req),
+        39u32 => if std.sync.Shared.with_mutex(store, { mut d => d.delete_vrf(name) }) { http.Response.no_content() } else { vrf_not_found(name) },
+        _ => {
+            let views: Option<Vec<FamilyRouteView>> = std.sync.Shared.with_mutex(store, { d =>
+                if d.vrf_index(name) is .None { .None } else { .Some(d.family_views(d.vrf_routes(name))) }
+            })
+            match views {
+                .Some(l) => http.Response.json(200u16, l),
+                .None => vrf_not_found(name),
+            }
+        },
+    }
+}

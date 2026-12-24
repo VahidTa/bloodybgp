@@ -27,7 +27,7 @@ BloodyBGP does not support server reflection. Thus, `grpcurl` must have the `.pr
 
 ## Supported calls
 
-The API has 59 calls. BloodyBGP supports 11 calls fully and 27 calls with limits. The other 21 calls give `UNIMPLEMENTED`.
+The API has 59 calls. BloodyBGP supports 13 calls fully and 29 calls with limits. The other 17 calls give `UNIMPLEMENTED`.
 
 If a request has a field that BloodyBGP cannot use, BloodyBGP refuses the request. The error gives the name of the field. There are two exceptions: `afi_safis[].config.enabled` and the `family` of `ListRpki` have no effect.
 
@@ -54,12 +54,13 @@ If a request has a field that BloodyBGP cannot use, BloodyBGP refuses the reques
 
 | Call | Support | Notes |
 |---|---|---|
-| `AddPath` | limits | All eight address families, only in the global table |
+| `AddPath` | limits | All eight address families in the global table. Three families in a [VRF](#vrfs) |
 | `AddPathStream` | limits | BloodyBGP applies each message when it arrives |
-| `DeletePath` | limits | By route, by UUID, all routes of a family, or all routes |
-| `ListPath` | limits | Global, adj-in, and adj-out. Exact, longer, shorter, and longest match |
-| `GetTable` | limits | Global, adj-in, and adj-out |
-| `AddVrf`, `DeleteVrf`, `ListVrf` | none | |
+| `DeletePath` | limits | By route, by UUID, all routes of a family, or all routes. In the global table or in a VRF |
+| `ListPath` | limits | Global, adj-in, adj-out, and VRF. Exact, longer, shorter, and longest match |
+| `GetTable` | limits | Global, adj-in, adj-out, and VRF |
+| `AddVrf` | limits | Refer to [VRFs](#vrfs) |
+| `DeleteVrf`, `ListVrf` | full | |
 
 ### Policies
 
@@ -81,7 +82,8 @@ If a request has a field that BloodyBGP cannot use, BloodyBGP refuses the reques
 | `EnableRpki`, `DisableRpki` | none | Add or remove the cache |
 | `AddBmp` | limits | The policy is `PRE`, `POST`, or `BOTH`. No statistics, `sys_name`, or `sys_descr` |
 | `DeleteBmp`, `ListBmp` | full | |
-| `EnableZebra`, `EnableMrt`, `DisableMrt` | none | |
+| `EnableZebra` | limits | Enables the [system routes](system-routes.md). Only `route_types` applies, as in RustyBGP |
+| `EnableMrt`, `DisableMrt` | none | |
 | `SetLogLevel` | none | |
 | `AddTcpAoKeychain`, `UpdateTcpAoKeychain`, `DeleteTcpAoKeychain`, `ListTcpAoKeychain` | none | |
 
@@ -171,6 +173,15 @@ You cannot add these attributes:
 - **Flowspec:** A route has no next hop. BloodyBGP ignores a next hop in the request.
 - **Flowspec validation:** A rule that fails the validation has the mark `filtered`. It is never the best route.
 
+### VRFs
+
+- `AddVrf` refuses a name or an `id` that a different VRF has. Refer to [VRFs](vrf.md) for the permitted values.
+- To add or remove a route in a VRF, set `vrf_id` to its name. IPv4 and IPv6 unicast routes and EVPN routes of the types 2 and 3 are permitted.
+- `DeletePath` with only a VRF removes the routes that you added to this VRF.
+- `ListPath` with the table type `VRF` and the name of the VRF shows all routes that the VRF accepts. A prefix has one entry for each route distinguisher. The IPv4 and IPv6 routes have no route distinguisher, label, or extended communities.
+- `best` shows the one route that the VRF selected for a prefix.
+- The field `vrf` of a peer is not supported.
+
 ### Filters
 
 | Family | Filter for `ListPath` |
@@ -257,6 +268,8 @@ BloodyBGP obeys the RFCs first, then GoBGP v4.12.0, then RustyBGP.
 
 | Subject | GoBGP | BloodyBGP | Cause |
 |---|---|---|---|
+| `DeletePath` with a VRF and without a route | Removes all local routes | Removes only the routes of the VRF | Safety. RustyBGP does the same |
+| `ListPath` with a VRF and `prefixes` | The filter is ignored | The filter is used | RustyBGP does the same |
 | `source_asn`, `source_id`, `neighbor_ip`, `identifier`, `no_implicit_withdraw` | Used or ignored | Refused | A local route always comes from the daemon |
 | Different families in one request | Not always examined | `INVALID_ARGUMENT` | The request is not clear |
 | Route that is too large for one UPDATE message | Accepted | Refused | BGP cannot send it (RFC 4271) |

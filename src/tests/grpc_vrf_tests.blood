@@ -1,0 +1,207 @@
+/// VRFs through the gRPC API.
+namespace bloodybgp
+
+fn tgv_rt(asn: u32, n: u32) -> api.RouteTarget {
+    api.RouteTarget { rt: .Some(.TwoOctetAsSpecific(api.TwoOctetAsSpecificExtended { is_transitive: true, sub_type: 2u32, asn, local_admin: n })) }
+}
+
+fn tgv_rd(asn: u32, n: u32) -> Option<api.RouteDistinguisher> {
+    .Some(api.RouteDistinguisher { rd: .Some(.TwoOctetAsn(api.RouteDistinguisherTwoOctetASN { admin: asn, assigned: n })) })
+}
+
+fn tgv_vrf(name: str, id: u32, n: u32) -> api.Vrf {
+    api.Vrf { name: name.clone(), id, rd: tgv_rd(65000u32, n), import_rt: [tgv_rt(65000u32, n)], export_rt: [tgv_rt(65000u32, n)] }
+}
+
+fn tgv_add_vrf(v: api.Vrf) -> Vec<u8> {
+    api.AddVrfRequest.encode(api.AddVrfRequest { vrf: .Some(v.clone()) })
+}
+
+fn tgv_add_path(vrf: str, p: api.Path) -> Vec<u8> {
+    api.AddPathRequest.encode(api.AddPathRequest { table_type: .Vrf, vrf_id: vrf.clone(), path: .Some(p.clone()) })
+}
+
+fn tgv_v4() -> Option<api.Family> { .Some(api.Family { afi: .Ip, safi: .Unicast }) }
+fn tgv_v6() -> Option<api.Family> { .Some(api.Family { afi: .Ip6, safi: .Unicast }) }
+fn tgv_evpn() -> Option<api.Family> { .Some(api.Family { afi: .L2vpn, safi: .Evpn }) }
+
+fn tgv_list(vrf: str, family: Option<api.Family>, lookups: Vec<api.TableLookupPrefix>) -> api.ListPathRequest {
+    api.ListPathRequest { table_type: .Vrf, name: vrf.clone(), family: family.clone(), prefixes: lookups.clone() }
+}
+
+/// A VPNv4 path from a peer, put straight into the daemon.
+fn tgv_learn(c: TgClient, from: str, u: UpdateMessage) fails { std.Malformed } {
+    let ip: u32 = parse_ipv4(from)?
+    let _ = std.sync.Shared.with_mutex(c.store, { mut d => d.on_peer_message(ip, .Update(u.clone()), 50u64).len() })
+}
+
+test "gRPC AddVrf, ListVrf and DeleteVrf" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "10.0.0.1")?, ApiAuth.open())
+        defer tg_close(move c)
+        let red: api.Vrf = tgv_vrf("red", 100u32, 1u32)
+        // The other two layouts of a route distinguisher and a route target.
+        let blue: api.Vrf = api.Vrf {
+            name: "blue",
+            rd: .Some(api.RouteDistinguisher { rd: .Some(.IpAddress(api.RouteDistinguisherIPAddress { admin: "1.2.3.4", assigned: 5u32 })) }),
+            import_rt: [api.RouteTarget { rt: .Some(.Ipv4AddressSpecific(api.IPv4AddressSpecificExtended { is_transitive: true, sub_type: 2u32, address: "1.2.3.4", local_admin: 6u32 })) }],
+            export_rt: [api.RouteTarget { rt: .Some(.FourOctetAsSpecific(api.FourOctetAsSpecificExtended { is_transitive: true, sub_type: 2u32, asn: 70000u32, local_admin: 7u32 })) }],
+        }
+        let _ = tg_ok(mut c, .AddVrf, tgv_add_vrf(red))?
+        let _ = tg_ok(mut c, .AddVrf, tgv_add_vrf(blue))?
+        let all: Vec<api.Vrf> = []
+        for m in tg_ok(mut c, .ListVrf, [])? {
+            if api.ListVrfResponse.decode(m.view_of(), TG_LIMITS.clone())?.vrf is .Some(v) { all.push(v.clone()) }
+        }
+        assert all == [red.clone(), blue.clone()]
+        let one: Vec<Vec<u8>> = tg_ok(mut c, .ListVrf, api.ListVrfRequest.encode(api.ListVrfRequest { name: "blue" }))?
+        assert one.len() == 1u64
+        assert tg_ok(mut c, .ListVrf, api.ListVrfRequest.encode(api.ListVrfRequest { name: "green" }))?.is_empty()
+
+        // ALREADY_EXISTS for the name and for the Linux table.
+        assert tg_code(mut c, .AddVrf, tgv_add_vrf(red))? == "6"
+        assert tg_code(mut c, .AddVrf, tgv_add_vrf(tgv_vrf("green", 100u32, 3u32)))? == "6"
+        // INVALID_ARGUMENT: nothing at all, no name, no route distinguisher, and things that are no route target.
+        assert tg_code(mut c, .AddVrf, [])? == "3"
+        assert tg_code(mut c, .AddVrf, tgv_add_vrf(tgv_vrf("", 0u32, 3u32)))? == "3"
+        let bad: api.Vrf = tgv_vrf("green", 0u32, 3u32)
+        bad.rd = .None
+        assert tg_code(mut c, .AddVrf, tgv_add_vrf(bad))? == "3"
+        for (transitive, sub) in [(false, 2u32), (true, 3u32)] {
+            bad = tgv_vrf("green", 0u32, 3u32)
+            bad.export_rt = [api.RouteTarget { rt: .Some(.TwoOctetAsSpecific(api.TwoOctetAsSpecificExtended { is_transitive: transitive, sub_type: sub, asn: 1u32, local_admin: 1u32 })) }]
+            assert tg_code(mut c, .AddVrf, tgv_add_vrf(bad))? == "3"
+        }
+        assert tg_code(mut c, .DeleteVrf, api.DeleteVrfRequest.encode(api.DeleteVrfRequest { name: "green" }))? == "5"
+        assert tg_code(mut c, .DeleteVrf, [])? == "3"
+        let _ = tg_ok(mut c, .DeleteVrf, api.DeleteVrfRequest.encode(api.DeleteVrfRequest { name: "red" }))?
+        assert tg_ok(mut c, .ListVrf, [])?.len() == 1u64
+    }
+}
+
+test "gRPC paths in a VRF: add, list, count, delete" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(tv_daemon()?, ApiAuth.open())
+        defer tg_close(move c)
+        let a: u32 = parse_ipv4("10.0.0.2")?
+        let _ = tg_ok(mut c, .AddVrf, tgv_add_vrf(tgv_vrf("red", 100u32, 1u32)))?
+        let _ = std.sync.Shared.with_mutex(c.store, { mut d => d.drain_peer_outbox(a).0.len() })
+
+        let p: api.Path = tg_v4_path("10.1.0.0", 16u32, "0.0.0.0")
+        let added: Vec<Vec<u8>> = tg_ok(mut c, .AddPath, tgv_add_path("red", p))?
+        let uuid: Vec<u8> = api.AddPathResponse.decode(added[0u64].view_of(), TG_LIMITS.clone())?.uuid
+        assert uuid.len() == 16u64
+        // What the peer receives: label 16, the VRF's route distinguisher and route target.
+        let sent: Vec<BgpMessage> = std.sync.Shared.with_mutex(c.store, { mut d => d.drain_peer_outbox(a).0 })
+        assert sent.len() == 1u64
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_message_with_opts(sent[0u64], fam_wire_opts(), mut buf)
+        let hex: str = std.enc.hex_str(buf.view_of())
+        assert hex.contains("0001800c0000000000000000010101010068000101")
+        assert hex.contains("0000fde8000000010a01") && hex.contains("c010080002fde800000001")
+
+        // The name alone also selects the VRF, as in GoBGP.
+        let _ = tg_ok(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { vrf_id: "red", path: .Some(tg_v6_path("2001:db8:1::", 48u32, "2001:db8::9")) }))?
+        let _ = tg_ok(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { table_type: .Global, vrf_id: "red", path: .Some(tg_v4_path("10.2.0.0", 16u32, "192.0.2.7")) }))?
+        // The same customer prefix from another router, and one that the VRF does not import.
+        tgv_learn(c, "10.0.0.2", tv_reach("65000:12", "10.1.0.0/16", 112u32, ["65000:1"], 200u32)?)?
+        tgv_learn(c, "10.0.0.2", tv_reach("65000:13", "10.1.0.0/16", 113u32, ["65000:5"], 300u32)?)?
+
+        let l: Vec<api.Destination> = tg_list_paths(mut c, tgv_list("red", tgv_v4(), []))?
+        assert l.len() == 3u64
+        let names: Vec<str> = []
+        for x in l {
+            names.push(x.prefix.clone())
+            assert x.paths.len() == 1u64
+            // Without route distinguisher, label and extended communities.
+            assert x.paths[0u64].family == tgv_v4()
+            assert x.paths[0u64].nlri is .Some(n) && n.nlri is .Some(.Prefix(_))
+            for at in x.paths[0u64].pattrs {
+                assert !(at.attr is .Some(.ExtendedCommunities(_)))
+            }
+            assert x.paths[0u64].best == (x.prefix != "65000:1:10.1.0.0/16")
+        }
+        assert names == ["65000:1:10.1.0.0/16", "65000:1:10.2.0.0/16", "65000:12:10.1.0.0/16"]
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v6(), []))?.len() == 1u64
+        // They are not in the global unicast table.
+        assert tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: tgv_v4() })?.is_empty()
+
+        // Filters work on the customer prefix.
+        for (text, kind, want) in [
+            ("10.1.0.0/16", api.TableLookupPrefix_Type.Exact, 2u64),
+            ("10.0.0.0/8", api.TableLookupPrefix_Type.Longer, 3u64),
+            ("10.2.3.0/24", api.TableLookupPrefix_Type.Shorter, 1u64),
+            ("10.1.2.3", api.TableLookupPrefix_Type.Unspecified, 2u64),
+            ("11.1.2.3", api.TableLookupPrefix_Type.Unspecified, 0u64),
+        ] {
+            assert tg_list_paths(mut c, tgv_list("red", tgv_v4(), [api.TableLookupPrefix { prefix: text.clone(), r#type: kind.clone() }]))?.len() == want
+        }
+        let t: Vec<Vec<u8>> = tg_ok(mut c, .GetTable, api.GetTableRequest.encode(api.GetTableRequest { table_type: .Vrf, name: "red", family: tgv_v4() }))?
+        let counts: api.GetTableResponse = api.GetTableResponse.decode(t[0u64].view_of(), TG_LIMITS.clone())?
+        assert counts.num_destination == 3u64 && counts.num_path == 3u64
+
+        // By UUID, then by path, then everything of one family, then the rest.
+        let _ = tg_ok(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { uuid }))?
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v4(), []))?.len() == 2u64
+        let _ = tg_ok(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { table_type: .Vrf, vrf_id: "red", path: .Some(tg_v4_path("10.2.0.0", 16u32, "192.0.2.7")) }))?
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v4(), []))?.len() == 1u64
+        let _ = tg_ok(mut c, .AddPath, tgv_add_path("red", p))?
+        let _ = tg_ok(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { path: .Some(tg_v4_path("10.9.0.0", 16u32, "192.0.2.7")) }))?
+        let _ = tg_ok(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { table_type: .Vrf, vrf_id: "red", family: tgv_v4() }))?
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v4(), []))?.len() == 1u64
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v6(), []))?.len() == 1u64
+        let _ = tg_ok(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { table_type: .Vrf, vrf_id: "red" }))?
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v6(), []))?.is_empty()
+        // The global route and the peer's route are still there.
+        assert tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: tgv_v4() })?.len() == 1u64
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v4(), []))?.len() == 1u64
+    }
+}
+
+test "gRPC paths in a VRF: streams, EVPN and errors" {
+    provide { std.sys.Host } {
+        let c: TgClient = tg_open(tv_daemon()?, ApiAuth.open())
+        defer tg_close(move c)
+        let _ = tg_ok(mut c, .AddVrf, tgv_add_vrf(tgv_vrf("red", 0u32, 1u32)))?
+        let _ = tg_ok(mut c, .AddPathStream, api.AddPathStreamRequest.encode(api.AddPathStreamRequest {
+            table_type: .Vrf, vrf_id: "red", paths: [tg_v4_path("10.1.0.0", 16u32, "192.0.2.7"), tg_v4_path("10.2.0.0", 16u32, "192.0.2.7")],
+        }))?
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v4(), []))?.len() == 2u64
+        let gone: api.Path = tg_v4_path("10.1.0.0", 16u32, "192.0.2.7")
+        gone.is_withdraw = true
+        let _ = tg_ok(mut c, .AddPathStream, api.AddPathStreamRequest.encode(api.AddPathStreamRequest { table_type: .Vrf, vrf_id: "red", paths: [gone] }))?
+        assert tg_list_paths(mut c, tgv_list("red", tgv_v4(), []))?.len() == 1u64
+
+        // An EVPN MAC route takes the route distinguisher and the targets of the VRF.
+        let mac: api.Path = tg_v4_path("0.0.0.0", 0u32, "192.0.2.7")
+        mac.family = tgv_evpn()
+        mac.nlri = .Some(api.NLRI { nlri: .Some(.EvpnMacadv(api.EVPNMACIPAdvertisementRoute {
+            rd: tgv_rd(1u32, 1u32), mac_address: "00:01:02:03:04:05", ip_address: "192.0.2.9", labels: [77u32],
+        })) })
+        let _ = tg_ok(mut c, .AddPath, tgv_add_path("red", mac))?
+        let evpn: Vec<api.Destination> = tg_list_paths(mut c, tgv_list("red", tgv_evpn(), []))?
+        assert evpn.len() == 1u64
+        assert evpn[0u64].paths[0u64].nlri is .Some(n) && n.nlri is .Some(.EvpnMacadv(m)) && m.rd == tgv_rd(65000u32, 1u32)
+        // Routes that the VRF does not import stay out.
+        let _ = tg_ok(mut c, .AddVrf, tgv_add_vrf(tgv_vrf("blue", 0u32, 2u32)))?
+        assert tg_list_paths(mut c, tgv_list("blue", tgv_evpn(), []))?.is_empty()
+
+        // NOT_FOUND, INVALID_ARGUMENT and UNIMPLEMENTED.
+        let p: api.Path = tg_v4_path("10.3.0.0", 16u32, "192.0.2.7")
+        assert tg_code(mut c, .AddPath, tgv_add_path("green", p))? == "5"
+        assert tg_code(mut c, .AddPath, tgv_add_path("", p))? == "3"
+        assert tg_code(mut c, .AddPath, api.AddPathRequest.encode(api.AddPathRequest { table_type: .AdjIn, vrf_id: "red", path: .Some(p) }))? == "3"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(tgv_list("green", tgv_v4(), [])))? == "5"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(tgv_list("", tgv_v4(), [])))? == "3"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(tgv_list("red", .Some(api.Family { afi: .Ip, safi: .MplsVpn }), [])))? == "3"
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(tgv_list("red", .Some(api.Family { afi: .Ip, safi: .FlowSpecUnicast }), [])))? == "12"
+        assert tg_code(mut c, .GetTable, api.GetTableRequest.encode(api.GetTableRequest { table_type: .Vrf, name: "green", family: tgv_v4() }))? == "5"
+        assert tg_code(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { table_type: .Vrf, vrf_id: "green" }))? == "5"
+        assert tg_code(mut c, .DeletePath, api.DeletePathRequest.encode(api.DeletePathRequest { table_type: .Vrf }))? == "3"
+
+        // Deleting the VRF takes its routes along, and only those.
+        let _ = tg_ok(mut c, .DeleteVrf, api.DeleteVrfRequest.encode(api.DeleteVrfRequest { name: "red" }))?
+        assert tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: .Some(api.Family { afi: .Ip, safi: .MplsVpn }) })?.is_empty()
+        assert tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: tgv_evpn() })?.is_empty()
+    }
+}

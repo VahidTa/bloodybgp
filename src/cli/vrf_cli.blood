@@ -1,0 +1,169 @@
+/// `bldctl vrf`: VRFs and their routes, with the words of `gobgp vrf`.
+namespace bloodybgp
+
+const VRF_ADD_USAGE: str = "usage: bldctl vrf add <name> [id <table>] rd <rd> [rt import|export|both <rt>...]..."
+
+/// Parse what follows `vrf add`.
+pub fn parse_vrf_args(args: Vec<str>) -> Result<VrfConfig, str> {
+    if args.is_empty() {
+        return .Err(VRF_ADD_USAGE)
+    }
+    let v: VrfConfig = VrfConfig { name: args[0u64].clone(), rd: "" }
+    let i: u64 = 1u64
+    let side: str = ""
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1u64
+        if a == "rd" || a == "id" {
+            side = ""
+            if i >= args.len() {
+                return .Err("missing value for $a")
+            }
+            let val: str = args[i].clone()
+            i += 1u64
+            if a == "rd" {
+                v.rd = val
+            } else {
+                match arg_u32(a, val) {
+                    .Ok(n) => v.id = n,
+                    .Err(m) => return .Err(m.clone()),
+                }
+            }
+        } else if a == "rt" {
+            if i >= args.len() || (args[i] != "import" && args[i] != "export" && args[i] != "both") {
+                return .Err(VRF_ADD_USAGE)
+            }
+            side = args[i].clone()
+            i += 1u64
+        } else if !side.is_empty() && (a == "import" || a == "export" || a == "both") {
+            side = a
+        } else if side.is_empty() {
+            return .Err("unknown argument: $a")
+        } else {
+            if (try parse_route_target(a)) is .Err(_) {
+                return .Err("invalid route target: $a")
+            }
+            if side != "export" { v.import_rt.push(a.clone()) }
+            if side != "import" { v.export_rt.push(a.clone()) }
+        }
+    }
+    if v.rd.is_empty() {
+        return .Err(VRF_ADD_USAGE)
+    }
+    .Ok(v)
+}
+
+/// Send a request and report a failure. `None` after a failure.
+fn vrf_exchange(req: http.ClientRequest) -> Option<str> needs { http.Client, std.sys.Stdio } {
+    match exec_req(req) {
+        .Ok((status, body)) => if check_http(status, body) == 0u8 { .Some(body.clone()) } else { .None },
+        .Err(e) => {
+            err_line("connection error: $e")
+            .None
+        },
+    }
+}
+
+fn show_vrfs(base: str, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    let .Some(body) = vrf_exchange(http.ClientRequest.get("$base/vrfs")) else { return 1u8 }
+    if json_mode {
+        out_line(body)
+        return 0u8
+    }
+    let .Ok(list) = (try std.json.decode<Vec<VrfView>>(body)) else {
+        err_line("failed to decode VRF list")
+        return 1u8
+    }
+    if list.is_empty() {
+        out_line("No VRFs configured")
+        return 0u8
+    }
+    out_line("Name             RD                     ID         Label    Routes")
+    for v in list {
+        out_line("${pad_right(v.name, 17u64)}${pad_right(v.rd, 23u64)}${pad_right("${v.id}", 11u64)}${pad_right("${v.label}", 9u64)}${v.routes}")
+        out_line("    import ${if v.import_rt.is_empty() { "-" } else { join_words(v.import_rt) }}")
+        out_line("    export ${if v.export_rt.is_empty() { "-" } else { join_words(v.export_rt) }}")
+    }
+    0u8
+}
+
+fn handle_vrf_rib(base: str, name: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.is_empty() {
+        return show_family_routes("$base/vrfs/${url_encode_query(name)}/rib", json_mode)
+    }
+    let adding: bool = args[0u64] == "add"
+    if !adding && args[0u64] != "del" {
+        err_line("usage: bldctl vrf <name> rib [add|del <prefix> [nexthop <ip>] [options]]")
+        return 2u8
+    }
+    let (family, rest): (u8, Vec<str>) = split_family_arg(args)
+    let at: u64 = if family == FAM_NONE { 2u64 } else { 1u64 }
+    if rest.len() < 2u64 {
+        err_line("usage: bldctl vrf <name> rib ${args[0u64]} <prefix> [nexthop <ip>] [options]")
+        return 2u8
+    }
+    let fields: Vec<str> = []
+    for i in at..rest.len() { fields.push(rest[i].clone()) }
+    let payload: FamilyRouteRequest = match parse_family_route_args(fields) {
+        .Ok(r) => r.clone(),
+        .Err(m) => {
+            err_line(m)
+            return 2u8
+        },
+    }
+    payload.vrf = name.clone()
+    if family == FAM_NONE { payload.prefix = rest[1u64].clone() }
+    // As in `gobgp`: without a next hop, this router.
+    if payload.next_hop.is_empty() { payload.next_hop = "0.0.0.0" }
+    let url: str = if family == FAM_NONE { "$base/rib" } else { "$base/rib?family=${family_name(family)}" }
+    let req: http.ClientRequest = if adding {
+        http.ClientRequest.post(url).with_json<FamilyRouteRequest>(payload)
+    } else {
+        http.ClientRequest.delete(url).with_json<FamilyRouteRequest>(payload)
+    }
+    let .Some(body) = vrf_exchange(req) else { return 1u8 }
+    if json_mode && !body.is_empty() {
+        out_line(body)
+    } else {
+        out_line(if adding { "added" } else { "withdrawn" })
+    }
+    0u8
+}
+
+fn handle_vrf(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.is_empty() || args[0u64] == "list" {
+        return show_vrfs(base, json_mode)
+    }
+    let rest: Vec<str> = []
+    for i in 1u64..args.len() { rest.push(args[i].clone()) }
+    if args[0u64] == "add" {
+        let v: VrfConfig = match parse_vrf_args(rest) {
+            .Ok(v) => v.clone(),
+            .Err(m) => {
+                err_line(m)
+                return 2u8
+            },
+        }
+        let .Some(body) = vrf_exchange(http.ClientRequest.post("$base/vrfs").with_json<VrfConfig>(v)) else { return 1u8 }
+        out_line(if json_mode { body } else { "added VRF ${v.name}" })
+        return 0u8
+    }
+    if args[0u64] == "del" {
+        if rest.len() != 1u64 {
+            err_line("usage: bldctl vrf del <name>")
+            return 2u8
+        }
+        if vrf_exchange(http.ClientRequest.delete("$base/vrfs/${url_encode_query(rest[0u64])}")) is .None { return 1u8 }
+        if !json_mode { out_line("deleted VRF ${rest[0u64]}") }
+        return 0u8
+    }
+    // `vrf <name> rib ...` as in `gobgp`, or `vrf rib <name> ...`.
+    let swapped: bool = args[0u64] == "rib"
+    if rest.is_empty() || (!swapped && rest[0u64] != "rib") {
+        err_line("usage: bldctl vrf [list | add | del | <name> rib]")
+        return 2u8
+    }
+    let more: Vec<str> = []
+    for i in 1u64..rest.len() { more.push(rest[i].clone()) }
+    handle_vrf_rib(base, if swapped { rest[0u64].clone() } else { args[0u64].clone() }, more, json_mode)
+}

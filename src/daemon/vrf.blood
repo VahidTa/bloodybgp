@@ -1,0 +1,457 @@
+/// The VRFs of the daemon: their routes, chosen per customer prefix over all route distinguishers,
+/// and the routes that enter BGP through them (RFC 4364, RFC 4659).
+namespace bloodybgp
+
+/// Which VPN path a VRF uses for a customer prefix.
+@derive(Copy, Eq, Show)
+struct VrfChoice {
+    rd: u64,
+    peer_ip: u32,
+}
+
+/// The routes of one VRF, by [[vpn_customer_key]].
+struct VrfRoutes {
+    label: u32,
+    best: Map<Vec<u8>, VrfChoice>,
+}
+
+/// What the VRFs share. Empty while there is no VRF.
+pub struct VrfTables {
+    /// Every route distinguisher that has a customer prefix, in ascending order.
+    rds: Map<Vec<u8>, Vec<u64>>,
+    /// One entry per VRF, in the order of `DaemonState.vrfs`.
+    routes: Vec<VrfRoutes>,
+    /// Where the search for a free label starts, so that a released label rests as long as possible.
+    next_label: u32,
+}
+
+pub fn VrfTables.new() -> VrfTables {
+    VrfTables { rds: Map.new(), routes: [], next_label: VRF_LABEL_MIN }
+}
+
+/// Whether the best-path selection may use a stored path at all.
+fn family_path_usable(p: FamilyPath) -> bool {
+    !p.infeasible && !p.nh_unusable
+}
+
+/// One VPN path that changed: route distinguisher, and the peer if it is known.
+@derive(Copy, Eq, Show)
+struct VrfTouch {
+    rd: u64,
+    peer_ip: Option<u32>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lookup
+// ---------------------------------------------------------------------------------------------
+
+pub fn DaemonState.vrf_index(d: DaemonState, name: str) -> Option<u64> {
+    for i in 0u64..d.vrfs.len() {
+        if d.vrfs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn DaemonState.vrf_by_name(d: DaemonState, name: str) -> Option<Vrf> {
+    match d.vrf_index(name) {
+        .Some(i) => .Some(d.vrfs[i].clone()),
+        .None => .None,
+    }
+}
+
+fn DaemonState.vrf_index_of_table(d: DaemonState, table_id: u32) -> Option<u64> {
+    if table_id == 0u32 {
+        return .None
+    }
+    for i in 0u64..d.vrfs.len() {
+        if d.vrfs[i].id == table_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn DaemonState.vrf_index_of_label(d: DaemonState, label: u32) -> Option<u64> {
+    for i in 0u64..d.vrfs.len() {
+        if d.vrfs[i].label == label {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn DaemonState.vrf_chosen_path(d: DaemonState, at: u64, customer: Vec<u8>) -> Option<FamilyPath> {
+    match d.vrf_tables.routes[at].best.lookup(customer) {
+        .Some(c) => d.fam_rib.path_of_peer(vpn_table_key(customer, c.rd), c.peer_ip),
+        .None => .None,
+    }
+}
+
+/// Best route of a customer prefix in the VRF with this Linux table, over all route distinguishers.
+/// The path is the VPN one: its NLRI has the route distinguisher and the label of the router that
+/// announced it. `prefix` may have more octets than `len` needs.
+pub fn DaemonState.vrf_best_route(d: DaemonState, table_id: u32, is_v6: bool, prefix: Vec<u8>, len: u8) -> Option<FamilyPath> {
+    let .Some(at) = d.vrf_index_of_table(table_id) else { return .None }
+    let .Some(customer) = vpn_customer_key_of(is_v6, prefix, len) else { return .None }
+    d.vrf_chosen_path(at, customer)
+}
+
+/// Every customer prefix with a usable route in the VRF with this Linux table: whether it is IPv6,
+/// the octets that its length needs, and the length.
+pub fn DaemonState.vrf_prefixes(d: DaemonState, table_id: u32) -> Vec<(bool, Vec<u8>, u8)> {
+    let out: Vec<(bool, Vec<u8>, u8)> = []
+    if d.vrf_index_of_table(table_id) is .Some(at) {
+        for k in d.vrf_customer_keys(at) {
+            out.push((k[0u64] == FAM_VPNV6, k.view_of()[2u64..k.len()].to_vec(), k[1u64]))
+        }
+    }
+    out
+}
+
+/// Customer keys of a VRF in ascending order.
+fn DaemonState.vrf_customer_keys(d: DaemonState, at: u64) -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = d.vrf_tables.routes[at].best.keys()
+    keys.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+    keys
+}
+
+/// The best route of every customer prefix of a VRF.
+pub fn DaemonState.vrf_routes(d: DaemonState, name: str) -> Vec<FamilyPath> {
+    let out: Vec<FamilyPath> = []
+    if d.vrf_index(name) is .Some(at) {
+        for k in d.vrf_customer_keys(at) {
+            if d.vrf_chosen_path(at, k) is .Some(p) {
+                out.push(p.clone())
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Route selection
+// ---------------------------------------------------------------------------------------------
+
+/// Best path of a customer prefix for one VRF. Two route distinguishers from one peer can tie; the
+/// lower one wins, because `candidates` is in that order.
+fn vrf_select(v: Vrf, candidates: Vec<(u64, FamilyPath)>) -> Option<VrfChoice> {
+    let win: Option<u64> = .None
+    for i in 0u64..candidates.len() {
+        if !v.takes(candidates[i].1) {
+            continue
+        }
+        if win is .Some(w) && !(compare_family_paths(candidates[i].1, candidates[w].1) is .Less) {
+            continue
+        }
+        win = .Some(i)
+    }
+    match win {
+        .Some(w) => .Some(VrfChoice { rd: candidates[w].0, peer_ip: candidates[w].1.peer_ip }),
+        .None => .None,
+    }
+}
+
+/// Every usable path of a customer prefix, whatever its route distinguisher.
+fn DaemonState.vrf_candidates(d: DaemonState, customer: Vec<u8>) -> Vec<(u64, FamilyPath)> {
+    let out: Vec<(u64, FamilyPath)> = []
+    for rd in d.vrf_tables.rds.lookup(customer) ?? [] {
+        if d.fam_rib.entries.get_view(vpn_table_key(customer, rd)) is .Some(ps) {
+            for i in 0u64..ps.len() {
+                if family_path_usable(ps[i]) {
+                    out.push((rd, ps[i].clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Note in the index whether a table key still has paths.
+fn DaemonState.vrf_index_key(mut d: DaemonState, customer: Vec<u8>, rd: u64) {
+    let there: bool = d.fam_rib.entries.contains(vpn_table_key(customer, rd))
+    let old: Vec<u64> = d.vrf_tables.rds.lookup(customer) ?? []
+    if old.contains(rd) == there {
+        return
+    }
+    let now: Vec<u64> = []
+    for r in old {
+        if r != rd {
+            now.push(r)
+        }
+    }
+    if there {
+        now.push(rd)
+        std.Vec.sort<u64>(mut now)
+    }
+    if now.is_empty() {
+        let _ = d.vrf_tables.rds.remove(customer)
+    } else {
+        d.vrf_tables.rds.insert(customer.clone(), now)
+    }
+}
+
+/// Choose again for one customer prefix in every VRF, and tell the kernel side what changed.
+fn DaemonState.vrf_choose(mut d: DaemonState, customer: Vec<u8>, touches: Vec<VrfTouch>) {
+    let candidates: Vec<(u64, FamilyPath)> = d.vrf_candidates(customer)
+    for i in 0u64..d.vrfs.len() {
+        d.vrf_choose_in(i, customer, candidates, touches)
+    }
+}
+
+fn DaemonState.vrf_choose_in(mut d: DaemonState, at: u64, customer: Vec<u8>, candidates: Vec<(u64, FamilyPath)>, touches: Vec<VrfTouch>) {
+    let old: Option<VrfChoice> = d.vrf_tables.routes[at].best.lookup(customer)
+    let now: Option<VrfChoice> = vrf_select(d.vrfs[at], candidates)
+    let changed: bool = old != now
+    if now is .Some(c) {
+        if changed {
+            d.vrf_tables.routes[at].best.insert(customer.clone(), c)
+        } else {
+            // The same path was chosen, but its label, next hop or attributes may be new.
+            for t in touches {
+                changed = changed || (t.rd == c.rd && (t.peer_ip is .None || t.peer_ip == .Some(c.peer_ip)))
+            }
+        }
+    } else if changed {
+        let _ = d.vrf_tables.routes[at].best.remove(customer)
+    }
+    let id: u32 = d.vrfs[at].id
+    if changed && id != 0u32 {
+        d.fib_vrf_prefix_changed(id, customer[0u64] == FAM_VPNV6, customer.view_of()[2u64..customer.len()].to_vec(), customer[1u64])
+    }
+}
+
+/// Bring the VRFs up to date after routes changed. `keys` are table keys whose best path may be
+/// another one; the table itself knows which VPN paths changed. The work is in proportion to the
+/// changed prefixes, never to the table.
+fn DaemonState.vrf_sync(mut d: DaemonState, keys: Vec<Vec<u8>>) {
+    if d.vrfs.is_empty() {
+        return
+    }
+    let touched: Vec<(Vec<u8>, u32)> = std.mem.take(mut d.fam_rib.vpn_touched)
+    let known: Map<Vec<u8>, bool> = Map.new()
+    let work: Map<Vec<u8>, Vec<VrfTouch>> = Map.new()
+    let order: Vec<Vec<u8>> = []
+    for t in touched {
+        known.insert(t.0.clone(), true)
+        vrf_note_work(t.0, .Some(t.1), mut work, mut order)
+    }
+    for k in keys {
+        if family_is_vpn(k[0u64]) && !known.contains(k) {
+            vrf_note_work(k, .None, mut work, mut order)
+        }
+    }
+    for customer in order {
+        let touches: Vec<VrfTouch> = work.lookup(customer) ?? []
+        for t in touches {
+            d.vrf_index_key(customer, t.rd)
+        }
+        d.vrf_choose(customer, touches)
+    }
+}
+
+fn vrf_note_work(key: Vec<u8>, peer_ip: Option<u32>, mut work: Map<Vec<u8>, Vec<VrfTouch>>, mut order: Vec<Vec<u8>>) {
+    let customer: Vec<u8> = vpn_customer_key(key)
+    if !work.contains(customer) {
+        order.push(customer.clone())
+    }
+    let touch: VrfTouch = VrfTouch { rd: read_uint_be(key.view_of()[1u64..9u64]), peer_ip }
+    let at: u64 = work.ensure(customer, [])
+    work.with_value_mut(at) { mut list => list.push(touch) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adding and removing VRFs
+// ---------------------------------------------------------------------------------------------
+
+/// Why a VRF cannot be added. `Exists` and `Invalid` are different answers in the APIs.
+@derive(Eq, Show)
+pub enum VrfError {
+    Exists(str),
+    Invalid(str),
+}
+
+pub fn VrfError.text(e: VrfError) -> str {
+    match e {
+        .Exists(m) => m.clone(),
+        .Invalid(m) => m.clone(),
+    }
+}
+
+/// What is wrong with a VRF next to `others`, or `None`.
+pub fn vrf_problem(v: Vrf, others: Vec<Vrf>) -> Option<VrfError> {
+    if vrf_name_problem(v.name) is .Some(m) {
+        return .Some(.Invalid(m.clone()))
+    }
+    // Linux keeps these for itself: default, main, local.
+    if v.id >= 253u32 && v.id <= 255u32 {
+        return .Some(.Invalid("id ${v.id} is a reserved Linux routing table"))
+    }
+    for c in v.import_rt {
+        if !is_route_target(c) {
+            return .Some(.Invalid("an import target is not a route target"))
+        }
+    }
+    for c in v.export_rt {
+        if !is_route_target(c) {
+            return .Some(.Invalid("an export target is not a route target"))
+        }
+    }
+    for o in others {
+        if o.name == v.name {
+            return .Some(.Exists("VRF ${v.name} already exists"))
+        }
+        if v.id != 0u32 && o.id == v.id {
+            return .Some(.Exists("id ${v.id} already belongs to VRF ${o.name}"))
+        }
+    }
+    .None
+}
+
+fn DaemonState.vrf_free_label(mut d: DaemonState) -> Option<u32> {
+    if d.vrfs.len() > (VRF_LABEL_MAX - VRF_LABEL_MIN).to_u64() {
+        return .None
+    }
+    let l: u32 = d.vrf_tables.next_label
+    while d.vrf_index_of_label(l) is .Some(_) {
+        l = if l >= VRF_LABEL_MAX { VRF_LABEL_MIN } else { l + 1u32 }
+    }
+    d.vrf_tables.next_label = if l >= VRF_LABEL_MAX { VRF_LABEL_MIN } else { l + 1u32 }
+    .Some(l)
+}
+
+/// Add a VRF and fill it from the VPN routes in the table. The label is chosen here.
+pub fn DaemonState.add_vrf(mut d: DaemonState, move v: Vrf) -> Result<Vrf, VrfError> {
+    if vrf_problem(v, d.vrfs) is .Some(e) {
+        return .Err(e.clone())
+    }
+    let .Some(label) = d.vrf_free_label() else { return .Err(.Invalid("no MPLS label is free")) }
+    v.label = label
+    if d.vrfs.is_empty() {
+        d.vrf_build_index()
+    }
+    let at: u64 = d.vrfs.len()
+    d.vrfs.push(v.clone())
+    d.vrf_tables.routes.push(VrfRoutes { label, best: Map.new() })
+    if v.id != 0u32 {
+        d.fib_vrf_changed(v.name, v.id, label, true)
+    }
+    for customer in d.vrf_tables.rds.keys() {
+        d.vrf_choose_in(at, customer, d.vrf_candidates(customer), [])
+    }
+    .Ok(v)
+}
+
+/// Replace the import targets of a VRF. Its label and the routes that entered through it stay.
+fn DaemonState.set_vrf_import(mut d: DaemonState, name: str, import_rt: Vec<ExtCommunity>) {
+    let .Some(at) = d.vrf_index(name) else { return }
+    if d.vrfs[at].import_rt == import_rt {
+        return
+    }
+    d.vrfs[at].import_rt = import_rt.clone()
+    for customer in d.vrf_tables.rds.keys() {
+        d.vrf_choose_in(at, customer, d.vrf_candidates(customer), [])
+    }
+}
+
+/// The one scan of the VPN table, when the first VRF appears.
+fn DaemonState.vrf_build_index(mut d: DaemonState) {
+    d.fam_rib.track_vpn = true
+    d.fam_rib.vpn_touched = []
+    d.vrf_tables.rds = Map.new()
+    let lists: Map<Vec<u8>, Vec<u64>> = Map.new()
+    d.fam_rib.entries.for_each { k, _ps =>
+        if family_is_vpn(k[0u64]) {
+            let at: u64 = lists.ensure(vpn_customer_key(k), [])
+            let rd: u64 = read_uint_be(k.view_of()[1u64..9u64])
+            lists.with_value_mut(at) { mut l => l.push(rd) }
+        }
+    }
+    for customer in lists.keys() {
+        let l: Vec<u64> = lists.lookup(customer) ?? []
+        std.Vec.sort<u64>(mut l)
+        d.vrf_tables.rds.insert(customer.clone(), l)
+    }
+}
+
+/// Remove a VRF and withdraw the routes that entered BGP through it. Its label is free again.
+/// Returns `false` if there is no such VRF.
+pub fn DaemonState.delete_vrf(mut d: DaemonState, name: str) -> bool {
+    let .Some(at) = d.vrf_index(name) else { return false }
+    let gone: Vec<Vec<u8>> = d.vrf_customer_keys(at)
+    let v: Vrf = d.vrfs[at].clone()
+    let _ = try d.vrfs.remove(at)
+    let _ = try d.vrf_tables.routes.remove(at)
+    if v.id != 0u32 {
+        for k in gone {
+            d.fib_vrf_prefix_changed(v.id, k[0u64] == FAM_VPNV6, k.view_of()[2u64..k.len()].to_vec(), k[1u64])
+        }
+        d.fib_vrf_changed(v.name, v.id, v.label, false)
+    }
+    for n in d.vrf_local_routes(v, family_bit(FAM_VPNV4) | family_bit(FAM_VPNV6) | family_bit(FAM_EVPN)) {
+        d.api_uuids.forget(.Other(n.clone()))
+        let _ = d.withdraw_family_route(n)
+    }
+    if d.vrfs.is_empty() {
+        d.fam_rib.track_vpn = false
+        d.fam_rib.vpn_touched = []
+        d.vrf_tables.rds = Map.new()
+    }
+    true
+}
+
+/// Local routes of the families in `mask` that carry the VRF's route distinguisher and, for L3VPN,
+/// its label. EVPN routes have no label of the VRF; when another VRF has the same route
+/// distinguisher they cannot be told apart, so they are left out.
+fn DaemonState.vrf_local_routes(d: DaemonState, v: Vrf, mask: u16) -> Vec<FamilyNlri> {
+    let shared: bool = false
+    for o in d.vrfs {
+        shared = shared || (o.name != v.name && o.rd == v.rd)
+    }
+    let out: Vec<FamilyNlri> = []
+    for k in d.fam_rib.peer_keys(0u32, mask, false) {
+        let .Some(p) = d.fam_rib.path_of_peer(k, 0u32) else { continue }
+        let ours: bool = if k[0u64] == FAM_EVPN {
+            // Route type, then the route distinguisher.
+            !shared && k.len() >= 10u64 && read_uint_be(k.view_of()[2u64..10u64]) == v.rd.raw
+        } else {
+            v.owns(p)
+        }
+        if ours {
+            out.push(p.nlri.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routes through a VRF
+// ---------------------------------------------------------------------------------------------
+
+/// Announce a route that already has the VRF's route distinguisher, label, and export targets.
+/// `v` is the VRF as the caller saw it.
+pub fn DaemonState.inject_vrf_route(mut d: DaemonState, v: Vrf, move path: FamilyPath) -> Result<(), str> {
+    if d.vrf_by_name(v.name) != .Some(v.clone()) {
+        return .Err("VRF ${v.name} is gone or changed")
+    }
+    if family_is_vpn(path.nlri.family) && d.fam_rib.path_of_peer(path.nlri.table_key(), 0u32) is .Some(old) && !v.owns(old) {
+        return .Err("a local route with the same route distinguisher and another label exists")
+    }
+    match d.inject_family_route(move path) {
+        .Ok(_) => .Ok(()),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+/// Withdraw a route that entered through the VRF. Returns `false` if there was none.
+pub fn DaemonState.withdraw_vrf_route(mut d: DaemonState, v: Vrf, nlri: FamilyNlri) -> bool {
+    if family_is_vpn(nlri.family) {
+        let .Some(old) = d.fam_rib.path_of_peer(nlri.table_key(), 0u32) else { return false }
+        if !v.owns(old) {
+            return false
+        }
+    }
+    d.api_uuids.forget(.Other(nlri.clone()))
+    d.withdraw_family_route(nlri)
+}

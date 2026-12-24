@@ -1,0 +1,184 @@
+/// VPN routing and forwarding instances (RFC 4364): what one is, and which routes it takes.
+namespace bloodybgp
+
+/// Longest VRF name, which is also the longest name of a Linux network device.
+pub const VRF_NAME_MAX: u64 = 15u64
+/// MPLS labels 0 to 15 are reserved (RFC 3032 §2.1); a label has 20 bits.
+pub const VRF_LABEL_MIN: u32 = 16u32
+pub const VRF_LABEL_MAX: u32 = 0xfffffu32
+
+@derive(Eq, Show)
+pub struct Vrf {
+    pub name: str,
+    /// Linux routing table, or 0 for none.
+    pub id: u32 = 0u32,
+    pub rd: RouteDistinguisher,
+    pub import_rt: Vec<ExtCommunity> = [],
+    pub export_rt: Vec<ExtCommunity> = [],
+    /// Label of every route this VRF originates; no two VRFs share one.
+    pub label: u32 = 0u32,
+}
+
+/// Whether a community is a transitive route target of one of the three layouts (RFC 4360 §4,
+/// RFC 5668). The non-transitive types of RFC 7153 are not route targets.
+pub fn is_route_target(c: ExtCommunity) -> bool {
+    let kind: u64 = c.raw >> 48u64
+    kind == 0x0002u64 || kind == 0x0102u64 || kind == 0x0202u64
+}
+
+/// A route may enter the VRF when it carries one of the import targets (RFC 4364 §4.3.1).
+pub fn Vrf.can_import(v: Vrf, ecs: Vec<ExtCommunity>) -> bool {
+    for c in ecs {
+        if is_route_target(c) && v.import_rt.contains(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether this VRF originated a VPN route itself.
+pub fn Vrf.owns(v: Vrf, p: FamilyPath) -> bool {
+    p.is_local && v.owns_nlri(p.nlri)
+}
+
+fn Vrf.owns_nlri(v: Vrf, n: FamilyNlri) -> bool {
+    vpn_nlri_rd(n) == .Some(v.rd.raw) && vpn_nlri_label(n) == .Some(v.label)
+}
+
+/// Whether a VPN route belongs in this VRF. Its own routes do, whatever the import targets are: the
+/// customer sites on this router reach each other without a route target (RFC 4364 §4.3.2).
+pub fn Vrf.takes(v: Vrf, p: FamilyPath) -> bool {
+    v.can_import(p.ext_communities) || v.owns(p)
+}
+
+fn vpn_nlri_rd(n: FamilyNlri) -> Option<u64> {
+    if family_is_vpn(n.family) && n.key.len() >= 9u64 { .Some(read_uint_be(n.key.view_of()[0u64..8u64])) } else { .None }
+}
+
+fn vpn_nlri_label(n: FamilyNlri) -> Option<u32> {
+    if family_is_vpn(n.family) && n.raw.len() >= 4u64 {
+        .Some((read_uint_be(n.raw.view_of()[1u64..4u64]) >> 4u64).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// The part of a VPN table key that every route distinguisher shares: family, length, prefix.
+fn vpn_customer_key(table_key: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(table_key.len() - 8u64)
+    out.push(table_key[0u64])
+    push_all(table_key.view_of()[9u64..table_key.len()], mut out)
+    out
+}
+
+/// Inverse of [[vpn_customer_key]].
+fn vpn_table_key(customer: Vec<u8>, rd: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(customer.len() + 8u64)
+    out.push(customer[0u64])
+    push_u64_bytes(rd, 8u64, mut out)
+    push_all(customer.view_of()[1u64..customer.len()], mut out)
+    out
+}
+
+/// Customer key of a prefix. `prefix` may have more octets than `len` needs. `None` if it has fewer.
+fn vpn_customer_key_of(is_v6: bool, prefix: Vec<u8>, len: u8) -> Option<Vec<u8>> {
+    if len.to_u64() > (if is_v6 { 128u64 } else { 32u64 }) || prefix.len() < prefix_octets(len.to_u64()) {
+        return .None
+    }
+    let out: Vec<u8> = [if is_v6 { FAM_VPNV6 } else { FAM_VPNV4 }, len]
+    push_all(mask_octets(prefix.view_of(), len.to_u64()).view_of(), mut out)
+    .Some(out)
+}
+
+/// The VPN route of a customer prefix: this VRF's route distinguisher and label in front of it.
+pub fn Vrf.vpn_nlri(v: Vrf, is_v6: bool, prefix: Vec<u8>, len: u8) -> FamilyNlri {
+    (VpnNlri { is_v6, labels: [v.label], rd: v.rd, prefix: mask_octets(prefix.view_of(), len.to_u64()), len }).to_nlri()
+}
+
+/// An EVPN route with this VRF's route distinguisher. Only the types that a customer site produces,
+/// as in GoBGP: MAC/IP and inclusive multicast.
+pub fn Vrf.evpn_nlri(v: Vrf, n: FamilyNlri) -> Result<FamilyNlri, str> {
+    let rd: RouteDistinguisher = v.rd
+    let .Ok(e) = (try EvpnRoute.from_nlri(n)) else { return .Err("malformed EVPN route") }
+    match e {
+        .MacIp { esi, etag, mac, ip, label1, label2, .. } => {
+            let out: EvpnRoute = .MacIp { rd, esi: esi.clone(), etag, mac: mac.clone(), ip: ip.clone(), label1, label2 }
+            .Ok(out.to_nlri())
+        },
+        .Multicast { etag, ip, .. } => {
+            let out: EvpnRoute = .Multicast { rd, etag, ip: ip.clone() }
+            .Ok(out.to_nlri())
+        },
+        _ => .Err("only EVPN mac-ip and multicast routes can be added through a VRF"),
+    }
+}
+
+/// Add the export targets behind the communities a route already has (RFC 4364 §4.3.1).
+pub fn Vrf.tag(v: Vrf, mut ecs: Vec<ExtCommunity>) {
+    for c in v.export_rt {
+        if !ecs.contains(c) {
+            ecs.push(c)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text form
+// ---------------------------------------------------------------------------------------------
+
+/// Parse a route target: `ASN:N`, `A.B.C.D:N`, each with an optional `rt:` in front, or the whole
+/// community as `0x` and 16 hex digits.
+pub fn parse_route_target(s: str) -> ExtCommunity fails { std.Malformed } {
+    let text: str = if s.starts_with("rt:") { s[3u64..s.len()].clone() } else { s.clone() }
+    // The layouts are those of a route distinguisher.
+    let raw: u64 = parse_rd(text)?.raw
+    let c: ExtCommunity = if text.starts_with("0x") {
+        ExtCommunity { raw }
+    } else {
+        ExtCommunity { raw: ((raw >> 48u64) << 56u64) | (2u64 << 48u64) | (raw & 0xffff_ffff_ffffu64) }
+    }
+    if !is_route_target(c) {
+        fail std.Malformed { at: 0u64 }
+    }
+    c
+}
+
+/// Text that [[parse_route_target]] turns back into the same community. A 4-octet AS below 65536
+/// has the same text as a 2-octet one, so it is shown in hexadecimal.
+pub fn format_route_target(c: ExtCommunity) -> str {
+    let text: str = format_two_part(c)
+    if (try parse_route_target(text)) is .Ok(back) && back == c { text } else { hex_u64_text(c.raw) }
+}
+
+/// Text that [[parse_rd]] turns back into the same route distinguisher.
+pub fn format_rd_exact(rd: RouteDistinguisher) -> str {
+    let text: str = rd.to_text()
+    if (try parse_rd(text)) is .Ok(back) && back == rd { text } else { hex_u64_text(rd.raw) }
+}
+
+fn hex_u64_text(v: u64) -> str {
+    let out: str = "0x"
+    push_hex_u64_padded(v, mut out)
+    out
+}
+
+/// Why a name cannot be a VRF name, or `None` if it can. The name may become that of a Linux
+/// network device, so the rules are those of the kernel.
+pub fn vrf_name_problem(name: str) -> Option<str> {
+    if name.is_empty() {
+        return .Some("a VRF needs a name")
+    }
+    if name.len() > VRF_NAME_MAX {
+        return .Some("a VRF name has at most $VRF_NAME_MAX bytes")
+    }
+    if name == "." || name == ".." {
+        return .Some("a VRF name cannot be . or ..")
+    }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == 0x2fu8 || b == 0x3au8 {
+            return .Some("a VRF name cannot have spaces, control characters, / or :")
+        }
+    }
+    .None
+}

@@ -13,6 +13,8 @@ BloodyBGP connects to other BGP routers. It receives routes from them, selects t
 - BGP sessions on IPv4 and IPv6
 - IPv4 and IPv6 unicast routes
 - L3VPN, EVPN, Flowspec, and BGP-LS routes
+- [VRFs](vrf.md)
+- [Routes in the Linux kernel](system-routes.md)
 - Route reflection
 - Graceful Restart and ADD-PATH
 - Route policies for import and export
@@ -21,9 +23,9 @@ BloodyBGP connects to other BGP routers. It receives routes from them, selects t
 - An HTTP API, a gRPC API, and the `bldctl` command
 - Prometheus metrics and BMP
 
-## What BloodyBGP does not do
+## Where to use BloodyBGP
 
-BloodyBGP does not change the routing table of the operating system. It does not forward traffic. Use it as a route reflector, a route controller, or a tool to monitor routes.
+Use BloodyBGP as a route reflector, a route controller, or a tool to monitor routes. By default, it does not change the routing table of the operating system. On Linux, it can also install the routes in the kernel. Refer to [System routes](system-routes.md).
 
 ## Where to start
 

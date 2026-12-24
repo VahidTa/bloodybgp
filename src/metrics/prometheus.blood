@@ -122,6 +122,11 @@ pub fn render_prometheus_metrics(d: DaemonState) -> str {
         prom_line(mut out, "bloodybgp_bmp_messages_sent_total{address=\"$addr_label\"} ${bc.messages_sent}")
     }
 
+    prom_line(mut out, "# HELP bloodybgp_kernel_routes Routes for the Linux kernel, by state.")
+    prom_line(mut out, "# TYPE bloodybgp_kernel_routes gauge")
+    prom_line(mut out, "bloodybgp_kernel_routes{state=\"installed\"} ${d.fib.installed.len()}")
+    prom_line(mut out, "bloodybgp_kernel_routes{state=\"refused\"} ${d.fib.refused.len()}")
+
     prom_line(mut out, "# HELP bloodybgp_config_reloads_total Total successful declarative config reloads.")
     prom_line(mut out, "# TYPE bloodybgp_config_reloads_total counter")
     prom_line(mut out, "bloodybgp_config_reloads_total ${d.config_reloads}")

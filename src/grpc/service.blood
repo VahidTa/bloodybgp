@@ -223,12 +223,8 @@ pub fn GrpcRpc.unsupported(r: GrpcRpc) -> Option<str> {
         .AddDynamicNeighbor => .Some("AddDynamicNeighbor: dynamic neighbors are not supported"),
         .ListDynamicNeighbor => .Some("ListDynamicNeighbor: dynamic neighbors are not supported"),
         .DeleteDynamicNeighbor => .Some("DeleteDynamicNeighbor: dynamic neighbors are not supported"),
-        .AddVrf => .Some("AddVrf: VRFs are not supported"),
-        .DeleteVrf => .Some("DeleteVrf: VRFs are not supported"),
-        .ListVrf => .Some("ListVrf: VRFs are not supported"),
         .EnableRpki => .Some("EnableRpki: enabling and disabling an RPKI server is not supported; add or delete it instead"),
         .DisableRpki => .Some("DisableRpki: enabling and disabling an RPKI server is not supported; add or delete it instead"),
-        .EnableZebra => .Some("EnableZebra: Zebra integration is not supported"),
         .EnableMrt => .Some("EnableMrt: MRT dumps are not supported"),
         .DisableMrt => .Some("DisableMrt: MRT dumps are not supported"),
         .SetLogLevel => .Some("SetLogLevel: the daemon has no log levels"),
@@ -586,6 +582,45 @@ pub fn grpc_dispatch(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, rpc: G
             if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
             GrpcReply.Roas(grpc_open_roas(store, req)?)
         },
+        .EnableZebra => {
+            let req: api.EnableZebraRequest = match (try api.EnableZebraRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_enable_zebra(store, req)?
+            GrpcReply.Items([[]])
+        },
+        .AddVrf => {
+            let req: api.AddVrfRequest = match (try api.AddVrfRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_vrf(store, req)?
+            GrpcReply.Items([[]])
+        },
+        .DeleteVrf => {
+            let req: api.DeleteVrfRequest = match (try api.DeleteVrfRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_vrf(store, req)?
+            GrpcReply.Items([[]])
+        },
+        .ListVrf => {
+            let req: api.ListVrfRequest = match (try api.ListVrfRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_vrf(store, req) {
+                out.push(api.ListVrfResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
         .AddBmp => {
             let req: api.AddBmpRequest = match (try api.AddBmpRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
                 .Ok(v) => v,
@@ -616,7 +651,7 @@ pub fn grpc_dispatch(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, rpc: G
             }
             GrpcReply.Items(out)
         },
-        .StopBgp | .AddPeerGroup | .DeletePeerGroup | .ListPeerGroup | .UpdatePeerGroup | .AddDynamicNeighbor | .ListDynamicNeighbor | .DeleteDynamicNeighbor | .AddVrf | .DeleteVrf | .ListVrf | .EnableRpki | .DisableRpki | .EnableZebra | .EnableMrt | .DisableMrt | .SetLogLevel
+        .StopBgp | .AddPeerGroup | .DeletePeerGroup | .ListPeerGroup | .UpdatePeerGroup | .AddDynamicNeighbor | .ListDynamicNeighbor | .DeleteDynamicNeighbor | .EnableRpki | .DisableRpki | .EnableMrt | .DisableMrt | .SetLogLevel
         | .AddTcpAoKeychain | .UpdateTcpAoKeychain | .DeleteTcpAoKeychain | .ListTcpAoKeychain => fail grpc.Status.unimplemented(rpc.unsupported() ?? "not supported"),
     }
 }

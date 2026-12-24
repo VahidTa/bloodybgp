@@ -1,0 +1,892 @@
+/// Kernel routes, without system calls: which BGP routes belong in the kernel, which next hops can
+/// be reached, and which kernel routes go into BGP. `fib_task.blood` moves the data in and out.
+///
+/// Differences from RustyBGP, on purpose:
+/// - Every route has the same fixed metric. With MED as the metric (usually 0), a BGP route takes the
+///   place of a static or connected route of the host.
+/// - Next hops are looked up in the routes of other protocols only, by us. The route we give to the
+///   kernel names the neighbor on the wire, so a next hop several hops away works too (RFC 4271
+///   §5.1.3, §9.1.2.1), and our own routes cannot make their next hop unreachable (§9.1.2).
+/// - A VPN route is installed with its label, and only if there is a path to the other PE that keeps
+///   the label (RFC 4364 §5).
+namespace bloodybgp
+
+/// The metric that FRR gives its routes.
+pub const KERNEL_METRIC_DEFAULT: u32 = 20u32
+/// Distinguishes a route taken from the kernel from one added by the operator for the same prefix.
+/// The operator's route wins.
+pub const KERNEL_PATH_ID: u32 = 0xffff_ffffu32
+/// Implicit null: the other PE wants the packet without a VPN label (RFC 3032 §2.1).
+const LABEL_IMPLICIT_NULL: u32 = 3u32
+
+const ERRNO_PERM: i32 = 1
+const ERRNO_SRCH: i32 = 3
+
+/// Section `kernel` of the configuration file.
+@derive(std.Json, Eq, Show)
+pub struct KernelConfigDto {
+    /// Install the best routes in the kernel, and check next hops against it (Linux only).
+    pub enabled: bool = false,
+    pub metric: u32 = KERNEL_METRIC_DEFAULT,
+    /// Kernel routes to announce: `connect`, `static`, `ospf`, and so on.
+    pub redistribute: Vec<str> = [],
+}
+
+/// Body of `POST /kernel`. Fields that are left out keep their value.
+@derive(std.Json, Eq, Show)
+pub struct KernelUpdateRequest {
+    pub enabled: Option<bool> = .None,
+    pub metric: Option<u32> = .None,
+    pub redistribute: Option<Vec<str>> = .None,
+}
+
+/// Routing table and prefix.
+@derive(Copy, Eq, Hash, Show)
+pub struct FibKey {
+    pub table: u32,
+    pub dst: IpNet,
+}
+
+/// The neighbor on the wire that gets the packets, and the labels they need.
+@derive(Eq, Show)
+pub struct FibHop {
+    pub gateway: IpKey,
+    pub oif: u32,
+    pub labels: Vec<u32> = [],
+}
+
+@derive(Eq, Show)
+pub struct FibEntry {
+    pub hop: FibHop,
+    pub metric: u32,
+}
+
+@derive(Eq, Show)
+pub struct FibVrf {
+    pub name: str,
+    pub table: u32,
+    pub label: u32,
+}
+
+/// One change for the kernel.
+@derive(Eq, Show)
+pub enum FibOp {
+    Set { key: FibKey, entry: FibEntry },
+    Remove { key: FibKey, metric: u32 },
+    AddVrf { name: str, table: u32 },
+    RemoveVrf { index: u32, table: u32 },
+    LinkUp { index: u32 },
+    SetLabel { label: u32, index: u32 },
+    RemoveLabel { label: u32 },
+}
+
+/// Everything read from the kernel in one go.
+@derive(Eq, Show)
+pub struct KernelSnapshot {
+    pub links: Vec<KernelLink> = [],
+    pub addrs: Vec<KernelAddr> = [],
+    /// Routes of other protocols.
+    pub routes: Vec<KernelRoute> = [],
+    /// Routes with protocol number `bgp`.
+    pub bgp: Vec<KernelRoute> = [],
+}
+
+enum FibWant {
+    Nothing,
+    Route(FibEntry),
+    /// There is a route, but it cannot be installed.
+    Refused(str),
+}
+
+pub struct FibState {
+    pub settings: KernelConfigDto = KernelConfigDto {},
+    /// An environment setting wins over the configuration file, also on reload.
+    pub env: Option<bool> = .None,
+    /// The kernel tables have been read, and changes are applied.
+    pub active: bool = false,
+    pub error: str = "",
+    links: Vec<KernelLink> = [],
+    addrs: Vec<KernelAddr> = [],
+    routes: Map<FibKey, Vec<KernelRoute>> = Map.new(),
+    /// How each next hop is reached; `None` means it is not.
+    hops: Map<IpKey, Option<FibHop>> = Map.new(),
+    hops_limit: u64 = 1024u64,
+    /// Keys to compare with the kernel, without duplicates.
+    dirty: Vec<FibKey> = [],
+    queued: Set<FibKey> = Set.new(),
+    /// Kept back during our own graceful restart (RFC 4724 §4.1), and the families that wait.
+    held: Set<FibKey> = Set.new(),
+    held_for: u16 = 0u16,
+    installed: Map<FibKey, FibEntry> = Map.new(),
+    refused: Map<FibKey, str> = Map.new(),
+    /// Tables whose old BGP routes, from an earlier run, still have to be taken over.
+    adopt: Set<u32> = Set.new(),
+    strays: Vec<FibOp> = [],
+    /// The kernel tables must be read again.
+    pub resync: bool = false,
+    redistributed: Map<IpNet, (IpKey, u32)> = Map.new(),
+    vrfs: Vec<FibVrf> = [],
+    vrf_dirty: bool = false,
+    /// VRF devices created by this process, which it also removes.
+    vrf_created: Set<str> = Set.new(),
+    vrf_errors: Map<str, str> = Map.new(),
+    vrf_removed: Vec<str> = [],
+    /// Label routes in the kernel, and the VRF device each one leads to.
+    labels: Map<u32, u32> = Map.new(),
+}
+
+/// Kernel protocol number for the names that GoBGP and RustyBGP use, plus the ones Linux adds.
+/// `connect` stands for the networks of the interface addresses.
+fn kernel_protocols(name: str) -> Option<Vec<u8>> {
+    if name == "connect" || name == "connected" { return .Some([RTPROT_KERNEL]) }
+    // `ip route add` uses "boot" unless told otherwise; 196 is FRR's static.
+    if name == "static" { return .Some([RTPROT_BOOT, RTPROT_STATIC, 196u8]) }
+    if name == "dhcp" { return .Some([16u8]) }
+    if name == "bird" { return .Some([12u8]) }
+    if name == "babel" { return .Some([42u8]) }
+    if name == "isis" { return .Some([187u8]) }
+    if name == "ospf" { return .Some([188u8]) }
+    if name == "rip" { return .Some([189u8]) }
+    if name == "eigrp" { return .Some([192u8]) }
+    .None
+}
+
+/// Explain why these settings cannot be used, or `None` if they can.
+pub fn kernel_settings_error(c: KernelConfigDto) -> Option<str> {
+    if c.metric == 0u32 { return .Some("kernel metric must be at least 1") }
+    for name in c.redistribute {
+        if kernel_protocols(name) is .None {
+            return .Some("unknown route type to redistribute: $name (use connect, static, dhcp, ospf, isis, rip, eigrp, babel or bird)")
+        }
+    }
+    .None
+}
+
+pub fn KernelSnapshot.add(mut s: KernelSnapshot, move ev: KernelEvent) {
+    match move ev {
+        .LinkAdded(l) => s.links.push(l),
+        .AddrAdded(a) => s.addrs.push(a),
+        .RouteAdded(r) => if r.protocol == RTPROT_BGP {
+            s.bgp.push(r)
+        } else if r.table != RT_TABLE_LOCAL {
+            s.routes.push(r)
+        },
+        _ => (),
+    }
+}
+
+fn route_key(r: KernelRoute) -> FibKey {
+    FibKey { table: r.table, dst: r.dst }
+}
+
+// Marking ----------------------------------------------------------------------------------------
+
+fn DaemonState.fib_mark(mut d: DaemonState, key: FibKey) {
+    if d.fib.active && d.fib.queued.insert(key) { d.fib.dirty.push(key) }
+}
+
+fn DaemonState.fib_note_v4(mut d: DaemonState, p: Prefix) {
+    d.fib_mark(FibKey { table: RT_TABLE_MAIN, dst: IpNet { addr: IpKey.v4(p.addr), len: p.len } })
+}
+
+fn DaemonState.fib_note_v6(mut d: DaemonState, p: Ipv6Prefix) {
+    d.fib_mark(FibKey { table: RT_TABLE_MAIN, dst: IpNet { addr: IpKey.v6(p.addr), len: p.len } })
+}
+
+fn vrf_prefix_key(table: u32, is_v6: bool, prefix: Vec<u8>, len: u8) -> FibKey {
+    let addr: IpKey = if is_v6 {
+        IpKey.v6(octets_to_v6_prefix(prefix.view_of(), len).addr)
+    } else {
+        IpKey.v4(octets_to_v4_prefix(prefix.view_of(), len).addr)
+    }
+    FibKey { table, dst: IpNet { addr, len } }
+}
+
+/// The best route of a prefix in a VRF changed.
+fn DaemonState.fib_vrf_prefix_changed(mut d: DaemonState, table_id: u32, is_v6: bool, prefix: Vec<u8>, len: u8) {
+    if d.fib.active { d.fib_mark(vrf_prefix_key(table_id, is_v6, prefix, len)) }
+}
+
+/// A VRF with its own kernel table was added or removed.
+fn DaemonState.fib_vrf_changed(mut d: DaemonState, name: str, table_id: u32, label: u32, added: bool) {
+    let next: Vec<FibVrf> = []
+    for v in d.fib.vrfs { if v.name != name { next.push(v.clone()) } }
+    if added {
+        next.push(FibVrf { name: name.clone(), table: table_id, label })
+        let _ = d.fib.adopt.insert(table_id)
+        d.fib.resync = true
+    } else {
+        d.fib.vrf_removed.push(name.clone())
+        let _ = d.fib.vrf_errors.remove(name)
+        let left: Vec<FibKey> = []
+        d.fib.installed.for_each { k, _e => if k.table == table_id { left.push(k) } }
+        d.fib.refused.for_each { k, _e => if k.table == table_id { left.push(k) } }
+        for k in left { d.fib_mark(k) }
+    }
+    d.fib.vrfs = next
+    d.fib.vrf_dirty = true
+    if added { d.fib_mark_vrf(table_id) }
+}
+
+fn DaemonState.fib_mark_vrf(mut d: DaemonState, table: u32) {
+    if !d.fib.active { return }
+    for (is_v6, prefix, len) in d.vrf_prefixes(table) { d.fib_mark(vrf_prefix_key(table, is_v6, prefix, len)) }
+}
+
+/// Failed routes may work now.
+fn DaemonState.fib_mark_refused(mut d: DaemonState) {
+    for k in d.fib.refused.keys() { d.fib_mark(k) }
+}
+
+// Next hops --------------------------------------------------------------------------------------
+
+/// Longest match in the main table among the routes of other protocols (RFC 4271 §9.1.2.1).
+fn FibState.resolve(f: FibState, ip: IpKey) -> Option<FibHop> {
+    if ip.is_unspecified() || ip.is_loopback() { return .None }
+    // Our own address cannot be a next hop (RFC 4271 §6.3).
+    for a in f.addrs { if a.addr == ip { return .None } }
+    let len: u8 = ip.bits()
+    loop {
+        if f.routes.get_view(FibKey { table: RT_TABLE_MAIN, dst: IpNet { addr: ip.masked(len), len } }) is .Some(rs) {
+            let pick: Option<u64> = .None
+            let usable: u64 = 0u64
+            for i in 0u64..rs.len() {
+                if rs[i].gone { continue }
+                usable += 1u64
+                pick = match pick {
+                    .Some(b) if rs[b].metric <= rs[i].metric => .Some(b),
+                    _ => .Some(i),
+                }
+            }
+            if pick is .Some(b) {
+                // A link-local address says nothing about the interface, unless there is just one.
+                if rs[b].kind != RTN_UNICAST || rs[b].oif == 0u32 || (ip.is_link_local() && usable != 1u64) { return .None }
+                return .Some(FibHop { gateway: rs[b].gateway ?? ip, oif: rs[b].oif, labels: rs[b].labels.clone() })
+            }
+        }
+        if len == 0u8 { return .None }
+        len -= 1u8
+    }
+}
+
+/// Look up next hops again and apply what changed to the routes that use them.
+fn DaemonState.fib_refresh_hops(mut d: DaemonState, ips: Vec<IpKey>) {
+    let results: Map<IpKey, bool> = Map.new()
+    let touched: Set<IpKey> = Set.new<IpKey>()
+    for ip in ips {
+        let hop: Option<FibHop> = d.fib.resolve(ip)
+        let old: Option<Option<FibHop>> = d.fib.hops.lookup(ip)
+        if old is .Some(was) && was == hop { continue }
+        results.insert(ip, !(hop is .None))
+        let _ = touched.insert(ip)
+        d.fib.hops.insert(ip, hop)
+    }
+    if results.is_empty() { return }
+    let hit: NextHopImpact = d.rib.apply_next_hops(results, touched)
+    let (best, moved): (Vec<Vec<u8>>, Vec<Vec<u8>>) = d.fam_rib.apply_next_hops(results, touched)
+    for p in hit.moved_v4 { d.fib_note_v4(p) }
+    for p in hit.moved_v6 { d.fib_note_v6(p) }
+    for k in moved { d.fib_mark_vpn_key(k) }
+    d.fib_announce_impact(hit, best)
+}
+
+/// Look up the next hops of an UPDATE before its routes are stored, so that they are used at once.
+/// A next hop set by an import policy is looked up in the next round of the task.
+fn DaemonState.fib_learn_update(mut d: DaemonState, upd: UpdateMessage) {
+    for a in upd.attrs {
+        match a {
+            .NextHop(ip) => d.fib_learn(IpKey.v4(ip)),
+            .MpReachNlri { next_hop, .. } => d.fib_learn_octets(next_hop),
+            .MpReachFamily { family, next_hop, .. } if family_is_vpn(family) => d.fib_learn_octets(next_hop),
+            _ => (),
+        }
+    }
+}
+
+fn DaemonState.fib_learn_octets(mut d: DaemonState, raw: Vec<u8>) {
+    let n: u64 = if raw.len() == 32u64 { 16u64 } else { raw.len() }
+    if IpKey.from_octets(raw.view_of()[0u64..n]) is .Some(ip) { d.fib_learn(ip.unmapped()) }
+}
+
+fn DaemonState.fib_learn(mut d: DaemonState, ip: IpKey) {
+    // One that waits in the tracker is in routes already; the task handles it.
+    if d.fib.hops.contains(ip) || d.rib.track.known.contains(ip) || d.fam_rib.track.known.contains(ip) { return }
+    let hop: Option<FibHop> = d.fib.resolve(ip)
+    d.rib.track.preset(ip, !(hop is .None))
+    d.fam_rib.track.preset(ip, !(hop is .None))
+    d.fib.hops.insert(ip, hop)
+}
+
+fn DaemonState.fib_announce_impact(mut d: DaemonState, hit: NextHopImpact, best: Vec<Vec<u8>>) {
+    for p in hit.best_v4 { d.broadcast_v4_prefix(p) }
+    for p in hit.best_v6 { d.broadcast_v6_prefix(p) }
+    d.broadcast_family_keys(best)
+    // With another best route of the same VPN prefix, a VRF may keep its choice but not its path.
+    for k in best { d.fib_mark_vpn_key(k) }
+}
+
+/// Table key of a VPN route: family, route distinguisher, prefix length, prefix.
+fn DaemonState.fib_mark_vpn_key(mut d: DaemonState, k: Vec<u8>) {
+    if k.len() < 10u64 { return }
+    let prefix: Vec<u8> = k.view_of()[10u64..k.len()].to_vec()
+    let tables: Vec<u32> = []
+    for v in d.fib.vrfs { tables.push(v.table) }
+    for t in tables { d.fib_mark(vrf_prefix_key(t, k[0u64] == FAM_VPNV6, prefix, k[9u64])) }
+}
+
+/// Next hops that are in no route any more would stay forever otherwise.
+fn DaemonState.fib_prune_hops(mut d: DaemonState) {
+    if d.fib.hops.len() < d.fib.hops_limit { return }
+    let used: Set<IpKey> = Set.new<IpKey>()
+    for ip in d.rib.next_hops() { let _ = used.insert(ip) }
+    for ip in d.fam_rib.next_hops() { let _ = used.insert(ip) }
+    d.fib.hops.retain { ip, _h => used.contains(ip) }
+    d.rib.track.keep(used)
+    d.fam_rib.track.keep(used)
+    d.fib.hops_limit = std.num.max(1024u64, d.fib.hops.len() * 2u64)
+}
+
+// Input from the kernel --------------------------------------------------------------------------
+
+/// Take over a complete reading of the kernel tables. The first one switches everything on.
+pub fn DaemonState.fib_load(mut d: DaemonState, move s: KernelSnapshot) {
+    let first: bool = !d.fib.active
+    let KernelSnapshot { links, addrs, routes, bgp } = move s
+    let changed: Vec<FibKey> = d.fib.routes.keys()
+    d.fib.links = links
+    d.fib.addrs = addrs
+    d.fib.routes = Map.new()
+    for r in routes {
+        changed.push(route_key(r))
+        d.fib.routes.push_entry(route_key(r), r.clone())
+    }
+    d.fib.resync = false
+    d.fib.error = ""
+    if first {
+        d.fib.active = true
+        d.fib.held_for = d.gr_deferred
+        let _ = d.fib.adopt.insert(RT_TABLE_MAIN)
+        for v in d.fib.vrfs { let _ = d.fib.adopt.insert(v.table) }
+        let (ips, _): (Vec<IpKey>, NextHopImpact) = d.rib.set_tracking(true)
+        let (vpn_ips, _): (Vec<IpKey>, Vec<Vec<u8>>) = d.fam_rib.set_tracking(true)
+        for ip in vpn_ips { ips.push(ip) }
+        d.fib_refresh_hops(ips)
+        for p in d.rib.loc_rib() { d.fib_note_v4(p.prefix) }
+        for p in d.rib.loc_rib_v6() { d.fib_note_v6(p.prefix) }
+        let tables: Vec<u32> = []
+        for v in d.fib.vrfs { tables.push(v.table) }
+        for t in tables { d.fib_mark_vrf(t) }
+    }
+    // Linux drops routes without a message when an interface goes down, so compare.
+    let present: Set<FibKey> = Set.new<FibKey>()
+    for r in bgp {
+        let key: FibKey = route_key(r)
+        let known: bool = d.fib.installed.get_view(key) is .Some(e) && e.metric == r.metric
+        if !known && d.fib.adopt.contains(r.table) {
+            // Left by an earlier run: replaced or removed as soon as its prefix is looked at.
+            if d.fib.installed.contains(key) {
+                d.fib.strays.push(.Remove { key, metric: r.metric })
+                continue
+            }
+            let hop: FibHop = FibHop { gateway: r.gateway ?? IpKey { v6: r.dst.addr.v6, hi: 0u64, lo: 0u64 }, oif: r.oif, labels: r.labels.clone() }
+            d.fib.installed.insert(key, FibEntry { hop, metric: r.metric })
+            d.fib_mark(key)
+        }
+        if d.fib.installed.get_view(key) is .Some(e) && e.metric == r.metric { let _ = present.insert(key) }
+    }
+    d.fib.adopt.clear()
+    for key in d.fib.installed.keys() {
+        if !present.contains(key) {
+            let _ = d.fib.installed.remove(key)
+            d.fib_mark(key)
+        }
+    }
+    d.fib.vrf_dirty = true
+    d.fib_kernel_changed(changed)
+}
+
+/// Take over changes of kernel routes. Changes of interfaces and addresses need a new reading,
+/// because Linux does not report the routes that go away with them.
+pub fn DaemonState.fib_events(mut d: DaemonState, events: Vec<KernelEvent>) {
+    let changed: Vec<FibKey> = []
+    for ev in events {
+        match ev {
+            .RouteAdded(r) => {
+                if r.protocol == RTPROT_BGP || r.table == RT_TABLE_LOCAL { continue }
+                d.fib.drop_route(r, r.replaces)
+                d.fib.routes.push_entry(route_key(r), r.clone())
+                changed.push(route_key(r))
+            },
+            .RouteRemoved(r) => {
+                let key: FibKey = route_key(r)
+                if r.protocol == RTPROT_BGP {
+                    // Removed by someone else, or the echo of our own change; the check is cheap.
+                    if d.fib.installed.get_view(key) is .Some(e) && e.metric == r.metric {
+                        let _ = d.fib.installed.remove(key)
+                        d.fib_mark(key)
+                    }
+                } else if r.table != RT_TABLE_LOCAL {
+                    d.fib.drop_route(r, false)
+                    changed.push(key)
+                }
+            },
+            .LinkAdded(_) | .LinkRemoved(_) | .AddrAdded(_) | .AddrRemoved(_) | .Lost => d.fib.resync = true,
+            .Ack { .. } | .Done { .. } => (),
+        }
+    }
+    if !changed.is_empty() && !d.fib.resync { d.fib_kernel_changed(changed) }
+}
+
+fn FibState.drop_route(mut f: FibState, r: KernelRoute, same_metric: bool) {
+    let key: FibKey = route_key(r)
+    let .Some(idx) = f.routes.index_of_opt(key) else { return }
+    let empty: bool = false
+    f.routes.with_value_mut(idx) { mut rs =>
+        let left: Vec<KernelRoute> = []
+        for o in rs {
+            let same: bool = o.metric == r.metric && (same_metric || (o.oif == r.oif && o.gateway == r.gateway))
+            if !same { left.push(o.clone()) }
+        }
+        empty = left.is_empty()
+        rs = left
+    }
+    if empty { let _ = f.routes.remove(key) }
+}
+
+fn DaemonState.fib_kernel_changed(mut d: DaemonState, changed: Vec<FibKey>) {
+    d.fib_prune_hops()
+    d.fib_refresh_hops(d.fib.hops.keys())
+    for k in changed { d.fib_mark(k) }
+    d.fib_mark_refused()
+    d.fib_sync_redistributed()
+}
+
+// Output to the kernel ---------------------------------------------------------------------------
+
+/// Families that are kept back after our own restart, as a condition on a key.
+fn DaemonState.fib_is_held(d: DaemonState, k: FibKey) -> bool {
+    let bit: u16 = if k.table == RT_TABLE_MAIN {
+        if k.dst.addr.v6 { GR_V6_UNICAST } else { GR_V4_UNICAST }
+    } else {
+        family_bit(if k.dst.addr.v6 { FAM_VPNV6 } else { FAM_VPNV4 })
+    }
+    (d.gr_deferred & bit) != 0u16
+}
+
+fn DaemonState.fib_want(d: DaemonState, k: FibKey) -> FibWant {
+    let nh: IpKey = IpKey { v6: false, hi: 0u64, lo: 0u64 }
+    let label: Option<u32> = .None
+    let vpn: bool = k.table != RT_TABLE_MAIN
+    if vpn {
+        let .Some(p) = d.vrf_best_route(k.table, k.dst.addr.v6, k.dst.addr.octets(), k.dst.len) else { return .Nothing }
+        let .Some(ip) = p.tracked_next_hop() else { return .Nothing }
+        nh = ip
+        label = match (try VpnNlri.from_nlri(p.nlri)) {
+            .Ok(v) => .Some(v.labels[0u64]),
+            .Err(_) => return .Nothing,
+        }
+    } else if k.dst.addr.v6 {
+        let .Some(p) = d.rib.best_v6_path(Ipv6Prefix { addr: Ipv6Addr { hi: k.dst.addr.hi, lo: k.dst.addr.lo }, len: k.dst.len }) else { return .Nothing }
+        if p.is_local { return .Nothing }
+        nh = IpKey.v6(p.next_hop).unmapped()
+    } else {
+        let .Some(p) = d.rib.best_path(Prefix { addr: k.dst.addr.lo.to_u32(), len: k.dst.len }) else { return .Nothing }
+        if p.is_local { return .Nothing }
+        nh = IpKey.v4(p.next_hop)
+    }
+    let .Some(.Some(hop)) = d.fib.hops.lookup(nh) else { return .Nothing }
+    if d.fib.routes.get_view(k) is .Some(rs) {
+        for r in rs.view_of() {
+            // Connected networks always win, as with every router. With our metric, the kernel
+            // would replace the route of the other protocol by ours.
+            if !r.gone && (r.protocol == RTPROT_KERNEL || r.metric == d.fib.settings.metric) {
+                return .Refused("the kernel has a route of another protocol for this prefix")
+            }
+        }
+    }
+    if hop.gateway.v6 != k.dst.addr.v6 && k.dst.addr.v6 {
+        return .Refused("Linux cannot send IPv6 routes to an IPv4 next hop")
+    }
+    if vpn {
+        if hop.gateway != nh && hop.labels.is_empty() {
+            return .Refused("no label switched path to ${nh.to_text()}")
+        }
+        if label is .Some(l) && l != LABEL_IMPLICIT_NULL { hop.labels.push(l) }
+    }
+    .Route(FibEntry { hop, metric: d.fib.settings.metric })
+}
+
+/// Changes to make now, at most about `max`. The caller applies them in order and reports back with
+/// [[DaemonState.fib_done]].
+pub fn DaemonState.fib_take_work(mut d: DaemonState, max: u64) -> Vec<FibOp> {
+    if !d.fib.active { return [] }
+    let asked: Vec<IpKey> = d.rib.track.take_asked()
+    for ip in d.fam_rib.track.take_asked() { asked.push(ip) }
+    if !asked.is_empty() {
+        d.fib_refresh_hops(asked)
+        d.fib_prune_hops()
+    }
+    if d.fib.held_for != d.gr_deferred {
+        d.fib.held_for = d.gr_deferred
+        let back: Vec<FibKey> = d.fib.held.items()
+        d.fib.held.clear()
+        for k in back { d.fib_mark(k) }
+    }
+    let out: Vec<FibOp> = std.mem.take(mut d.fib.strays)
+    if d.fib.vrf_dirty { d.fib_vrf_ops(mut out) }
+    while out.len() < max {
+        let .Ok(key) = (try d.fib.dirty.pop()) else { break }
+        let _ = d.fib.queued.remove(key)
+        if d.fib_is_held(key) {
+            let _ = d.fib.held.insert(key)
+            continue
+        }
+        let want: Option<FibEntry> = .None
+        let _ = d.fib.refused.remove(key)
+        match d.fib_want(key) {
+            .Nothing => (),
+            .Route(e) => want = .Some(e.clone()),
+            .Refused(why) => d.fib.refused.insert(key, why.clone()),
+        }
+        let have: Option<FibEntry> = d.fib.installed.lookup(key)
+        if want == have { continue }
+        if have is .Some(h) && !(want is .Some(w) && w.metric == h.metric) { out.push(.Remove { key, metric: h.metric }) }
+        if want is .Some(w) { out.push(.Set { key, entry: w.clone() }) }
+    }
+    out
+}
+
+fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
+    d.fib.vrf_dirty = false
+    let used: Set<u32> = Set.new<u32>()
+    for v in d.fib.vrfs {
+        let _ = used.insert(v.label)
+        let link: Option<KernelLink> = .None
+        for l in d.fib.links { if l.name == v.name { link = .Some(l.clone()) } }
+        match link {
+            .None => out.push(.AddVrf { name: v.name.clone(), table: v.table }),
+            .Some(l) if l.vrf_table != .Some(v.table) => {
+                d.fib.vrf_errors.insert(v.name.clone(), "an interface with this name exists and is not a VRF for table ${v.table}")
+            },
+            .Some(l) => {
+                if !l.up { out.push(.LinkUp { index: l.index }) }
+                if d.fib.labels.lookup(v.label) != .Some(l.index) { out.push(.SetLabel { label: v.label, index: l.index }) }
+            },
+        }
+    }
+    for label in d.fib.labels.keys() {
+        if !used.contains(label) { out.push(.RemoveLabel { label }) }
+    }
+    for name in std.mem.take(mut d.fib.vrf_removed) {
+        let back: bool = false
+        for v in d.fib.vrfs { back = back || v.name == name }
+        if back || !d.fib.vrf_created.contains(name) { continue }
+        for l in d.fib.links { if l.name == name { out.push(.RemoveVrf { index: l.index, table: l.vrf_table ?? 0u32 }) } }
+        let _ = d.fib.vrf_created.remove(name)
+    }
+}
+
+pub fn errno_text(code: i32) -> str {
+    if code == ERRNO_PERM { return "not permitted (CAP_NET_ADMIN is needed)" }
+    if code == 17 { return "it exists already" }
+    if code == 22 { return "refused as invalid" }
+    if code == 95 { return "not supported by this kernel" }
+    if code == 101 || code == 113 { return "the gateway cannot be reached" }
+    "error $code"
+}
+
+/// Results of the changes from [[DaemonState.fib_take_work]]: 0, or an errno.
+pub fn DaemonState.fib_done(mut d: DaemonState, results: Vec<(FibOp, i32)>) {
+    for (op, code) in results {
+        if code == ERRNO_PERM { d.fib.error = "cannot change kernel routes: ${errno_text(code)}" }
+        match op {
+            .Set { key, entry } => {
+                if code == 0 {
+                    d.fib.installed.insert(key, entry.clone())
+                } else {
+                    d.fib.refused.insert(key, errno_text(code))
+                }
+            },
+            .Remove { key, metric } => {
+                // A route that is gone already is fine: ESRCH.
+                let ours: bool = d.fib.installed.get_view(key) is .Some(e) && e.metric == metric
+                if ours { let _ = d.fib.installed.remove(key) }
+                if code != 0 && code != ERRNO_SRCH { d.fib.refused.insert(key, "not removed: ${errno_text(code)}") }
+            },
+            .AddVrf { name, .. } => {
+                if code == 0 {
+                    let _ = d.fib.vrf_created.insert(name.clone())
+                    let _ = d.fib.vrf_errors.remove(name)
+                    d.fib.resync = true
+                } else {
+                    d.fib.vrf_errors.insert(name.clone(), "cannot create the VRF device: ${errno_text(code)}")
+                }
+            },
+            .SetLabel { label, index } => {
+                if code == 0 { d.fib.labels.insert(label, index) }
+                for v in d.fib.vrfs {
+                    if v.label != label { continue }
+                    if code == 0 {
+                        let _ = d.fib.vrf_errors.remove(v.name)
+                    } else {
+                        d.fib.vrf_errors.insert(v.name.clone(), "cannot install label $label: ${errno_text(code)}; is net.mpls.platform_labels high enough?")
+                    }
+                }
+            },
+            .RemoveLabel { label } => { let _ = d.fib.labels.remove(label) },
+            .RemoveVrf { .. } | .LinkUp { .. } => (),
+        }
+    }
+}
+
+/// Stop, and return what has to be removed from the kernel.
+pub fn DaemonState.fib_stop(mut d: DaemonState) -> Vec<FibOp> {
+    let out: Vec<FibOp> = []
+    d.fib.installed.for_each { key, e => out.push(.Remove { key, metric: e.metric }) }
+    d.fib.labels.for_each { label, _i => out.push(.RemoveLabel { label }) }
+    let was: bool = d.fib.active
+    d.fib.active = false
+    d.fib.installed = Map.new()
+    d.fib.labels = Map.new()
+    d.fib.refused = Map.new()
+    d.fib.hops = Map.new()
+    d.fib.routes = Map.new()
+    d.fib.addrs = []
+    d.fib.links = []
+    d.fib.dirty = []
+    d.fib.queued.clear()
+    d.fib.held.clear()
+    d.fib.strays = []
+    if was {
+        let (_, hit): (Vec<IpKey>, NextHopImpact) = d.rib.set_tracking(false)
+        let (_, best): (Vec<IpKey>, Vec<Vec<u8>>) = d.fam_rib.set_tracking(false)
+        d.fib_announce_impact(hit, best)
+        d.fib_sync_redistributed()
+    }
+    out
+}
+
+/// Change the settings. The task notices `enabled`; the rest takes effect here.
+pub fn DaemonState.set_kernel_settings(mut d: DaemonState, c: KernelConfigDto) {
+    let metric_changed: bool = d.fib.settings.metric != c.metric
+    d.fib.settings = c.clone()
+    if !d.fib.active { return }
+    if metric_changed {
+        for k in d.fib.installed.keys() { d.fib_mark(k) }
+        d.fib_mark_refused()
+    }
+    d.fib_sync_redistributed()
+}
+
+/// Change some of the settings; the text says why it is not possible.
+pub fn DaemonState.update_kernel_settings(mut d: DaemonState, req: KernelUpdateRequest) -> Result<KernelStatus, str> {
+    let next: KernelConfigDto = d.fib.settings.clone()
+    if req.enabled is .Some(v) { next.enabled = v }
+    if req.metric is .Some(v) { next.metric = v }
+    if req.redistribute is .Some(v) { next.redistribute = v.clone() }
+    if kernel_settings_error(next) is .Some(why) { return .Err(why) }
+    d.set_kernel_settings(next)
+    .Ok(d.kernel_status())
+}
+
+// Kernel routes into BGP -------------------------------------------------------------------------
+
+fn FibState.address_on(f: FibState, index: u32, v6: bool) -> Option<IpKey> {
+    for a in f.addrs {
+        if a.index == index && a.addr.v6 == v6 && !a.addr.is_link_local() && !a.addr.is_loopback() { return .Some(a.addr) }
+    }
+    .None
+}
+
+/// Interface is up and not part of a VRF.
+fn FibState.is_main_link(f: FibState, index: u32) -> bool {
+    let master: u32 = 0u32
+    let up: bool = false
+    for l in f.links { 
+        if l.index == index {
+            master = l.master
+            up = l.up
+        }
+    }
+    if !up { return false }
+    for l in f.links { if l.index == master && !(l.vrf_table is .None) { return false } }
+    true
+}
+
+/// Prefix, next hop, and MED of every kernel route to announce. As in GoBGP and RustyBGP the kernel
+/// metric becomes the MED. The next hop of a connected network is our address in it (RFC 4271
+/// §5.1.3).
+fn FibState.to_redistribute(f: FibState) -> Map<IpNet, (IpKey, u32)> {
+    let out: Map<IpNet, (IpKey, u32)> = Map.new()
+    if !f.active { return out }
+    let protocols: Vec<u8> = []
+    for name in f.settings.redistribute {
+        for p in kernel_protocols(name) ?? [] { protocols.push(p) }
+    }
+    if protocols.contains(RTPROT_KERNEL) {
+        for a in f.addrs {
+            if a.addr.is_link_local() || a.addr.is_loopback() || !f.is_main_link(a.index) { continue }
+            let net: IpNet = IpNet.new(a.addr, a.len)
+            if !out.contains(net) { out.insert(net, (a.addr, 0u32)) }
+        }
+    }
+    let connected: Set<IpNet> = Set.new<IpNet>()
+    for n in out.keys() { let _ = connected.insert(n) }
+    f.routes.for_each { k, rs =>
+        if k.table != RT_TABLE_MAIN || connected.contains(k.dst) { return }
+        for r in rs {
+            if r.gone || r.kind != RTN_UNICAST || r.protocol == RTPROT_KERNEL || !protocols.contains(r.protocol) { continue }
+            let nh: Option<IpKey> = match r.gateway {
+                .Some(gw) if gw.v6 == k.dst.addr.v6 && !gw.is_link_local() => .Some(gw),
+                _ => f.address_on(r.oif, k.dst.addr.v6),
+            }
+            let .Some(ip) = nh else { continue }
+            if out.lookup(k.dst) is .Some(old) && old.1 <= r.metric { continue }
+            out.insert(k.dst, (ip, r.metric))
+        }
+    }
+    out
+}
+
+fn DaemonState.fib_sync_redistributed(mut d: DaemonState) {
+    let next: Map<IpNet, (IpKey, u32)> = d.fib.to_redistribute()
+    let gone: Vec<IpNet> = []
+    d.fib.redistributed.for_each { n, _v => if !next.contains(n) { gone.push(n) } }
+    let fresh: Vec<(IpNet, IpKey, u32)> = []
+    next.for_each { n, v => if d.fib.redistributed.lookup(n) != .Some(v) { fresh.push((n, v.0, v.1)) } }
+    d.fib.redistributed = next
+    let own: u32 = d.local.router_id
+    for n in gone {
+        if n.addr.v6 {
+            let p: Ipv6Prefix = Ipv6Prefix { addr: Ipv6Addr { hi: n.addr.hi, lo: n.addr.lo }, len: n.len }
+            if d.rib.withdraw_v6_prefix_path_id(p, own, KERNEL_PATH_ID) { d.broadcast_v6_prefix(p) }
+        } else {
+            let p: Prefix = Prefix { addr: n.addr.lo.to_u32(), len: n.len }
+            if d.rib.withdraw_prefix_path_id(p, own, KERNEL_PATH_ID) { d.broadcast_v4_prefix(p) }
+        }
+    }
+    let now_ms: u64 = d.last_tick_ms
+    for (n, nh, metric) in fresh {
+        let med: Option<u32> = if metric == 0u32 { .None } else { .Some(metric) }
+        if n.addr.v6 {
+            d.inject_v6_route(Ipv6Path {
+                prefix: Ipv6Prefix { addr: Ipv6Addr { hi: n.addr.hi, lo: n.addr.lo }, len: n.len },
+                peer_ip: own, peer_bgp_id: own, is_ibgp: true, origin: .Igp, as_path: [],
+                next_hop: Ipv6Addr { hi: nh.hi, lo: nh.lo }, med, local_pref: DEFAULT_LOCAL_PREF,
+                communities: [], received_at_ms: now_ms, path_id: KERNEL_PATH_ID,
+            })
+        } else {
+            d.inject_route(Path {
+                prefix: Prefix { addr: n.addr.lo.to_u32(), len: n.len },
+                peer_ip: own, peer_bgp_id: own, is_ibgp: true, origin: .Igp, as_path: [],
+                next_hop: nh.lo.to_u32(), med, local_pref: DEFAULT_LOCAL_PREF,
+                communities: [], received_at_ms: now_ms, path_id: KERNEL_PATH_ID,
+            })
+        }
+    }
+}
+
+// Views ------------------------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct NextHopView {
+    pub address: str,
+    pub reachable: bool,
+    pub gateway: str = "",
+    pub interface: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KernelVrfView {
+    pub name: str,
+    pub table: u32,
+    pub label: u32,
+    pub error: str = "",
+}
+
+/// Response of `GET /kernel`.
+@derive(std.Json, Eq, Show)
+pub struct KernelStatus {
+    pub enabled: bool,
+    pub active: bool,
+    pub error: str,
+    pub metric: u32,
+    pub redistribute: Vec<str>,
+    pub installed: u64,
+    pub refused: u64,
+    pub pending: u64,
+    pub redistributed: u64,
+    pub next_hops: Vec<NextHopView>,
+    pub vrfs: Vec<KernelVrfView>,
+}
+
+/// One entry of `GET /kernel/routes`.
+@derive(std.Json, Eq, Show)
+pub struct KernelRouteView {
+    pub table: u32,
+    pub prefix: str,
+    pub installed: bool,
+    pub gateway: str = "",
+    pub interface: str = "",
+    pub labels: Vec<u32> = [],
+    /// Why the route is not in the kernel.
+    pub reason: str = "",
+}
+
+fn FibState.link_name(f: FibState, index: u32) -> str {
+    for l in f.links { if l.index == index { return l.name.clone() } }
+    "$index"
+}
+
+pub fn DaemonState.kernel_status(d: DaemonState) -> KernelStatus {
+    let next_hops: Vec<NextHopView> = []
+    d.fib.hops.for_each { ip, hop =>
+        match hop {
+            .Some(h) => next_hops.push(NextHopView { address: ip.to_text(), reachable: true, gateway: h.gateway.to_text(), interface: d.fib.link_name(h.oif) }),
+            .None => next_hops.push(NextHopView { address: ip.to_text(), reachable: false }),
+        }
+    }
+    next_hops.sort_by { a, b => a.address.cmp(b.address) }
+    let vrfs: Vec<KernelVrfView> = []
+    for v in d.fib.vrfs {
+        vrfs.push(KernelVrfView { name: v.name.clone(), table: v.table, label: v.label, error: d.fib.vrf_errors.lookup(v.name) ?? "" })
+    }
+    KernelStatus {
+        enabled: d.fib.settings.enabled,
+        active: d.fib.active,
+        error: d.fib.error.clone(),
+        metric: d.fib.settings.metric,
+        redistribute: d.fib.settings.redistribute.clone(),
+        installed: d.fib.installed.len(),
+        refused: d.fib.refused.len(),
+        pending: d.fib.dirty.len() + d.fib.held.len(),
+        redistributed: d.fib.redistributed.len(),
+        next_hops,
+        vrfs,
+    }
+}
+
+pub fn DaemonState.kernel_routes(d: DaemonState) -> Vec<KernelRouteView> {
+    let rows: Vec<(FibKey, KernelRouteView)> = []
+    d.fib.installed.for_each { k, e =>
+        rows.push((k, KernelRouteView {
+            table: k.table, prefix: k.dst.to_text(), installed: true, gateway: e.hop.gateway.to_text(),
+            interface: d.fib.link_name(e.hop.oif), labels: e.hop.labels.clone(), reason: d.fib.refused.lookup(k) ?? "",
+        }))
+    }
+    d.fib.refused.for_each { k, why =>
+        if !d.fib.installed.contains(k) {
+            rows.push((k, KernelRouteView { table: k.table, prefix: k.dst.to_text(), installed: false, reason: why.clone() }))
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.0.table != b.0.table { return cmp_u64(a.0.table.to_u64(), b.0.table.to_u64()) }
+        if a.0.dst.addr.v6 != b.0.dst.addr.v6 { return if b.0.dst.addr.v6 { Ordering.Less } else { Ordering.Greater } }
+        if a.0.dst.addr.hi != b.0.dst.addr.hi { return cmp_u64(a.0.dst.addr.hi, b.0.dst.addr.hi) }
+        if a.0.dst.addr.lo != b.0.dst.addr.lo { return cmp_u64(a.0.dst.addr.lo, b.0.dst.addr.lo) }
+        cmp_u64(a.0.dst.len.to_u64(), b.0.dst.len.to_u64())
+    }
+    let out: Vec<KernelRouteView> = []
+    for (_, v) in move rows { out.push(move v) }
+    out
+}

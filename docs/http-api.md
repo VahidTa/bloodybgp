@@ -94,6 +94,22 @@ curl -X DELETE http://127.0.0.1:8080/rib -H "Content-Type: application/json" \
 
 The other address families have different fields. Refer to [Address families](address-families.md).
 
+## VRFs
+
+| Method | Path | Function | Status |
+|---|---|---|---|
+| `GET` | `/vrfs` | Show the VRFs | 200 |
+| `POST` | `/vrfs` | Add a VRF | 201 |
+| `DELETE` | `/vrfs/{name}` | Remove a VRF and the routes that you added to it | 204 |
+| `GET` | `/vrfs/{name}/rib` | Show the best routes of a VRF | 200 |
+
+```sh
+curl -X POST http://127.0.0.1:8080/vrfs -H "Content-Type: application/json" \
+  -d '{"name":"red","rd":"65001:1","import_rt":["65001:100"],"export_rt":["65001:100"]}'
+```
+
+To add a route to a VRF, or to remove it, use `/rib` with the field `vrf`. Refer to [VRFs](vrf.md#add-and-remove-routes).
+
 ## Policies
 
 | Method | Path | Function | Status |
@@ -121,6 +137,21 @@ The JSON format is the same as in the configuration file. Refer to [Route polici
 | `GET` | `/bmp` | Show the BMP collectors | 200 |
 | `POST` | `/bmp` | Add a BMP collector | 201 |
 | `DELETE` | `/bmp/{addr}` | Remove a BMP collector | 204 |
+
+## System routes
+
+| Method | Path | Function | Code |
+|---|---|---|---|
+| `GET` | `/kernel` | Show the status, the next hops, and the VRFs | 200 |
+| `POST` | `/kernel` | Change `enabled`, `metric`, or `redistribute` | 200 |
+| `GET` | `/kernel/routes` | Show the installed and the refused routes | 200 |
+
+```sh
+curl -X POST http://127.0.0.1:8080/kernel -H "Content-Type: application/json" \
+  -d '{"enabled":true,"redistribute":["connect"]}'
+```
+
+A field that is not in the request keeps its value. Refer to [System routes](system-routes.md).
 
 ## Errors
 

@@ -491,12 +491,15 @@ pub struct InjectRouteRequest {
     pub communities: Vec<str> = [],
     pub ext_communities: Vec<str> = [],
     pub large_communities: Vec<str> = [],
+    /// The route goes through this VRF.
+    pub vrf: str = "",
 }
 
 /// JSON request body for `DELETE /rib`.
 @derive(std.Json, Eq, Show)
 pub struct WithdrawRouteRequest {
     pub prefix: str,
+    pub vrf: str = "",
 }
 
 /// Runtime state of a single BGP peer.
@@ -565,6 +568,9 @@ pub struct DaemonState {
     pub last_session_id: u64 = 0u64,
     /// Routes of the non-unicast families.
     pub fam_rib: FamilyRib = FamilyRib.new(),
+    /// VPN routing and forwarding instances, and the routes each one uses.
+    pub vrfs: Vec<Vrf> = [],
+    pub vrf_tables: VrfTables = VrfTables.new(),
     /// Flowspec rules must be re-checked against unicast routing, not before `flowspec_next_ms`.
     pub flowspec_dirty: bool = false,
     pub flowspec_next_ms: u64 = 0u64,
@@ -599,6 +605,8 @@ pub struct DaemonState {
     /// Monotonic time of the engine's last round, and what to add to get UNIX time (`0` if unknown).
     pub last_tick_ms: u64 = 0u64,
     pub wall_offset_ms: u64 = 0u64,
+    /// Kernel routes (see `fib.blood`).
+    pub fib: FibState = FibState {},
 }
 
 pub fn DaemonState.new(move local: LocalConfig) -> DaemonState {
@@ -786,7 +794,7 @@ pub fn DaemonState.set_peer_remote_as(mut d: DaemonState, peer_ip: u32, remote_a
     d.peers[idx].gr_unicast_mask = 0u16
     d.peers[idx].gr_forwarding = 0u16
     d.broadcast_v4_delta(d.rib.withdraw_peer_delta(peer_ip))
-    d.broadcast_v6_delta(d.rib.withdraw_v6_peer_delta(peer_ip))
+    d.broadcast_v6_changes(d.rib.withdraw_v6_peer_changes(peer_ip))
     d.drop_family_routes(peer_ip)
     d.peers[idx].config.remote_as = remote_as
     d.peers[idx].fsm.remote_as = remote_as
@@ -1074,7 +1082,7 @@ pub fn DaemonState.remove_peer(mut d: DaemonState, peer_ip: u32) -> bool {
     d.peers = next_peers
     d.md5_revision += 1u64
     d.broadcast_v4_delta(d.rib.withdraw_peer_delta(peer_ip))
-    d.broadcast_v6_delta(d.rib.withdraw_v6_peer_delta(peer_ip))
+    d.broadcast_v6_changes(d.rib.withdraw_v6_peer_changes(peer_ip))
     d.drop_family_routes(peer_ip)
     true
 }
@@ -1506,9 +1514,9 @@ fn DaemonState.sync_v6_prefix_to_peer(mut d: DaemonState, peer_idx: u64, prefix:
         return
     }
 
-    match d.rib.best_v6_path(prefix) {
+    match move d.rib.best_v6_path(prefix) {
         .Some(best) => {
-            let built: Option<UpdateMessage> = build_v6_update_for_session(local_as, self_v6, local_ip, pip, is_ibgp, rr_client, best, exp)
+            let built: Option<UpdateMessage> = build_v6_update_from(local_as, self_v6, local_ip, pip, is_ibgp, rr_client, move best, exp)
             if built is .Some(big) && !unicast_update_fits(big, eopts) {
                 d.note_oversize(peer_idx, prefix.to_cidr())
                 built = .None
@@ -1541,6 +1549,7 @@ fn DaemonState.sync_v6_prefix_to_peer(mut d: DaemonState, peer_idx: u64, prefix:
 fn DaemonState.broadcast_v4_prefix(mut d: DaemonState, prefix: Prefix) {
     d.flowspec_dirty = d.flowspec_dirty || d.fam_rib.checked_flowspec > 0u64
     d.watch.note_best_v4(prefix)
+    if d.fib.active { d.fib_note_v4(prefix) }
     for i in 0u64..d.peers.len() {
         if d.peers[i].fsm.state is .Established && d.peers[i].fsm.supports_ipv4 {
             let out: Vec<BgpMessage> = []
@@ -1555,6 +1564,7 @@ fn DaemonState.broadcast_v4_prefix(mut d: DaemonState, prefix: Prefix) {
 fn DaemonState.broadcast_v6_prefix(mut d: DaemonState, prefix: Ipv6Prefix) {
     d.flowspec_dirty = d.flowspec_dirty || d.fam_rib.checked_flowspec > 0u64
     d.watch.note_best_v6(prefix)
+    if d.fib.active { d.fib_note_v6(prefix) }
     for i in 0u64..d.peers.len() {
         if d.peers[i].fsm.state is .Established && d.peers[i].fsm.supports_ipv6 {
             let out: Vec<BgpMessage> = []
@@ -1575,9 +1585,9 @@ fn DaemonState.broadcast_v4_delta(mut d: DaemonState, delta: UpdateDelta) {
     }
 }
 
-fn DaemonState.broadcast_v6_delta(mut d: DaemonState, delta: Ipv6UpdateDelta) {
-    for adv in delta.advertised {
-        d.broadcast_v6_prefix(adv.prefix)
+fn DaemonState.broadcast_v6_changes(mut d: DaemonState, delta: Ipv6Changes) {
+    for p in delta.changed {
+        d.broadcast_v6_prefix(p)
     }
     for wd in delta.withdrawn {
         d.broadcast_v6_prefix(wd)
@@ -1962,10 +1972,9 @@ fn DaemonState.dump_rib_for_peer(mut d: DaemonState, peer_idx: u64, send_v4: boo
     if send_v6 && d.peers[peer_idx].fsm.supports_ipv6 && (d.gr_deferred & GR_V6_UNICAST) == 0u16 {
         let seen_v6: Set<Ipv6Prefix> = Set.new<Ipv6Prefix>()
         let pfxs_v6: Vec<Ipv6Prefix> = []
-        let bests6: Vec<Ipv6Path> = d.rib.loc_rib_v6()
-        for bp6 in bests6 {
-            if seen_v6.insert(bp6.prefix) {
-                pfxs_v6.push(bp6.prefix)
+        for p6 in d.rib.loc_rib_v6_prefixes() {
+            if seen_v6.insert(p6) {
+                pfxs_v6.push(p6)
             }
         }
         let prev_keys6: Vec<Ipv6Prefix> = []
@@ -2036,6 +2045,7 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                     upd = fixed.clone()
                 }
                 let rbgp_id: u32 = d.peers[peer_idx].fsm.remote_bgp_id
+                if d.fib.active { d.fib_learn_update(upd) }
                 let imp: Option<CompiledPolicyChain> = d.compile_peer_import(peer_idx)
                 // Lent to the RIB and put back below: a copy per UPDATE costs more than everything else.
                 let roas_opt: Option<RoaTable> = if d.roas.is_empty() { .None } else { .Some(std.mem.replace<RoaTable>(mut d.roas, RoaTable.new())) }
@@ -2048,11 +2058,11 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                     peer_is_ibgp,
                     from_rr_client,
                     now_ms,
-                    upd.clone(),
+                    upd,
                     imp,
                     roas_opt,
                 )
-                let delta6: Ipv6UpdateDelta = d.rib.apply_v6_update_with_policy_rpki(
+                let delta6: Ipv6Changes = d.rib.apply_v6_update_changes(
                     d.local.local_as,
                     local_id,
                     local_id,
@@ -2061,13 +2071,13 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                     peer_is_ibgp,
                     from_rr_client,
                     now_ms,
-                    upd.clone(),
+                    upd,
                     imp,
                     roas_opt,
                 )
                 if move roas_opt is .Some(table) { d.roas = table }
                 d.broadcast_v4_delta(delta4)
-                d.broadcast_v6_delta(delta6)
+                d.broadcast_v6_changes(delta6)
                 d.unicast_changed()
                 if d.peers[peer_idx].fsm.neg_families != 0u16 {
                     d.process_family_update(peer_idx, upd, imp, now_ms)
@@ -2869,6 +2879,7 @@ pub fn run_bgp_engine(
     scope {
         let rtr_w = fork { run_rtr_worker(store.share(), cancel_src.share(), poll_ms) }
         let bmp_w = fork { run_bmp_worker(store.share(), cancel_src.share(), poll_ms) }
+        let fib_w = fork { run_fib_worker(store.share(), cancel_src.share(), poll_ms) }
 
         loop {
             if std.tasks.scope_token().is_cancelled() {
@@ -3450,6 +3461,8 @@ pub fn run_bgp_engine(
         }
 
         cancel_src.cancel()
+        // Not cancelled but awaited: it takes our routes out of the kernel first.
+        let _ = std.tasks.Task.join(move fib_w)
         std.tasks.Task.cancel(move bmp_w)
         std.tasks.Task.cancel(move rtr_w)
     }

@@ -72,12 +72,7 @@ fn DaemonState.stored_v4(d: DaemonState, p: Prefix, ip: u32, pid: u32) -> Option
 }
 
 fn DaemonState.stored_v6(d: DaemonState, p: Ipv6Prefix, ip: u32, pid: u32) -> Option<Ipv6Path> {
-    if d.rib.v6_entries.get_view(p) is .Some(ps) {
-        for i in 0u64..ps.len() {
-            if ps[i].peer_ip == ip && ps[i].path_id == pid { return .Some(ps[i].clone()) }
-        }
-    }
-    .None
+    d.rib.stored_v6_path(p, ip, pid)
 }
 
 /// Mirror one received UPDATE, already applied to the RIB, to every station.

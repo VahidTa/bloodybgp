@@ -861,9 +861,10 @@ pub fn grpc_route_from_family(p: FamilyPath, best: bool) -> GrpcRoute {
         is_local: p.is_local,
         is_ibgp: p.is_ibgp,
         received_at_ms: .Some(p.received_at_ms),
-        best: best && !p.infeasible,
+        best: best && !p.infeasible && !p.nh_unusable,
         stale: p.stale,
         filtered: p.infeasible,
+        nexthop_invalid: p.nh_unusable,
     }
 }
 

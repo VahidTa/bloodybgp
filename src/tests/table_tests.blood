@@ -227,3 +227,28 @@ test "reverse index handles re-insert after withdraw and multi-peer partial drop
     assert rib.withdraw_v6_peer(p1) == [v6_shared]
     assert rib.v6_prefix_count() == 0u64
 }
+
+fn tt_med_path(peer: u32, asn: u32, med: u32) -> Path {
+    Path {
+        prefix: Prefix { addr: 0x0a000000u32, len: 8u8 }, peer_ip: peer, peer_bgp_id: peer, is_ibgp: false, origin: .Igp,
+        as_path: [AsPathSegment { is_set: false, asns: [asn] }], next_hop: 1u32, med: .Some(med), local_pref: 100u32,
+        communities: [], received_at_ms: 0u64,
+    }
+}
+
+test "IPv4: losing a peer that did not have the best route can change the best route" {
+    // MEDs only compare between routes of one neighbor AS (RFC 4271 §9.1.2.2). B beats A on the
+    // router ID, C beats B on the MED, and A beats C on the router ID.
+    let t: RibTable = RibTable.new()
+    let _ = t.insert_path(tt_med_path(1u32, 100u32, 20u32))
+    let _ = t.insert_path(tt_med_path(2u32, 200u32, 5u32))
+    let _ = t.insert_path(tt_med_path(3u32, 100u32, 10u32))
+    let pfx: Prefix = Prefix { addr: 0x0a000000u32, len: 8u8 }
+    let .Some(before) = t.best_path(pfx) else { assert false; return }
+    assert before.peer_ip == 2u32
+    // Without C, A is no longer ruled out by its MED.
+    let delta: UpdateDelta = t.withdraw_peer_delta(3u32)
+    let .Some(after) = t.best_path(pfx) else { assert false; return }
+    assert after.peer_ip == 1u32
+    assert delta.advertised.len() == 1u64
+}

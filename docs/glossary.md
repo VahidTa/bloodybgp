@@ -44,3 +44,4 @@
 | TCP MD5 | A signature on each TCP segment of a session (RFC 2385) |
 | Token | A secret text that gives access to the API |
 | TTL | Time to live. The maximum number of routers that a packet can go through |
+| VRF | VPN routing and forwarding. A routing table for one customer (RFC 4364) |

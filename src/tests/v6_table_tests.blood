@@ -1,0 +1,472 @@
+/// Tests of the IPv6 route storage. The main one runs random operations on a [[RibTable]] and on a
+/// plain list of routes, and compares every result.
+namespace bloodybgp
+
+struct V6Rand { s: u64 }
+
+@overflow(wrap)
+fn V6Rand.below(mut r: V6Rand, n: u64) -> u64 {
+    r.s = r.s * 6364136223846793005u64 + 1442695040888963407u64
+    (r.s >> 33u64) % n
+}
+
+fn vt_prefix(i: u64) -> Ipv6Prefix {
+    Ipv6Prefix { addr: Ipv6Addr { hi: 0x2001_0DB8_0000_0000u64 | (i << 16u64), lo: 0u64 }, len: 48u8 }
+}
+
+fn vt_next_hop(i: u64) -> Ipv6Addr {
+    Ipv6Addr { hi: 0x2001_0DB8_FFFF_0000u64, lo: i + 1u64 }
+}
+
+fn vt_same_route(a: Ipv6Path, b: Ipv6Path) -> bool {
+    a.prefix == b.prefix && a.peer_ip == b.peer_ip && a.path_id == b.path_id
+}
+
+/// Equal in everything a neighbor could notice.
+fn vt_same_content(a: Ipv6Path, b: Ipv6Path) -> bool {
+    let c: Ipv6Path = a.clone()
+    c.received_at_ms = b.received_at_ms
+    c.stale = b.stale
+    c == b
+}
+
+/// RFC 4271 §9.1.2.2 as a series of eliminations, exactly as the RFC words it.
+fn vt_model_pick(left: Vec<Ipv6Path>) -> u64 {
+    let on: Vec<u64> = []
+    for i in 0u64..left.len() { on.push(i) }
+    let any_usable: bool = false
+    for p in left { any_usable = any_usable || !p.nh_unusable }
+    if any_usable { on.retain { i => !left[i].nh_unusable } }
+    let lp: u32 = 0u32
+    for i in on { lp = std.num.max(lp, left[i].local_pref) }
+    on.retain { i => left[i].local_pref == lp }
+    let len: u64 = 0xffffffffu64
+    for i in on { len = std.num.min(len, as_path_len(left[i].as_path)) }
+    on.retain { i => as_path_len(left[i].as_path) == len }
+    let origin: u8 = 255u8
+    for i in on { origin = std.num.min(origin, left[i].origin.rank()) }
+    on.retain { i => left[i].origin.rank() == origin }
+    let all: Vec<u64> = on.clone()
+    on.retain { i =>
+        let beaten: bool = false
+        for j in all {
+            beaten = beaten || (first_as(left[i].as_path) == first_as(left[j].as_path) && (left[j].med ?? 0u32) < (left[i].med ?? 0u32))
+        }
+        !beaten
+    }
+    let any_ebgp: bool = false
+    for i in on { any_ebgp = any_ebgp || !left[i].is_ibgp }
+    if any_ebgp { on.retain { i => !left[i].is_ibgp } }
+    // The rest is unique: router ID, CLUSTER_LIST length, peer address, path ID.
+    let win: u64 = on[0u64]
+    for i in on {
+        let a: (u32, u64, u32, u32) = (left[i].originator_id ?? left[i].peer_bgp_id, left[i].cluster_list.len(), left[i].peer_ip, left[i].path_id)
+        let b: (u32, u64, u32, u32) = (left[win].originator_id ?? left[win].peer_bgp_id, left[win].cluster_list.len(), left[win].peer_ip, left[win].path_id)
+        let less: bool = if a.0 != b.0 { a.0 < b.0 } else if a.1 != b.1 { a.1 < b.1 } else if a.2 != b.2 { a.2 < b.2 } else { a.3 < b.3 }
+        if less { win = i }
+    }
+    win
+}
+
+/// Routes of one prefix, best first.
+fn vt_model_order(model: Vec<Ipv6Path>, prefix: Ipv6Prefix) -> Vec<Ipv6Path> {
+    let left: Vec<Ipv6Path> = []
+    for p in model { if p.prefix == prefix { left.push(p.clone()) } }
+    let out: Vec<Ipv6Path> = []
+    while !left.is_empty() {
+        let at: u64 = vt_model_pick(left)
+        out.push(left[at].clone())
+        let _ = try left.swap_remove(at)
+    }
+    out
+}
+
+fn vt_model_best(model: Vec<Ipv6Path>, prefix: Ipv6Prefix) -> Option<Ipv6Path> {
+    let all: Vec<Ipv6Path> = vt_model_order(model, prefix)
+    if all.is_empty() || all[0u64].nh_unusable { .None } else { .Some(all[0u64].clone()) }
+}
+
+fn vt_model_put(mut model: Vec<Ipv6Path>, p: Ipv6Path) {
+    model.retain { q => !vt_same_route(p, q) }
+    model.push(p.clone())
+}
+
+/// A route with few different values per field, so that ties and equal attributes are common.
+fn vt_random_path(mut r: V6Rand, prefixes: u64, peers: u64) -> Ipv6Path {
+    let peer: u32 = 10u32 + r.below(peers).to_u32()
+    let as_path: Vec<AsPathSegment> = match r.below(8u64) {
+        0u64 => [],
+        1u64 => [AsPathSegment { is_set: true, asns: [65100u32, 65101u32] }],
+        _ => [AsPathSegment { is_set: false, asns: [65100u32 + r.below(3u64).to_u32(), 65200u32] }],
+    }
+    Ipv6Path {
+        prefix: vt_prefix(r.below(prefixes)), peer_ip: peer, peer_bgp_id: 1000u32 - peer, is_ibgp: r.below(4u64) == 0u64,
+        origin: if r.below(6u64) == 0u64 { .Egp } else { .Igp }, as_path, next_hop: vt_next_hop(r.below(3u64)),
+        med: if r.below(3u64) == 0u64 { .None } else { .Some(r.below(3u64).to_u32()) },
+        local_pref: if r.below(6u64) == 0u64 { 200u32 } else { 100u32 },
+        communities: if r.below(2u64) == 0u64 { [] } else { [r.below(2u64).to_u32()] },
+        received_at_ms: r.below(1000u64), from_rr_client: r.below(8u64) == 0u64,
+        originator_id: if r.below(6u64) == 0u64 { .Some(r.below(3u64).to_u32()) } else { .None },
+        cluster_list: if r.below(6u64) == 0u64 { [7u32] } else { [] },
+        path_id: if r.below(3u64) == 0u64 { r.below(3u64).to_u32() } else { 0u32 },
+        ext_communities: if r.below(8u64) == 0u64 { [ExtCommunity { raw: 5u64 }] } else { [] },
+        large_communities: if r.below(8u64) == 0u64 { [LargeCommunity { global_admin: 1u32, local_data1: 2u32, local_data2: 3u32 }] } else { [] },
+        rpki_state: if r.below(8u64) == 0u64 { .Valid } else { .NotFound }, is_local: r.below(12u64) == 0u64,
+        other_attrs: if r.below(8u64) == 0u64 { .Some(Box.new([PathAttr.AtomicAggregate])) } else { .None },
+        nh_unusable: r.below(8u64) == 0u64,
+    }
+}
+
+/// Internal bookkeeping: counts, back references and the number of users of every attribute block.
+fn vt_check_storage(t: RibTable, model: Vec<Ipv6Path>, prefixes: u64, peers: u64) -> bool {
+    if t.v6_path_count() != model.len() { return false }
+    let used: u64 = 0u64
+    let refs: u64 = 0u64
+    for a in t.v6.attrs {
+        refs += a.refs.to_u64()
+        if a.refs != 0u32 { used += 1u64 }
+    }
+    if refs != model.len() || used + t.v6.free_attrs.len() != t.v6.attrs.len() { return false }
+    let filled: u64 = 0u64
+    for i in 0u64..prefixes {
+        let want: Vec<Ipv6Path> = vt_model_order(model, vt_prefix(i))
+        if !want.is_empty() { filled += 1u64 }
+        if t.stored_v6_paths(vt_prefix(i), .None) != want { return false }
+        if t.best_v6_path(vt_prefix(i)) != vt_model_best(model, vt_prefix(i)) { return false }
+        let usable: Vec<Ipv6Path> = []
+        for p in want { if !p.nh_unusable { usable.push(p.clone()) } }
+        if t.v6_paths_for_prefix(vt_prefix(i)) != usable { return false }
+    }
+    if t.v6_prefix_count() != filled { return false }
+    for k in 0u64..peers {
+        let ip: u32 = 10u32 + k.to_u32()
+        let n: u64 = 0u64
+        for p in model { if p.peer_ip == ip { n += 1u64 } }
+        if t.v6_peer_route_count(ip) != n || t.adj_rib_in_v6(ip).len() != n || t.peer_prefix_count(ip) != n { return false }
+        for p in t.adj_rib_in_v6(ip) { if p.peer_ip != ip { return false } }
+        let own: Vec<Ipv6Prefix> = t.v6_peer_prefixes(ip)
+        for i in 0u64..prefixes {
+            let hits: u64 = 0u64
+            for q in own { if q == vt_prefix(i) { hits += 1u64 } }
+            let has: bool = false
+            for p in model { has = has || (p.peer_ip == ip && p.prefix == vt_prefix(i)) }
+            if hits != (if has { 1u64 } else { 0u64 }) { return false }
+        }
+    }
+    true
+}
+
+/// The reported changes must be the difference between the two models, each prefix once.
+fn vt_check_changes(changed: Vec<Ipv6Prefix>, withdrawn: Vec<Ipv6Prefix>, was: Vec<Ipv6Path>, is_now: Vec<Ipv6Path>, prefixes: u64) -> bool {
+    for i in 0u64..prefixes {
+        let p: Ipv6Prefix = vt_prefix(i)
+        let before: Option<Ipv6Path> = vt_model_best(was, p)
+        let after: Option<Ipv6Path> = vt_model_best(is_now, p)
+        let want_changed: bool = match after {
+            .Some(b) => match before {
+                .Some(a) => !vt_same_route(a, b) || !vt_same_content(a, b),
+                .None => true,
+            },
+            .None => false,
+        }
+        // A route that was not in use was never announced, so its loss is no withdrawal.
+        let want_withdrawn: bool = after is .None && before is .Some(_)
+        let c: u64 = 0u64
+        for q in changed { if q == p { c += 1u64 } }
+        let w: u64 = 0u64
+        for q in withdrawn { if q == p { w += 1u64 } }
+        if c != (if want_changed { 1u64 } else { 0u64 }) || w != (if want_withdrawn { 1u64 } else { 0u64 }) { return false }
+    }
+    true
+}
+
+/// Run `steps` random operations. Returns the step that went wrong, or `None`.
+fn vt_run(seed: u64, steps: u64, prefixes: u64, peers: u64) -> Option<(u64, u64)> {
+    let r: V6Rand = V6Rand { s: seed }
+    let t: RibTable = RibTable.new()
+    let model: Vec<Ipv6Path> = []
+    for step in 0u64..steps {
+        let was: Vec<Ipv6Path> = model.clone()
+        let peer: u32 = 10u32 + r.below(peers).to_u32()
+        let op: u64 = r.below(40u64)
+        if op < 18u64 {
+            let p: Ipv6Path = vt_random_path(mut r, prefixes, peers)
+            if !model.is_empty() && r.below(3u64) == 0u64 {
+                // The same route again, with one difference or none.
+                p = model[r.below(model.len())].clone()
+                p.received_at_ms = r.below(1000u64)
+                match r.below(8u64) {
+                    0u64 => p.rpki_state = .Invalid,
+                    1u64 => p.is_local = !p.is_local,
+                    2u64 => p.from_rr_client = !p.from_rr_client,
+                    3u64 => p.stale = !p.stale,
+                    4u64 => p.next_hop = vt_next_hop(r.below(3u64)),
+                    5u64 => p.nh_unusable = !p.nh_unusable,
+                    6u64 => p.communities = [9u32],
+                    _ => (),
+                }
+            }
+            let before: Option<Ipv6Path> = vt_model_best(model, p.prefix)
+            vt_model_put(mut model, p)
+            let after: Option<Ipv6Path> = vt_model_best(model, p.prefix)
+            let want: bool = match (before, after) {
+                (.Some(a), .Some(b)) => !vt_same_route(a, b) || !vt_same_content(a, b),
+                (.None, .None) => false,
+                _ => true,
+            }
+            if t.insert_v6_path(p.clone()) != want { return .Some((step, op)) }
+        } else if op < 26u64 {
+            // Half of the time a route that exists.
+            let p: Ipv6Path = if !model.is_empty() && r.below(2u64) == 0u64 { model[r.below(model.len())].clone() } else { vt_random_path(mut r, prefixes, peers) }
+            let n: u64 = model.len()
+            model.retain { q => !vt_same_route(p, q) }
+            if t.withdraw_v6_prefix_path_id(p.prefix, p.peer_ip, p.path_id) != (model.len() != n) { return .Some((step, op)) }
+        } else if op < 36u64 {
+            // One UPDATE: withdrawals first, then several routes with the same attributes.
+            let like: Ipv6Path = vt_random_path(mut r, prefixes, peers)
+            like.is_ibgp = true
+            like.is_local = false
+            like.nh_unusable = false
+            like.rpki_state = .NotFound
+            like.stale = false
+            let reach: Vec<Ipv6Prefix> = []
+            let ids: Vec<u32> = []
+            let gone: Vec<Ipv6Prefix> = []
+            let gone_ids: Vec<u32> = []
+            for i in 0u64..prefixes {
+                match r.below(4u64) {
+                    0u64 => {
+                        gone.push(vt_prefix(i))
+                        gone_ids.push(r.below(2u64).to_u32())
+                    },
+                    1u64 | 2u64 => {
+                        reach.push(vt_prefix(i))
+                        ids.push(r.below(2u64).to_u32())
+                    },
+                    _ => (),
+                }
+            }
+            let attrs: Vec<PathAttr> = [.Origin(like.origin), .AsPath(like.as_path.clone()), .LocalPref(like.local_pref)]
+            if like.med is .Some(m) { attrs.push(.Med(m)) }
+            if !like.communities.is_empty() { attrs.push(.Communities(like.communities.clone())) }
+            if !like.ext_communities.is_empty() { attrs.push(.ExtCommunities(like.ext_communities.clone())) }
+            if !like.large_communities.is_empty() { attrs.push(.LargeCommunities(like.large_communities.clone())) }
+            if like.originator_id is .Some(id) { attrs.push(.OriginatorId(id)) }
+            if !like.cluster_list.is_empty() { attrs.push(.ClusterList(like.cluster_list.clone())) }
+            if like.other_attrs is .Some(_) { attrs.push(.AtomicAggregate) }
+            attrs.push(.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: gone.clone() })
+            attrs.push(.MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: like.next_hop.to_bytes(), nlri: reach.clone() })
+            let upd: UpdateMessage = UpdateMessage { withdrawn: [], attrs, nlri: [], mp_reach_path_ids: ids.clone(), mp_unreach_path_ids: gone_ids.clone() }
+            // Import policy: refuse prefix 1; more LOCAL_PREF for communities with the value 1.
+            let policy: Option<CompiledPolicyChain> = if r.below(2u64) == 0u64 { .None } else { .Some(vt_policy()) }
+            for i in 0u64..gone.len() {
+                model.retain { q => !(q.prefix == gone[i] && q.peer_ip == like.peer_ip && q.path_id == gone_ids[i]) }
+            }
+            for i in 0u64..reach.len() {
+                let p: Ipv6Path = like.clone()
+                p.prefix = reach[i]
+                p.path_id = ids[i]
+                if policy is .Some(_) && p.prefix == vt_prefix(1u64) {
+                    model.retain { q => !vt_same_route(p, q) }
+                    continue
+                }
+                if policy is .Some(_) && contains_u32(p.communities, 1u32) { p.local_pref = 300u32 }
+                vt_model_put(mut model, p)
+            }
+            if r.below(2u64) == 0u64 {
+                let c: Ipv6Changes = t.apply_v6_update_changes(65001u32, 77u32, 77u32, like.peer_ip, like.peer_bgp_id, true, like.from_rr_client, like.received_at_ms, upd, policy, .None)
+                if !vt_check_changes(c.changed, c.withdrawn, was, model, prefixes) { return .Some((step, op)) }
+            } else {
+                let d: Ipv6UpdateDelta = t.apply_v6_update_with_policy(65001u32, 77u32, 77u32, like.peer_ip, like.peer_bgp_id, true, like.from_rr_client, like.received_at_ms, upd, policy)
+                if !vt_check_delta(d, was, model, prefixes) { return .Some((step, op)) }
+            }
+        } else if op == 36u64 {
+            model.retain { q => q.peer_ip != peer }
+            if r.below(2u64) == 0u64 {
+                let c: Ipv6Changes = t.withdraw_v6_peer_changes(peer)
+                if !vt_check_changes(c.changed, c.withdrawn, was, model, prefixes) { return .Some((step, op)) }
+            } else if !vt_check_delta(t.withdraw_v6_peer_delta(peer), was, model, prefixes) {
+                return .Some((step, op))
+            }
+        } else if op == 37u64 {
+            let n: u64 = 0u64
+            for i in 0u64..model.len() {
+                if model[i].peer_ip == peer && !model[i].stale {
+                    model[i].stale = true
+                    n += 1u64
+                }
+            }
+            if t.mark_v6_peer_stale(peer) != n { return .Some((step, op)) }
+        } else if op == 38u64 {
+            model.retain { q => q.peer_ip != peer || !q.stale }
+            let c: Ipv6Changes = t.sweep_v6_stale_peer_changes(peer)
+            if !vt_check_changes(c.changed, c.withdrawn, was, model, prefixes) { return .Some((step, op)) }
+        } else {
+            // The first two next hops get a new state, the third one keeps its own.
+            let ok: Vec<bool> = [r.below(2u64) == 0u64, r.below(2u64) == 0u64]
+            for i in 0u64..model.len() {
+                let k: u64 = model[i].next_hop.lo - 1u64
+                if !model[i].is_local && k < 2u64 { model[i].nh_unusable = !ok[k] }
+            }
+            let (best, moved): (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.update_v6_next_hops(
+                { a => if a.lo <= 2u64 { .Some(ok[a.lo - 1u64]) } else { .None } },
+                { a => a.lo == 3u64 },
+            )
+            for i in 0u64..prefixes {
+                let before: Option<Ipv6Path> = vt_model_best(was, vt_prefix(i))
+                let after: Option<Ipv6Path> = vt_model_best(model, vt_prefix(i))
+                let kept: bool = match (before, after) {
+                    (.Some(a), .Some(b)) => vt_same_route(a, b),
+                    (.None, .None) => true,
+                    _ => false,
+                }
+                let on_third: bool = after is .Some(b) && !b.is_local && b.next_hop.lo == 3u64
+                if vt_contains(best, vt_prefix(i)) == kept || vt_contains(moved, vt_prefix(i)) != (kept && on_third) { return .Some((step, op)) }
+            }
+        }
+        if !vt_check_storage(t, model, prefixes, peers) { return .Some((step, op)) }
+    }
+    .None
+}
+
+fn vt_contains(list: Vec<Ipv6Prefix>, p: Ipv6Prefix) -> bool {
+    for q in list { if q == p { return true } }
+    false
+}
+
+fn vt_check_delta(d: Ipv6UpdateDelta, was: Vec<Ipv6Path>, model: Vec<Ipv6Path>, prefixes: u64) -> bool {
+    let changed: Vec<Ipv6Prefix> = []
+    for p in d.advertised {
+        changed.push(p.prefix)
+        if vt_model_best(model, p.prefix) != .Some(p.clone()) { return false }
+    }
+    vt_check_changes(changed, d.withdrawn, was, model, prefixes)
+}
+
+fn vt_policy() -> CompiledPolicyChain {
+    CompiledPolicyChain {
+        default_action: .Accept,
+        statements: [
+            CompiledStatement {
+                conditions: [.PrefixSet { v4: [], v6: [Ipv6PrefixRule { prefix: vt_prefix(1u64), min_len: 48u8, max_len: 48u8 }], option: .Any }],
+                actions: PolicyActions {}, disposition: .Reject,
+            },
+            CompiledStatement {
+                conditions: [.Community { values: [1u32], option: .Any }],
+                actions: PolicyActions { local_pref: .Some(300u32) }, disposition: .Accept,
+            },
+        ],
+    }
+}
+
+test "IPv6 table: random operations give the same routes, order, and changes as a simple model" {
+    for seed in 1u64..=24u64 {
+        assert vt_run(seed, 400u64, 6u64, 4u64) == .None
+    }
+}
+
+test "IPv6 table: the same with many routes per prefix, beyond the size for the small ranking" {
+    for seed in 100u64..=103u64 {
+        assert vt_run(seed, 260u64, 2u64, 40u64) == .None
+    }
+}
+
+fn vt_path(prefix: u64, peer: u32, asn: u32, med: u32, router_id: u32) -> Ipv6Path {
+    Ipv6Path {
+        prefix: vt_prefix(prefix), peer_ip: peer, peer_bgp_id: router_id, is_ibgp: false, origin: .Igp,
+        as_path: [AsPathSegment { is_set: false, asns: [asn] }], next_hop: vt_next_hop(0u64), med: .Some(med), local_pref: 100u32,
+        communities: [], received_at_ms: 1u64,
+    }
+}
+
+test "IPv6 table: losing a peer whose route was not the best can still change the best route (MED)" {
+    let t: RibTable = RibTable.new()
+    // Peer 1 hides peer 2 with a lower MED from the same AS; peer 3 beats peer 1 on router ID.
+    let _ = t.insert_v6_path(vt_path(0u64, 1u32, 65100u32, 10u32, 90u32))
+    let _ = t.insert_v6_path(vt_path(0u64, 2u32, 65100u32, 20u32, 10u32))
+    let _ = t.insert_v6_path(vt_path(0u64, 3u32, 65200u32, 10u32, 50u32))
+    assert t.best_v6_path(vt_prefix(0u64)) is .Some(a) && a.peer_ip == 3u32
+    let c: Ipv6Changes = t.withdraw_v6_peer_changes(1u32)
+    assert t.best_v6_path(vt_prefix(0u64)) is .Some(b) && b.peer_ip == 2u32
+    assert c == Ipv6Changes { changed: [vt_prefix(0u64)], withdrawn: [] }
+}
+
+test "IPv6 table: routes of one UPDATE share their attributes, and policy only splits off what it changes" {
+    let nlri: Vec<Ipv6Prefix> = []
+    for i in 0u64..20u64 { if i != 1u64 { nlri.push(vt_prefix(i)) } }
+    let upd: UpdateMessage = UpdateMessage {
+        withdrawn: [], nlri: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .Communities([1u32]),
+            .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: vt_next_hop(0u64).to_bytes(), nlri }],
+    }
+    let t: RibTable = RibTable.new()
+    let _ = t.apply_v6_update_changes(65001u32, 1u32, 1u32, 9u32, 9u32, false, false, 1u64, upd, .None, .None)
+    assert t.v6_path_count() == 19u64 && t.v6.attrs.len() == 1u64
+    let _ = t.apply_v6_update_changes(65001u32, 1u32, 1u32, 8u32, 8u32, false, false, 1u64, upd, .Some(vt_policy()), .None)
+    // One more block for all 19 changed routes; the unchanged one of this UPDATE is free again.
+    assert t.v6_path_count() == 38u64 && t.v6.attrs.len() - t.v6.free_attrs.len() == 2u64
+    assert t.best_v6_path(vt_prefix(0u64)) is .Some(p) && p.peer_ip == 8u32 && p.local_pref == 300u32
+    assert t.withdraw_v6_peer(8u32) == []
+    assert t.withdraw_v6_peer(9u32).len() == 19u64
+    assert t.v6_prefix_count() == 0u64 && t.v6.routes.is_empty() && t.v6.attrs.is_empty()
+}
+
+test "IPv6 table: next hops are listed once, and a new state moves, removes, and restores best routes" {
+    let t: RibTable = RibTable.new()
+    let a: Ipv6Path = vt_path(0u64, 1u32, 65100u32, 0u32, 1u32)
+    let b: Ipv6Path = vt_path(0u64, 2u32, 65200u32, 0u32, 2u32)
+    b.next_hop = vt_next_hop(1u64)
+    let c: Ipv6Path = vt_path(1u64, 1u32, 65100u32, 0u32, 1u32)
+    let own: Ipv6Path = vt_path(2u64, 0u32, 65300u32, 0u32, 1u32)
+    own.is_local = true
+    own.next_hop = vt_next_hop(7u64)
+    for p in [a, b, c, own] { let _ = t.insert_v6_path(p.clone()) }
+
+    let hops: Vec<Ipv6Addr> = t.v6_next_hops()
+    assert hops.len() == 2u64 && (hops == [vt_next_hop(0u64), vt_next_hop(1u64)] || hops == [vt_next_hop(1u64), vt_next_hop(0u64)])
+
+    // The first next hop is lost: prefix 0 has another route, prefix 1 has none.
+    let first: Ipv6Addr = vt_next_hop(0u64)
+    let lost: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.update_v6_next_hops({ h => if h == first { .Some(false) } else { .None } }, { _h => false })
+    assert lost == ([vt_prefix(0u64), vt_prefix(1u64)], [])
+    assert t.best_v6_path(vt_prefix(0u64)) is .Some(x) && x.peer_ip == 2u32
+    assert t.best_v6_path(vt_prefix(1u64)) is .None && t.stored_v6_paths(vt_prefix(1u64), .None).len() == 1u64
+    assert t.loc_rib_v6().len() == 2u64 && t.loc_rib_v6_prefixes() == [vt_prefix(0u64), vt_prefix(2u64)]
+
+    // The same answer again changes nothing; `touched` still finds routes in use, but no local ones.
+    let again: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.update_v6_next_hops({ h => if h == first { .Some(false) } else { .None } }, { _h => true })
+    assert again == ([], [vt_prefix(0u64)])
+
+    let back: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.update_v6_next_hops({ _h => .Some(true) }, { _h => false })
+    assert back == ([vt_prefix(0u64), vt_prefix(1u64)], [])
+    assert t.best_v6_path(vt_prefix(0u64)) is .Some(y) && y.peer_ip == 1u32
+}
+
+test "IPv6 prefixes of every length survive encoding, with the octets RFC 4760 asks for" {
+    let addr: Ipv6Addr = Ipv6Addr { hi: 0xF123_4567_89AB_CDEFu64, lo: 0xFEDC_BA98_7654_321Fu64 }
+    for len in 0u8..=128u8 {
+        let p: Ipv6Prefix = Ipv6Prefix { addr: mask_ipv6(addr, len), len }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_byte(0xEEu8)
+        push_ipv6_prefix(Ipv6Prefix { addr, len }, mut out)
+        let n: u64 = (len.to_u64() + 7u64) / 8u64
+        assert out.len() == 2u64 + n && out.view_of()[1u64] == len
+        for i in 0u64..n {
+            let word: u64 = if i < 8u64 { p.addr.hi } else { p.addr.lo }
+            assert out.view_of()[2u64 + i] == ((word >> ((7u64 - i % 8u64) * 8u64)) & 0xFFu64).to_u8()
+        }
+        let r: std.bytes.Reader = std.bytes.Reader.new(out.view_of()[1u64..out.len()])
+        assert (try decode_ipv6_prefix(mut r)) == .Ok(p)
+        assert r.remaining() == 0u64
+        // Host bits set by the sender are cleared.
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_byte(len)
+        addr.push_bytes(mut raw)
+        let q: std.bytes.Reader = std.bytes.Reader.new(raw.view_of()[0u64..1u64 + n])
+        assert (try decode_ipv6_prefix(mut q)) == .Ok(p)
+        if n > 0u64 {
+            let cut: std.bytes.Reader = std.bytes.Reader.new(raw.view_of()[0u64..n])
+            assert (try decode_ipv6_prefix(mut cut)) is .Err(_)
+        }
+    }
+}

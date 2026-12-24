@@ -1,0 +1,391 @@
+/// Which routes go to the kernel, next-hop tracking (RFC 4271 §9.1.2), and routes taken from the
+/// kernel. The kernel is played by the test.
+namespace bloodybgp
+
+const FT_PEER: str = "192.0.2.2"
+
+fn ft_v4(s: str) -> IpKey fails { std.Malformed } { IpKey.v4(parse_ipv4(s)?) }
+
+fn ft_net(s: str) -> IpNet fails { std.Malformed } {
+    let p: Prefix = parse_prefix(s)?
+    IpNet { addr: IpKey.v4(p.addr), len: p.len }
+}
+
+fn ft_route(dst: str, protocol: u8, metric: u32, gw: Option<str>, oif: u32) -> KernelRoute fails { std.Malformed } {
+    KernelRoute {
+        table: RT_TABLE_MAIN, dst: ft_net(dst)?, protocol, metric, oif,
+        gateway: match gw { .Some(g) => .Some(ft_v4(g)?), .None => .None },
+    }
+}
+
+/// eth0 with 192.0.2.1/24, and 198.51.100.0/24 behind 192.0.2.254.
+fn ft_snapshot() -> KernelSnapshot fails { std.Malformed } {
+    KernelSnapshot {
+        links: [KernelLink { index: 1u32, name: "lo", up: true }, KernelLink { index: 2u32, name: "eth0", up: true }],
+        addrs: [
+            KernelAddr { index: 1u32, addr: ft_v4("127.0.0.1")?, len: 8u8 },
+            KernelAddr { index: 2u32, addr: ft_v4("192.0.2.1")?, len: 24u8 },
+        ],
+        routes: [
+            ft_route("192.0.2.0/24", RTPROT_KERNEL, 0u32, .None, 2u32)?,
+            ft_route("198.51.100.0/24", RTPROT_STATIC, 0u32, .Some("192.0.2.254"), 2u32)?,
+        ],
+    }
+}
+
+fn ft_daemon(move redistribute: Vec<str>) -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    d.set_kernel_settings(KernelConfigDto { enabled: true, redistribute })
+    let ip: u32 = parse_ipv4(FT_PEER)?
+    let _ = d.add_peer(PeerConfig { peer_ip: ip, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x" })
+    let _ = d.on_peer_connected(ip, 10u64)
+    let _ = d.on_peer_message(ip, .Open(OpenMessage.new(65002u32, 90u16, ip)), 20u64)
+    let _ = d.on_peer_message(ip, .Keepalive, 30u64)
+    d
+}
+
+fn ft_announce(mut d: DaemonState, prefix: str, next_hop: str) fails { std.Malformed } {
+    let upd: UpdateMessage = UpdateMessage {
+        withdrawn: [], nlri: [parse_prefix(prefix)?],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(parse_ipv4(next_hop)?)],
+    }
+    let _ = d.on_peer_message(parse_ipv4(FT_PEER)?, .Update(upd), 40u64)
+}
+
+fn ft_withdraw(mut d: DaemonState, prefix: str) fails { std.Malformed } {
+    let _ = d.on_peer_message(parse_ipv4(FT_PEER)?, .Update(UpdateMessage { withdrawn: [parse_prefix(prefix)?], nlri: [], attrs: [] }), 50u64)
+}
+
+/// Take the work, say that all of it succeeded, and give it back as text.
+fn ft_step(mut d: DaemonState) -> Vec<str> {
+    let ops: Vec<FibOp> = d.fib_take_work(1_000u64)
+    let done: Vec<(FibOp, i32)> = []
+    let out: Vec<str> = []
+    for op in ops {
+        done.push((op.clone(), 0))
+        out.push(match op {
+            .Set { key, entry } => "set ${key.dst.to_text()} via ${entry.hop.gateway.to_text()} dev ${entry.hop.oif} metric ${entry.metric}",
+            .Remove { key, metric } => "del ${key.dst.to_text()} metric $metric",
+            _ => "other",
+        })
+    }
+    d.fib_done(done)
+    out.sort()
+    out
+}
+
+fn ft_best(d: DaemonState, prefix: str) -> bool fails { std.Malformed } {
+    !(d.rib.best_path(parse_prefix(prefix)?) is .None)
+}
+
+test "kernel routes: the best route is installed, moved, and removed" {
+    let d: DaemonState = ft_daemon([])?
+    ft_announce(mut d, "10.1.0.0/16", FT_PEER)?
+    assert ft_step(mut d) == []
+    d.fib_load(ft_snapshot()?)
+    assert ft_step(mut d) == ["set 10.1.0.0/16 via 192.0.2.2 dev 2 metric 20"]
+    assert ft_step(mut d) == []
+    // Several hops away: the neighbor on the wire gets the packets.
+    ft_announce(mut d, "10.1.0.0/16", "198.51.100.7")?
+    assert ft_step(mut d) == ["set 10.1.0.0/16 via 192.0.2.254 dev 2 metric 20"]
+    ft_withdraw(mut d, "10.1.0.0/16")?
+    assert ft_step(mut d) == ["del 10.1.0.0/16 metric 20"]
+    assert d.kernel_status().installed == 0u64
+}
+
+test "kernel routes: a route with an unreachable next hop is not used until it can be" {
+    let d: DaemonState = ft_daemon([])?
+    d.fib_load(ft_snapshot()?)
+    ft_announce(mut d, "10.2.0.0/16", "203.0.113.1")?
+    assert !ft_best(d, "10.2.0.0/16")?
+    assert d.rib.paths_for_prefix(parse_prefix("10.2.0.0/16")?).is_empty()
+    assert ft_step(mut d) == []
+    d.fib_events([.RouteAdded(ft_route("203.0.113.0/24", RTPROT_STATIC, 0u32, .Some("192.0.2.9"), 2u32)?)])
+    assert ft_best(d, "10.2.0.0/16")?
+    assert ft_step(mut d) == ["set 10.2.0.0/16 via 192.0.2.9 dev 2 metric 20"]
+    // The way to the next hop changes, the best route does not.
+    let moved: KernelRoute = ft_route("203.0.113.0/24", RTPROT_STATIC, 0u32, .Some("192.0.2.8"), 2u32)?
+    moved.replaces = true
+    d.fib_events([.RouteAdded(moved.clone())])
+    assert ft_step(mut d) == ["set 10.2.0.0/16 via 192.0.2.8 dev 2 metric 20"]
+    d.fib_events([.RouteRemoved(moved)])
+    assert !ft_best(d, "10.2.0.0/16")?
+    assert ft_step(mut d) == ["del 10.2.0.0/16 metric 20"]
+    // Switched off, every next hop counts as reachable again.
+    let _ = d.fib_stop()
+    assert ft_best(d, "10.2.0.0/16")?
+}
+
+test "kernel routes: our own address and a blackhole are no next hops" {
+    let d: DaemonState = ft_daemon([])?
+    let s: KernelSnapshot = ft_snapshot()?
+    let hole: KernelRoute = ft_route("203.0.113.0/24", RTPROT_STATIC, 0u32, .None, 0u32)?
+    hole.kind = RTN_UNREACHABLE
+    s.routes.push(hole)
+    s.routes.push(ft_route("0.0.0.0/0", RTPROT_BOOT, 100u32, .Some("192.0.2.254"), 2u32)?)
+    d.fib_load(move s)
+    ft_announce(mut d, "10.3.0.0/16", "192.0.2.1")?
+    ft_announce(mut d, "10.4.0.0/16", "203.0.113.1")?
+    ft_announce(mut d, "10.5.0.0/16", "8.8.8.8")?
+    assert ft_step(mut d) == ["set 10.5.0.0/16 via 192.0.2.254 dev 2 metric 20"]
+}
+
+test "kernel routes: connected networks and routes with the same metric are left alone" {
+    let d: DaemonState = ft_daemon([])?
+    let s: KernelSnapshot = ft_snapshot()?
+    s.routes.push(ft_route("10.6.0.0/16", RTPROT_STATIC, 20u32, .Some("192.0.2.254"), 2u32)?)
+    d.fib_load(move s)
+    ft_announce(mut d, "192.0.2.0/24", FT_PEER)?
+    ft_announce(mut d, "10.6.0.0/16", FT_PEER)?
+    assert ft_step(mut d) == []
+    assert d.kernel_status().refused == 2u64
+    d.fib_events([.RouteRemoved(ft_route("10.6.0.0/16", RTPROT_STATIC, 20u32, .Some("192.0.2.254"), 2u32)?)])
+    assert ft_step(mut d) == ["set 10.6.0.0/16 via 192.0.2.2 dev 2 metric 20"]
+}
+
+test "kernel routes: routes of an earlier run are taken over, and old ones removed" {
+    let d: DaemonState = ft_daemon([])?
+    ft_announce(mut d, "10.1.0.0/16", FT_PEER)?
+    let s: KernelSnapshot = ft_snapshot()?
+    s.bgp.push(ft_route("10.1.0.0/16", RTPROT_BGP, 20u32, .Some(FT_PEER), 2u32)?)
+    s.bgp.push(ft_route("10.9.0.0/16", RTPROT_BGP, 20u32, .Some(FT_PEER), 2u32)?)
+    s.bgp.push(ft_route("10.9.0.0/16", RTPROT_BGP, 30u32, .Some(FT_PEER), 2u32)?)
+    d.fib_load(move s)
+    assert ft_step(mut d) == ["del 10.9.0.0/16 metric 20", "del 10.9.0.0/16 metric 30"]
+}
+
+test "kernel routes: after a graceful restart nothing is removed before End-of-RIB" {
+    let d: DaemonState = ft_daemon([])?
+    let s: KernelSnapshot = ft_snapshot()?
+    s.bgp.push(ft_route("10.9.0.0/16", RTPROT_BGP, 20u32, .Some(FT_PEER), 2u32)?)
+    d.gr_deferred = GR_V4_UNICAST
+    d.fib_load(move s)
+    assert ft_step(mut d) == []
+    d.gr_deferred = 0u16
+    assert ft_step(mut d) == ["del 10.9.0.0/16 metric 20"]
+}
+
+test "kernel routes: a route that Linux dropped is installed again" {
+    let d: DaemonState = ft_daemon([])?
+    d.fib_load(ft_snapshot()?)
+    ft_announce(mut d, "10.1.0.0/16", FT_PEER)?
+    assert ft_step(mut d).len() == 1u64
+    d.fib_events([.LinkAdded(KernelLink { index: 2u32, name: "eth0", up: true })])
+    assert d.fib.resync
+    d.fib_load(ft_snapshot()?)
+    assert ft_step(mut d) == ["set 10.1.0.0/16 via 192.0.2.2 dev 2 metric 20"]
+}
+
+test "kernel routes: connected and static routes are announced, and taken back" {
+    let d: DaemonState = ft_daemon(["connect", "static"])?
+    d.fib_load(ft_snapshot()?)
+    let .Some(c) = d.rib.best_path(parse_prefix("192.0.2.0/24")?) else { assert false; return }
+    assert c.is_local && c.next_hop == parse_ipv4("192.0.2.1")? && c.med is .None && c.origin == .Igp
+    assert ft_best(d, "198.51.100.0/24")?
+    assert !ft_best(d, "127.0.0.0/8")?
+    // Our own routes never go back to the kernel.
+    assert ft_step(mut d) == []
+    d.fib_events([.RouteAdded(ft_route("10.7.0.0/16", RTPROT_STATIC, 50u32, .Some("192.0.2.254"), 2u32)?)])
+    let .Some(m) = d.rib.best_path(parse_prefix("10.7.0.0/16")?) else { assert false; return }
+    assert m.med == .Some(50u32) && m.next_hop == parse_ipv4("192.0.2.254")?
+    // A route added by the operator wins over the one from the kernel.
+    let mine: Path = m.clone()
+    mine.path_id = 0u32
+    mine.next_hop = 1u32
+    d.inject_route(move mine)
+    let .Some(top) = d.rib.best_path(parse_prefix("10.7.0.0/16")?) else { assert false; return }
+    assert top.path_id == 0u32
+    d.set_kernel_settings(KernelConfigDto { enabled: true, redistribute: ["connect"] })
+    assert !ft_best(d, "198.51.100.0/24")?
+    assert ft_best(d, "192.0.2.0/24")?
+    let _ = d.fib_stop()
+    assert !ft_best(d, "192.0.2.0/24")?
+}
+
+test "kernel routes: nothing is announced unless asked for" {
+    let d: DaemonState = ft_daemon([])?
+    d.fib_load(ft_snapshot()?)
+    assert d.rib.loc_rib().is_empty()
+}
+
+test "kernel routes: stopping removes what was installed, and a new metric moves it" {
+    let d: DaemonState = ft_daemon([])?
+    d.fib_load(ft_snapshot()?)
+    ft_announce(mut d, "10.1.0.0/16", FT_PEER)?
+    let _ = ft_step(mut d)
+    d.set_kernel_settings(KernelConfigDto { enabled: true, metric: 90u32 })
+    assert ft_step(mut d) == ["del 10.1.0.0/16 metric 20", "set 10.1.0.0/16 via 192.0.2.2 dev 2 metric 90"]
+    assert d.fib_stop() == [.Remove { key: FibKey { table: RT_TABLE_MAIN, dst: ft_net("10.1.0.0/16")? }, metric: 90u32 }]
+}
+
+test "kernel routes: a refused route is reported and tried again" {
+    let d: DaemonState = ft_daemon([])?
+    d.fib_load(ft_snapshot()?)
+    ft_announce(mut d, "10.1.0.0/16", FT_PEER)?
+    let ops: Vec<FibOp> = d.fib_take_work(10u64)
+    d.fib_done([(ops[0u64].clone(), 101)])
+    let rows: Vec<KernelRouteView> = d.kernel_routes()
+    assert rows.len() == 1u64 && !rows[0u64].installed && !rows[0u64].reason.is_empty()
+    d.fib_events([.RouteAdded(ft_route("10.99.0.0/16", RTPROT_STATIC, 0u32, .Some("192.0.2.254"), 2u32)?)])
+    assert ft_step(mut d).len() == 1u64
+    assert d.kernel_status().refused == 0u64
+}
+
+test "kernel routes: settings are checked" {
+    assert kernel_settings_error(KernelConfigDto {}) is .None
+    assert kernel_settings_error(KernelConfigDto { metric: 0u32 }) is .Some(_)
+    assert kernel_settings_error(KernelConfigDto { redistribute: ["nothing"] }) is .Some(_)
+}
+
+/// Peer routers and one VRF, with 192.0.2.1 (the VPN next hop of `tv_reach`) on eth0 or behind a
+/// router.
+fn ft_vpn_daemon(next_hop_dst: str, gateway: Option<str>, labels: Vec<u32>) -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = tv_daemon()?
+    d.set_kernel_settings(KernelConfigDto { enabled: true })
+    let way: KernelRoute = ft_route(next_hop_dst, RTPROT_KERNEL, 0u32, gateway, 2u32)?
+    way.labels = labels.clone()
+    d.fib_load(KernelSnapshot {
+        links: [KernelLink { index: 2u32, name: "eth0", up: true }],
+        addrs: [KernelAddr { index: 2u32, addr: ft_v4("192.0.2.77")?, len: 24u8 }],
+        routes: [way],
+    })
+    d
+}
+
+/// The changes of [[ft_step]] that concern VRF routes, with table and labels.
+fn ft_vpn_step(mut d: DaemonState) -> Vec<str> {
+    let done: Vec<(FibOp, i32)> = []
+    let out: Vec<str> = []
+    for op in d.fib_take_work(1_000u64) {
+        done.push((op.clone(), 0))
+        match op {
+            .Set { key, entry } => out.push("set ${key.table} ${key.dst.to_text()} via ${entry.hop.gateway.to_text()} ${std.text.show(entry.hop.labels)}"),
+            .Remove { key, .. } => out.push("del ${key.table} ${key.dst.to_text()}"),
+            .AddVrf { name, table } => out.push("vrf $name $table"),
+            .SetLabel { label, index } => out.push("label $label dev $index"),
+            .RemoveLabel { label } => out.push("unlabel $label"),
+            .RemoveVrf { index, .. } => out.push("unvrf $index"),
+            .LinkUp { index } => out.push("up $index"),
+        }
+    }
+    d.fib_done(done)
+    out.sort()
+    out
+}
+
+test "kernel routes: VRF routes get the label of the other router" {
+    let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
+    let v: Vrf = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], ["65001:1"])?
+    let peer: u32 = parse_ipv4("10.0.0.2")?
+    let _ = d.on_peer_message(peer, .Update(tv_reach("65001:9", "10.1.0.0/16", 77u32, ["65001:1"], 100u32)?), 10u64)
+    assert ft_vpn_step(mut d) == ["set 100 10.1.0.0/16 via 192.0.2.1 [77]", "vrf red 100"]
+    // Implicit null: the other router wants no label.
+    let _ = d.on_peer_message(peer, .Update(tv_reach("65001:9", "10.1.0.0/16", 3u32, ["65001:1"], 100u32)?), 11u64)
+    assert ft_vpn_step(mut d) == ["set 100 10.1.0.0/16 via 192.0.2.1 []"]
+    // Our own routes of the VRF are not installed.
+    assert d.inject_vrf_route(v, tv_local(v, "10.2.0.0/16", 5u64)?) is .Ok(_)
+    assert ft_vpn_step(mut d) == []
+    let _ = d.on_peer_message(peer, .Update(tv_unreach("65001:9", "10.1.0.0/16")?), 12u64)
+    assert ft_vpn_step(mut d) == ["del 100 10.1.0.0/16"]
+}
+
+test "kernel routes: a VRF route over other routers needs a labelled path" {
+    let d: DaemonState = ft_vpn_daemon("192.0.2.1/32", .Some("192.0.2.254"), [])?
+    let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
+    let _ = d.on_peer_message(parse_ipv4("10.0.0.2")?, .Update(tv_reach("65001:9", "10.1.0.0/16", 77u32, ["65001:1"], 100u32)?), 10u64)
+    assert ft_vpn_step(mut d) == ["vrf red 100"]
+    assert d.kernel_status().refused == 1u64
+    d.fib.resync = false
+    let way: KernelRoute = ft_route("192.0.2.1/32", RTPROT_KERNEL, 0u32, .Some("192.0.2.254"), 2u32)?
+    way.labels = [500u32]
+    way.replaces = true
+    d.fib_events([.RouteAdded(way)])
+    assert ft_vpn_step(mut d) == ["set 100 10.1.0.0/16 via 192.0.2.254 [500, 77]"]
+}
+
+test "kernel routes: a VRF falls back to another router when a next hop is lost" {
+    let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
+    let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
+    let best: UpdateMessage = tv_reach("65001:9", "10.1.0.0/16", 77u32, ["65001:1"], 200u32)?
+    let _ = d.on_peer_message(parse_ipv4("10.0.0.2")?, .Update(best), 10u64)
+    assert ft_vpn_step(mut d).len() == 2u64
+    d.fib.resync = false
+    d.fib_events([.RouteRemoved(ft_route("192.0.2.0/24", RTPROT_KERNEL, 0u32, .None, 2u32)?)])
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == ""
+    assert ft_vpn_step(mut d) == ["del 100 10.1.0.0/16"]
+    d.fib_events([.RouteAdded(ft_route("192.0.2.0/24", RTPROT_KERNEL, 0u32, .None, 2u32)?)])
+    assert ft_vpn_step(mut d) == ["set 100 10.1.0.0/16 via 192.0.2.1 [77]"]
+}
+
+test "kernel routes: the VRF device and the label route follow the VRF" {
+    let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
+    let v: Vrf = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
+    assert ft_vpn_step(mut d) == ["vrf red 100"]
+    assert d.fib.resync
+    let s: KernelSnapshot = KernelSnapshot {
+        links: [KernelLink { index: 2u32, name: "eth0", up: true }, KernelLink { index: 7u32, name: "red", up: true, vrf_table: .Some(100u32) }],
+        routes: [ft_route("192.0.2.0/24", RTPROT_KERNEL, 0u32, .None, 2u32)?],
+    }
+    d.fib_load(s.clone())
+    assert ft_vpn_step(mut d) == ["label ${v.label} dev 7"]
+    assert ft_vpn_step(mut d) == []
+    assert d.delete_vrf("red")
+    assert ft_vpn_step(mut d) == ["unlabel ${v.label}", "unvrf 7"]
+    // A device that was there before is used, but not removed.
+    let w: Vrf = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
+    d.fib_load(move s)
+    assert ft_vpn_step(mut d) == ["label ${w.label} dev 7"]
+    assert d.delete_vrf("red")
+    assert ft_vpn_step(mut d) == ["unlabel ${w.label}"]
+}
+
+test "kernel routes: IPv6 next hops are followed too" {
+    let d: DaemonState = ft_daemon([])?
+    let s: KernelSnapshot = ft_snapshot()?
+    let net: KernelRoute = KernelRoute {
+        table: RT_TABLE_MAIN, dst: IpNet { addr: IpKey.v6(parse_ipv6("2001:db8::")?), len: 64u8 }, protocol: RTPROT_KERNEL, metric: 256u32, oif: 2u32,
+    }
+    s.routes.push(net.clone())
+    d.fib_load(move s)
+    let dst: Ipv6Prefix = parse_ipv6_prefix("2001:db8:5::/48")?
+    let hop: Ipv6Addr = parse_ipv6("2001:db8::2")?
+    let upd: UpdateMessage = UpdateMessage {
+        withdrawn: [], nlri: [],
+        attrs: [
+            .MpReachNlri { afi: 2u16, safi: 1u8, next_hop: IpKey.v6(hop).octets(), nlri: [dst] },
+            .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+        ],
+    }
+    let _ = d.on_peer_message(parse_ipv4(FT_PEER)?, .Update(upd.clone()), 40u64)
+    assert ft_step(mut d) == ["set 2001:db8:5::/48 via 2001:db8::2 dev 2 metric 20"]
+    d.fib_events([.RouteRemoved(net.clone())])
+    assert d.rib.best_v6_path(dst) is .None
+    assert ft_step(mut d) == ["del 2001:db8:5::/48 metric 20"]
+    // Peer loss does not withdraw a route that was not in use.
+    assert d.rib.withdraw_v6_peer_changes(parse_ipv4(FT_PEER)?).withdrawn.is_empty()
+    let _ = d.on_peer_message(parse_ipv4(FT_PEER)?, .Update(upd), 41u64)
+    d.fib_events([.RouteAdded(net)])
+    assert !(d.rib.best_v6_path(dst) is .None)
+    assert ft_step(mut d) == ["set 2001:db8:5::/48 via 2001:db8::2 dev 2 metric 20"]
+}
+
+test "kernel routes: settings come from the configuration, the API, and the environment" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let cfg: DaemonConfig = export_daemon_config(d)
+    assert cfg.kernel == KernelConfigDto {}
+    cfg.kernel = KernelConfigDto { enabled: true, metric: 50u32, redistribute: ["connect"] }
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+    assert export_daemon_config(d).kernel == cfg.kernel
+    // Fields that are left out stay.
+    let body: KernelUpdateRequest = std.json.decode<KernelUpdateRequest>("{\"metric\":60}")?
+    assert d.update_kernel_settings(body) is .Ok(_)
+    assert d.fib.settings == KernelConfigDto { enabled: true, metric: 60u32, redistribute: ["connect"] }
+    assert d.update_kernel_settings(KernelUpdateRequest { metric: .Some(0u32) }) is .Err(_)
+    cfg.kernel.redistribute = ["bgp"]
+    assert apply_daemon_config(mut d, cfg, 2u64) is .Err(_)
+    assert d.fib.settings.metric == 60u32
+    // The environment wins over the file.
+    d.fib.env = .Some(false)
+    assert apply_daemon_config(mut d, DaemonConfig { kernel: KernelConfigDto { enabled: true } }, 3u64) is .Ok(_)
+    assert !d.fib.settings.enabled
+}

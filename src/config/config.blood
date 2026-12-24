@@ -50,6 +50,8 @@ pub struct DaemonConfig {
     pub static_roas: Vec<RoaDto> = [],
     pub rtr_servers: Vec<AddRtrRequest> = [],
     pub bmp_collectors: Vec<AddBmpRequest> = [],
+    pub kernel: KernelConfigDto = KernelConfigDto {},
+    pub vrfs: Vec<VrfConfig> = [],
 }
 
 /// Summary returned by `POST /config/reload`.
@@ -63,6 +65,7 @@ pub struct ReloadSummary {
     pub static_roas: u64,
     pub rtr_servers: u64,
     pub bmp_collectors: u64,
+    pub vrfs: u64 = 0u64,
     pub reloads_total: u64,
 }
 
@@ -126,7 +129,12 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
     for bc in d.bmp_collectors {
         bmp_collectors.push(AddBmpRequest { address: bc.address.clone(), port: bc.port, policy: bc.policy.clone() })
     }
+    let vrfs: Vec<VrfConfig> = Vec.with_capacity<VrfConfig>(d.vrfs.len())
+    for v in d.vrfs {
+        vrfs.push(vrf_to_config(v))
+    }
     DaemonConfig {
+        vrfs,
         global: GlobalConfigDto {
             local_as: d.local.local_as,
             router_id: format_ipv4(d.local.router_id),
@@ -154,6 +162,7 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
         static_roas,
         rtr_servers,
         bmp_collectors,
+        kernel: d.fib.settings.clone(),
     }
 }
 
@@ -326,6 +335,12 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         if bmp_policy_error(br.policy) is .Some(why) { return .Err("$why for ${br.address}") }
         parsed_bmp.push((bip, br.address.clone(), br.port, br.policy.clone()))
     }
+    if kernel_settings_error(cfg.kernel) is .Some(why) { return .Err(why) }
+
+    let next_vrfs: Vec<Vrf> = match parse_vrf_section(cfg.vrfs) {
+        .Ok(l) => l.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
 
     // Phase 2: Reconcile live state (all validation succeeded).
     let ps_count: u64 = next_engine.prefix_sets.len()
@@ -428,6 +443,8 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     d.reconcile_rtr_servers(parsed_rtr)
     let rtr_count: u64 = d.rtr_servers.len()
 
+    d.reconcile_vrfs(next_vrfs)
+
     // Reconcile BMP collectors.
     let next_bmp: Vec<BmpCollectorEntry> = Vec.with_capacity<BmpCollectorEntry>(parsed_bmp.len())
     for (bip, baddr, bport, bpolicy) in parsed_bmp {
@@ -456,6 +473,10 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     let bmp_count: u64 = next_bmp.len()
     d.bmp_collectors = next_bmp
 
+    let kernel: KernelConfigDto = cfg.kernel.clone()
+    kernel.enabled = d.fib.env ?? kernel.enabled
+    d.set_kernel_settings(kernel)
+
     d.config_reloads += 1u64
     .Ok(ReloadSummary {
         peers_added,
@@ -466,6 +487,7 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         static_roas: roa_count,
         rtr_servers: rtr_count,
         bmp_collectors: bmp_count,
+        vrfs: next_vrfs.len(),
         reloads_total: d.config_reloads,
     })
 }

@@ -49,6 +49,7 @@ BloodyBGP supplies metrics at `/metrics` on the HTTP API.
 | `bloodybgp_rtr_servers_total` | gauge | Number of RPKI caches in the configuration |
 | `bloodybgp_rtr_server_connected` | gauge | 1 if the cache session is up |
 | `bloodybgp_rtr_serial` | gauge | Last serial number from the cache |
+| `bloodybgp_kernel_routes` | gauge | Routes for the Linux kernel. The label `state` is `installed` or `refused` |
 | `bloodybgp_bmp_collectors_total` | gauge | Number of BMP collectors in the configuration |
 | `bloodybgp_bmp_collector_connected` | gauge | 1 if the collector is connected |
 | `bloodybgp_bmp_messages_sent_total` | counter | BMP messages to the collector |

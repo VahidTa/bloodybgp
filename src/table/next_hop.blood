@@ -1,0 +1,185 @@
+/// Next hops that can be reached (RFC 4271 §9.1.2): a route whose next hop cannot be resolved must
+/// not be selected. Only the kernel integration can tell, so without it every next hop counts as
+/// reachable.
+namespace bloodybgp
+
+pub struct NextHopTracker {
+    pub on: bool,
+    /// Known next hops, and whether each one is reachable.
+    known: Map<IpKey, bool>,
+    /// Seen in a route, but not looked up yet.
+    asked: Vec<IpKey>,
+}
+
+pub fn NextHopTracker.new() -> NextHopTracker {
+    NextHopTracker { on: false, known: Map.new(), asked: [] }
+}
+
+/// Whether a route with this next hop must stay out of the selection. A next hop that has not been
+/// looked up counts as unreachable for that short time, so that a route is never announced and then
+/// taken back at once.
+fn NextHopTracker.unusable(mut t: NextHopTracker, ip: IpKey) -> bool {
+    if !t.on { return false }
+    if t.known.get_view(ip) is .Some(reachable) { return !reachable }
+    t.known.insert(ip, false)
+    t.asked.push(ip)
+    true
+}
+
+/// Result for a next hop that no stored route uses yet.
+fn NextHopTracker.preset(mut t: NextHopTracker, ip: IpKey, reachable: bool) {
+    if !t.known.contains(ip) { t.known.insert(ip, reachable) }
+}
+
+fn NextHopTracker.take_asked(mut t: NextHopTracker) -> Vec<IpKey> {
+    std.mem.take(mut t.asked)
+}
+
+/// Take over new results. Returns the next hops whose reachability changed.
+fn NextHopTracker.learn(mut t: NextHopTracker, results: Map<IpKey, bool>) -> Map<IpKey, bool> {
+    let changed: Map<IpKey, bool> = Map.new()
+    results.for_each { ip, reachable =>
+        if (t.known.lookup(ip) ?? !reachable) != reachable { changed.insert(ip, reachable) }
+        t.known.insert(ip, reachable)
+    }
+    changed
+}
+
+/// Next hop of a route in another family, for the families where it is used to forward packets to
+/// it: VPN routes, as in GoBGP. A 32-octet next hop starts with the global address (RFC 2545 §3).
+pub fn FamilyPath.tracked_next_hop(p: FamilyPath) -> Option<IpKey> {
+    if p.is_local || !family_is_vpn(p.nlri.family) { return .None }
+    let n: u64 = if p.next_hop.len() == 32u64 { 16u64 } else { p.next_hop.len() }
+    match IpKey.from_octets(p.next_hop.view_of()[0u64..n]) {
+        .Some(ip) => .Some(ip.unmapped()),
+        .None => .None,
+    }
+}
+
+/// Prefixes to look at again after next hops changed.
+@derive(Eq, Show)
+pub struct NextHopImpact {
+    /// The best route is another one now, or there is none any more.
+    pub best_v4: Vec<Prefix>,
+    pub best_v6: Vec<Ipv6Prefix>,
+    /// The best route is the same, but it uses one of the next hops.
+    pub moved_v4: Vec<Prefix>,
+    pub moved_v6: Vec<Ipv6Prefix>,
+}
+
+/// Apply new results to every stored route in one pass. `touched` lists next hops that are reached in
+/// another way than before, whether or not they changed in `results`.
+pub fn RibTable.apply_next_hops(mut t: RibTable, results: Map<IpKey, bool>, touched: Set<IpKey>) -> NextHopImpact {
+    let hit: NextHopImpact = NextHopImpact { best_v4: [], best_v6: [], moved_v4: [], moved_v6: [] }
+    let changed: Map<IpKey, bool> = t.track.learn(results)
+    if changed.is_empty() && touched.is_empty() { return hit }
+    for idx in 0u64..t.entries.len() {
+        t.entries.with_value_mut(idx) { mut ps =>
+            if ps.is_empty() { return }
+            let flipped: bool = false
+            let before: (bool, u32, u32) = (ps[0u64].nh_unusable, ps[0u64].peer_ip, ps[0u64].path_id)
+            for i in 0u64..ps.len() {
+                if ps[i].is_local { continue }
+                if changed.lookup(IpKey.v4(ps[i].next_hop)) is .Some(reachable) && ps[i].nh_unusable == reachable {
+                    ps[i].nh_unusable = !reachable
+                    flipped = true
+                }
+            }
+            if flipped { sort_paths(mut ps) }
+            if (ps[0u64].nh_unusable, ps[0u64].peer_ip, ps[0u64].path_id) != before {
+                hit.best_v4.push(ps[0u64].prefix)
+            } else if !ps[0u64].is_local && !ps[0u64].nh_unusable && touched.contains(IpKey.v4(ps[0u64].next_hop)) {
+                hit.moved_v4.push(ps[0u64].prefix)
+            }
+        }
+    }
+    let (best6, moved6): (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.update_v6_next_hops(
+        { ip => changed.lookup(IpKey.v6(ip).unmapped()) },
+        { ip => touched.contains(IpKey.v6(ip).unmapped()) },
+    )
+    hit.best_v6 = best6
+    hit.moved_v6 = moved6
+    hit
+}
+
+/// Start or stop tracking. Every next hop in the table is then unknown, or reachable, again.
+/// Returns all next hops in the table when starting, and the routes that come back when stopping.
+pub fn RibTable.set_tracking(mut t: RibTable, on: bool) -> (Vec<IpKey>, NextHopImpact) {
+    let all: Map<IpKey, bool> = Map.new()
+    t.entries.for_each { _k, ps =>
+        for p in ps { if !p.is_local { all.insert(IpKey.v4(p.next_hop), true) } }
+    }
+    for ip in t.v6_next_hops() { all.insert(IpKey.v6(ip).unmapped(), true) }
+    let hit: NextHopImpact = t.apply_next_hops(all, Set.new<IpKey>())
+    if !on { t.track = NextHopTracker.new() }
+    t.track.on = on
+    (all.keys(), hit)
+}
+
+/// The same for the other families. Returns the keys whose best route changed, and all keys with a
+/// route that uses a touched next hop: a VRF may use a route that is not the best one of its key.
+pub fn FamilyRib.apply_next_hops(mut t: FamilyRib, results: Map<IpKey, bool>, touched: Set<IpKey>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let best: Vec<Vec<u8>> = []
+    let moved: Vec<Vec<u8>> = []
+    let flips: Vec<(Vec<u8>, u32)> = []
+    let changed: Map<IpKey, bool> = t.track.learn(results)
+    if changed.is_empty() && touched.is_empty() { return (best, moved) }
+    for idx in 0u64..t.entries.len() {
+        t.entries.with_value_mut(idx) { mut ps =>
+            if ps.is_empty() || !family_is_vpn(ps[0u64].nlri.family) { return }
+            let flipped: bool = false
+            let uses: bool = false
+            let before: (bool, u32) = (ps[0u64].nh_unusable, ps[0u64].peer_ip)
+            for i in 0u64..ps.len() {
+                let .Some(ip) = ps[i].tracked_next_hop() else { continue }
+                uses = uses || touched.contains(ip)
+                if changed.lookup(ip) is .Some(reachable) && ps[i].nh_unusable == reachable {
+                    ps[i].nh_unusable = !reachable
+                    flipped = true
+                    flips.push((ps[i].nlri.table_key(), ps[i].peer_ip))
+                }
+            }
+            if flipped { sort_family_paths(mut ps) }
+            if (ps[0u64].nh_unusable, ps[0u64].peer_ip) != before {
+                best.push(ps[0u64].nlri.table_key())
+            }
+            if uses { moved.push(ps[0u64].nlri.table_key()) }
+        }
+    }
+    if t.track_vpn {
+        for f in flips { t.vpn_touched.push(f.clone()) }
+    }
+    (best, moved)
+}
+
+pub fn FamilyRib.set_tracking(mut t: FamilyRib, on: bool) -> (Vec<IpKey>, Vec<Vec<u8>>) {
+    let all: Map<IpKey, bool> = Map.new()
+    t.entries.for_each { _k, ps =>
+        for p in ps { if p.tracked_next_hop() is .Some(ip) { all.insert(ip, true) } }
+    }
+    let (best, _): (Vec<Vec<u8>>, Vec<Vec<u8>>) = t.apply_next_hops(all, Set.new<IpKey>())
+    if !on { t.track = NextHopTracker.new() }
+    t.track.on = on
+    (all.keys(), best)
+}
+
+fn NextHopTracker.keep(mut t: NextHopTracker, used: Set<IpKey>) {
+    t.known.retain { ip, _r => used.contains(ip) }
+}
+
+pub fn RibTable.next_hops(t: RibTable) -> Vec<IpKey> {
+    let all: Set<IpKey> = Set.new<IpKey>()
+    t.entries.for_each { _k, ps =>
+        for p in ps { if !p.is_local { let _ = all.insert(IpKey.v4(p.next_hop)) } }
+    }
+    for ip in t.v6_next_hops() { let _ = all.insert(IpKey.v6(ip).unmapped()) }
+    all.items()
+}
+
+pub fn FamilyRib.next_hops(t: FamilyRib) -> Vec<IpKey> {
+    let all: Set<IpKey> = Set.new<IpKey>()
+    t.entries.for_each { _k, ps =>
+        for p in ps { if p.tracked_next_hop() is .Some(ip) { let _ = all.insert(ip) } }
+    }
+    all.items()
+}

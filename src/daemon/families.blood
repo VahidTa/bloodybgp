@@ -45,6 +45,7 @@ fn DaemonState.sync_family_key_to_peer(
 
 /// Tell every established peer that negotiated the family about changed routes.
 fn DaemonState.broadcast_family_keys(mut d: DaemonState, keys: Vec<Vec<u8>>) {
+    d.vrf_sync(keys)
     if keys.is_empty() {
         return
     }
@@ -191,7 +192,7 @@ fn DaemonState.gr_sweep_unicast(mut d: DaemonState, idx: u64, mask: u16) {
         d.broadcast_v4_delta(d.rib.sweep_stale_peer_delta(peer_ip))
     }
     if (due & GR_V6_UNICAST) != 0u16 {
-        d.broadcast_v6_delta(d.rib.sweep_v6_stale_peer_delta(peer_ip))
+        d.broadcast_v6_changes(d.rib.sweep_v6_stale_peer_changes(peer_ip))
     }
     d.unicast_changed()
 }
@@ -266,7 +267,7 @@ fn DaemonState.gr_session_down(mut d: DaemonState, idx: u64, reason: str, was_up
     if (keep & GR_V6_UNICAST) != 0u16 {
         let _ = d.rib.mark_v6_peer_stale(peer_ip)
     } else {
-        d.broadcast_v6_delta(d.rib.withdraw_v6_peer_delta(peer_ip))
+        d.broadcast_v6_changes(d.rib.withdraw_v6_peer_changes(peer_ip))
     }
     d.unicast_changed()
     d.peers[idx].gr_unicast_mask = keep & GR_UNICAST
@@ -368,9 +369,8 @@ pub fn DaemonState.inject_family_route(mut d: DaemonState, move path: FamilyPath
         return .Err("route does not fit in one 4096-byte UPDATE")
     }
     let key: Vec<u8> = path.nlri.table_key()
-    if d.fam_rib.insert_path(move path) {
-        d.broadcast_family_keys([key])
-    }
+    let changed: bool = d.fam_rib.insert_path(move path)
+    d.broadcast_family_keys(if changed { [key] } else { [] })
     .Ok(true)
 }
 
@@ -380,9 +380,8 @@ pub fn DaemonState.withdraw_family_route(mut d: DaemonState, nlri: FamilyNlri) -
     if d.fam_rib.path_of_peer(key, 0u32) is .None {
         return false
     }
-    if d.fam_rib.withdraw_key(key, 0u32) {
-        d.broadcast_family_keys([key])
-    }
+    let changed: bool = d.fam_rib.withdraw_key(key, 0u32)
+    d.broadcast_family_keys(if changed { [key] } else { [] })
     true
 }
 

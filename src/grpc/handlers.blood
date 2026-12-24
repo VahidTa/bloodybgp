@@ -217,15 +217,12 @@ fn grpc_do_enable_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req:
 // Paths ----------------------------------------------------------------------------------------
 
 /// `stream`: `AddPathStream` needs the table named, `AddPath` and `DeletePath` do not (as in GoBGP).
-fn grpc_check_local_table(t: api.TableType, vrf: str, stream: bool) fails { grpc.Status } {
-    if !vrf.is_empty() || t is .Vrf {
-        fail grpc.Status.unimplemented("VRFs are not supported")
-    }
+fn grpc_check_local_table(t: api.TableType, stream: bool) fails { grpc.Status } {
     match t {
         .Global => (),
         .Unspecified => if stream { fail grpc.Status.invalid_argument("table_type must be GLOBAL") },
         .Unknown(v) => fail grpc.Status.invalid_argument("unknown table_type $v"),
-        _ => fail grpc.Status.invalid_argument("local routes can be changed only in the GLOBAL table"),
+        _ => fail grpc.Status.invalid_argument("local routes can be changed only in the GLOBAL table or in a VRF"),
     }
 }
 
@@ -244,14 +241,15 @@ fn grpc_new_uuid() -> ApiUuid needs { std.sys.Random } fails { grpc.Status } {
 }
 
 fn grpc_do_add_path(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddPathRequest, now_ms: u64, _wall_s: i64) -> api.AddPathResponse needs { std.sys.Random } fails { grpc.Status } {
-    grpc_check_local_table(req.table_type, req.vrf_id, false)?
+    let vrf: Option<Vrf> = grpc_local_vrf(store, req.table_type, req.vrf_id, false)?
     let routes: Vec<GrpcLocalRoute> = [grpc_local_route_from_api(req.path, false)?]
+    grpc_enter_vrf(vrf, mut routes)?
     grpc_complete_evpn(store, mut routes)?
     let id: ApiUuid = grpc_new_uuid()?
     let done: Result<(), str> = std.sync.Shared.with_mutex(store, { mut d =>
         if routes[0u64].withdraw {
             // Withdrawing a route that is not there succeeds, as in GoBGP and RustyBGP.
-            let _ = d.grpc_delete_route(routes[0u64].nlri)
+            d.grpc_withdraw_local(routes[0u64])
             .Ok(())
         } else {
             d.grpc_add_route(routes[0u64], .Some(id), now_ms)
@@ -270,11 +268,12 @@ pub fn grpc_add_path_stream(store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
         .Err(_) => fail grpc_decode_failed(.AddPathStream),
     }
     if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
-    grpc_check_local_table(req.table_type, req.vrf_id, true)?
+    let vrf: Option<Vrf> = grpc_local_vrf(store, req.table_type, req.vrf_id, true)?
     let routes: Vec<GrpcLocalRoute> = Vec.with_capacity<GrpcLocalRoute>(req.paths.len())
     for p in req.paths {
         routes.push(grpc_local_route(p, false)?)
     }
+    grpc_enter_vrf(vrf, mut routes)?
     grpc_complete_evpn(store, mut routes)?
     let at: u64 = 0u64
     while at < routes.len() {
@@ -283,7 +282,7 @@ pub fn grpc_add_path_stream(store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
             let bad: Option<str> = .None
             for i in at..end {
                 if routes[i].withdraw {
-                    let _ = d.grpc_delete_route(routes[i].nlri)
+                    d.grpc_withdraw_local(routes[i])
                 } else if d.grpc_add_route(routes[i], .None, now_ms) is .Err(why) && bad is .None {
                     bad = .Some("${routes[i].nlri.to_text()}: $why")
                 }
@@ -298,7 +297,7 @@ pub fn grpc_add_path_stream(store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
 }
 
 fn grpc_do_delete_path(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeletePathRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
-    grpc_check_local_table(req.table_type, req.vrf_id, false)?
+    let vrf: Option<Vrf> = grpc_local_vrf(store, req.table_type, req.vrf_id, false)?
     // A uuid wins over a path, as in GoBGP.
     if !req.uuid.is_empty() {
         let .Some(id) = ApiUuid.from_bytes(req.uuid.view_of()) else {
@@ -320,10 +319,14 @@ fn grpc_do_delete_path(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req:
         if req.family is .Some(_) && grpc_family_from_api(req.family)? != r.nlri.family() {
             fail grpc.Status.invalid_argument("family differs from the path's family")
         }
+        let routes: Vec<GrpcLocalRoute> = [r]
+        grpc_enter_vrf(vrf, mut routes)?
         // Deleting a route that is not there succeeds, as in GoBGP and RustyBGP.
-        std.sync.Shared.with_mutex(store, { mut d =>
-            let _ = d.grpc_delete_route(r.nlri)
-        })
+        std.sync.Shared.with_mutex(store, { mut d => d.grpc_withdraw_local(routes[0u64]) })
+        return
+    }
+    if vrf is .Some(v) {
+        grpc_delete_vrf_routes(store, v, if req.family is .None { .None } else { .Some(grpc_family_from_api(req.family)?) })?
         return
     }
     if req.family is .None {
@@ -570,6 +573,18 @@ pub fn GrpcRoaCursor.next(mut c: GrpcRoaCursor) -> Vec<Vec<u8>> {
         c.at += 1u64
     }
     out
+}
+
+// Kernel routes --------------------------------------------------------------------------------
+
+/// Like RustyBGP, which has no Zebra client either: switch the kernel routes on, and announce the
+/// given route types. The fields about the Zebra daemon have no meaning here.
+fn grpc_do_enable_zebra(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.EnableZebraRequest) fails { grpc.Status } {
+    if !(std.os.target() is .Linux) { fail grpc.Status.failed_precondition("kernel routes are supported on Linux only") }
+    let ask: KernelUpdateRequest = KernelUpdateRequest { enabled: .Some(true), redistribute: .Some(req.route_types.clone()) }
+    if std.sync.Shared.with_mutex(store, { mut d => d.update_kernel_settings(ask) }) is .Err(why) {
+        fail grpc.Status.invalid_argument(why)
+    }
 }
 
 // BMP ------------------------------------------------------------------------------------------

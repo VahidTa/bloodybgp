@@ -1,0 +1,304 @@
+/// VRFs in the gRPC API: the three VRF calls, and `TABLE_TYPE_VRF` in the path calls.
+namespace bloodybgp
+
+// Conversion -----------------------------------------------------------------------------------
+
+fn grpc_route_target_from_api(r: api.RouteTarget, what: str) -> ExtCommunity fails { grpc.Status } {
+    grpc_no_unknown(r.unknown.len(), what)?
+    let .Some(rt) = r.rt else { fail grpc_bad("$what has an empty route target") }
+    let kind: api.ExtendedCommunity_Extcom = match rt {
+        .TwoOctetAsSpecific(x) => .TwoOctetAsSpecific(x.clone()),
+        .Ipv4AddressSpecific(x) => .Ipv4AddressSpecific(x.clone()),
+        .FourOctetAsSpecific(x) => .FourOctetAsSpecific(x.clone()),
+    }
+    let c: ExtCommunity = grpc_ext_community_from_api(api.ExtendedCommunity { extcom: .Some(kind) })?
+    if !is_route_target(c) {
+        fail grpc_bad("$what has a community that is not a transitive route target (sub_type 2)")
+    }
+    c
+}
+
+fn grpc_route_target_to_api(c: ExtCommunity) -> api.RouteTarget {
+    let rt: Option<api.RouteTarget_Rt> = match grpc_ext_community_to_api(c).extcom {
+        .Some(.TwoOctetAsSpecific(x)) => .Some(.TwoOctetAsSpecific(x.clone())),
+        .Some(.Ipv4AddressSpecific(x)) => .Some(.Ipv4AddressSpecific(x.clone())),
+        .Some(.FourOctetAsSpecific(x)) => .Some(.FourOctetAsSpecific(x.clone())),
+        _ => .None,
+    }
+    api.RouteTarget { rt }
+}
+
+pub fn grpc_vrf_from_api(o: Option<api.Vrf>) -> Vrf fails { grpc.Status } {
+    let .Some(a) = o else { fail grpc_bad("vrf is required") }
+    grpc_no_unknown(a.unknown.len(), "vrf")?
+    let v: Vrf = Vrf { name: a.name.clone(), id: a.id, rd: grpc_rd_from_api(a.rd)? }
+    for r in a.import_rt { v.import_rt.push(grpc_route_target_from_api(r, "vrf.import_rt")?) }
+    for r in a.export_rt { v.export_rt.push(grpc_route_target_from_api(r, "vrf.export_rt")?) }
+    v
+}
+
+pub fn grpc_vrf_to_api(v: Vrf) -> api.Vrf {
+    let out: api.Vrf = api.Vrf { name: v.name.clone(), id: v.id, rd: grpc_rd_to_api(v.rd) }
+    for c in v.import_rt { out.import_rt.push(grpc_route_target_to_api(c)) }
+    for c in v.export_rt { out.export_rt.push(grpc_route_target_to_api(c)) }
+    out
+}
+
+// Calls ----------------------------------------------------------------------------------------
+
+fn grpc_do_add_vrf(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddVrfRequest) fails { grpc.Status } {
+    let v: Vrf = grpc_vrf_from_api(req.vrf)?
+    let done: Result<Vrf, VrfError> = std.sync.Shared.with_mutex(store, { mut d => d.add_vrf(v.clone()) })
+    match done {
+        .Ok(_) => (),
+        .Err(.Exists(m)) => fail grpc.Status.already_exists(m),
+        .Err(.Invalid(m)) => fail grpc.Status.invalid_argument(m),
+    }
+}
+
+fn grpc_do_delete_vrf(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeleteVrfRequest) fails { grpc.Status } {
+    if req.name.is_empty() {
+        fail grpc.Status.invalid_argument("name is required")
+    }
+    if !std.sync.Shared.with_mutex(store, { mut d => d.delete_vrf(req.name) }) {
+        fail grpc.Status.not_found("VRF ${req.name} not found")
+    }
+}
+
+fn grpc_do_list_vrf(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListVrfRequest) -> Vec<api.ListVrfResponse> {
+    let out: Vec<api.ListVrfResponse> = []
+    for v in std.sync.Shared.with_mutex(store, { d => d.vrfs.clone() }) {
+        if req.name.is_empty() || req.name == v.name {
+            out.push(api.ListVrfResponse { vrf: .Some(grpc_vrf_to_api(v)) })
+        }
+    }
+    out
+}
+
+// Local routes ---------------------------------------------------------------------------------
+
+/// The VRF a request about local routes names, or `None` for the global table. As in GoBGP the name
+/// decides; the table type alone is not enough, and one that contradicts the name is refused.
+fn grpc_local_vrf(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, t: api.TableType, name: str, stream: bool) -> Option<Vrf> fails { grpc.Status } {
+    if t is .Vrf && name.is_empty() {
+        fail grpc.Status.invalid_argument("vrf_id is required for the VRF table")
+    }
+    if !(t is .Vrf) {
+        grpc_check_local_table(t, stream)?
+    }
+    if name.is_empty() {
+        return .None
+    }
+    let found: Option<Vrf> = std.sync.Shared.with_mutex(store, { d => d.vrf_by_name(name) })
+    if found is .None {
+        fail grpc.Status.not_found("VRF $name not found")
+    }
+    found
+}
+
+fn grpc_vrf_nlri(v: Vrf, n: GrpcNlri) -> FamilyNlri fails { grpc.Status } {
+    match n {
+        .V4(p) => {
+            let raw: Vec<u8> = []
+            push_u64_bytes(p.addr.to_u64(), 4u64, mut raw)
+            v.vpn_nlri(false, raw, p.len)
+        },
+        .V6(p) => v.vpn_nlri(true, p.addr.to_bytes(), p.len),
+        .Other(x) => {
+            if family_is_flowspec(x.family) {
+                fail grpc.Status.unimplemented("flowspec routes in a VRF are not supported")
+            }
+            if x.family != FAM_EVPN {
+                fail grpc.Status.invalid_argument("a VRF takes IPv4, IPv6 and EVPN routes")
+            }
+            match v.evpn_nlri(x) {
+                .Ok(e) => e.clone(),
+                .Err(m) => fail grpc.Status.unimplemented(m),
+            }
+        },
+    }
+}
+
+/// Turn customer routes into the routes that the VRF originates. With no VRF they stay as they are.
+fn grpc_enter_vrf(vrf: Option<Vrf>, mut routes: Vec<GrpcLocalRoute>) fails { grpc.Status } {
+    let .Some(v) = vrf else { return }
+    for i in 0u64..routes.len() {
+        let n: FamilyNlri = grpc_vrf_nlri(v, routes[i].nlri)?
+        routes[i].nlri = .Other(n)
+        routes[i].vrf = .Some(v.clone())
+        if !routes[i].withdraw {
+            v.tag(mut routes[i].attrs.ext_communities)
+        }
+    }
+}
+
+/// Withdraw one local route, or do nothing if it is not there.
+fn DaemonState.grpc_withdraw_local(mut d: DaemonState, r: GrpcLocalRoute) {
+    if r.vrf is .Some(v) && r.nlri is .Other(n) {
+        let _ = d.withdraw_vrf_route(v, n)
+    } else {
+        let _ = d.grpc_delete_route(r.nlri)
+    }
+}
+
+/// `DeletePath` without a route or a UUID: every route that entered through the VRF, or those of one
+/// family, a few hundred per lock.
+fn grpc_delete_vrf_routes(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, v: Vrf, family: Option<GrpcFamily>) fails { grpc.Status } {
+    let mask: u16 = match family {
+        .None => family_bit(FAM_VPNV4) | family_bit(FAM_VPNV6) | family_bit(FAM_EVPN),
+        .Some(f) => family_bit(grpc_vrf_table_family(f)?),
+    }
+    let targets: Vec<FamilyNlri> = std.sync.Shared.with_mutex(store, { d => d.vrf_local_routes(v, mask) })
+    let at: u64 = 0u64
+    while at < targets.len() {
+        let end: u64 = std.num.min(at + GRPC_DELETE_CHUNK, targets.len())
+        std.sync.Shared.with_mutex(store, { mut d =>
+            for i in at..end {
+                let _ = d.withdraw_vrf_route(v, targets[i])
+            }
+        })
+        at = end
+    }
+}
+
+// Listing --------------------------------------------------------------------------------------
+
+/// Table that holds the routes of a VRF for the family a client asks for.
+fn grpc_vrf_table_family(f: GrpcFamily) -> u8 fails { grpc.Status } {
+    match f {
+        .V4 => FAM_VPNV4,
+        .V6 => FAM_VPNV6,
+        .Other(x) => {
+            if family_is_flowspec(x) {
+                fail grpc.Status.unimplemented("flowspec routes in a VRF are not supported")
+            }
+            if x != FAM_EVPN {
+                fail grpc.Status.invalid_argument("a VRF has IPv4, IPv6 and EVPN routes")
+            }
+            x
+        },
+    }
+}
+
+/// The VRF a listing names. Its label stands for it from here on.
+fn grpc_vrf_table(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, name: str) -> GrpcTable fails { grpc.Status } {
+    if name.is_empty() {
+        fail grpc.Status.invalid_argument("name must be the name of a VRF")
+    }
+    match std.sync.Shared.with_mutex(store, { d => d.vrf_by_name(name) }) {
+        .Some(v) => GrpcTable.Vrf(v.label),
+        .None => fail grpc.Status.not_found("VRF $name not found"),
+    }
+}
+
+/// Whether a stored path of the VPN or EVPN table shows up in a VRF.
+fn grpc_vrf_shows(v: Vrf, p: FamilyPath) -> bool {
+    if family_is_vpn(p.nlri.family) { v.takes(p) } else { v.can_import(p.ext_communities) }
+}
+
+/// Start listing a VRF: one entry per route distinguisher and prefix, as in GoBGP and RustyBGP.
+fn grpc_open_vrf_paths(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, label: u32, family: GrpcFamily, lookups: Vec<GrpcLookup>) -> PathCursor fails { grpc.Status } {
+    let f: u8 = grpc_vrf_table_family(family)?
+    let keys: Vec<Vec<u8>> = std.sync.Shared.with_mutex(store, { d =>
+        let out: Vec<Vec<u8>> = []
+        if d.vrf_index_of_label(label) is .Some(at) {
+            d.fam_rib.entries.for_each { k, ps =>
+                if k[0u64] == f {
+                    let show: bool = false
+                    for p in ps { show = show || grpc_vrf_shows(d.vrfs[at], p) }
+                    if show { out.push(k.clone()) }
+                }
+            }
+        }
+        out
+    })
+    keys = grpc_sort_family_keys(keys, f)
+    if lookups.is_empty() {
+        return PathCursor { table: .Vrf(label), keys_fam: keys }
+    }
+    // A bare address asks for the longest prefix that contains it, over all route distinguishers.
+    let longest: Vec<u8> = []
+    for l in lookups {
+        let top: u8 = 0u8
+        if l.kind is .Longest && f != FAM_EVPN {
+            let covering: GrpcLookup = GrpcLookup { nlri: l.nlri.clone(), kind: .Shorter }
+            for k in keys {
+                if grpc_family_key_matches(k, covering) { top = std.num.max(top, k[9u64]) }
+            }
+        }
+        longest.push(top)
+    }
+    let kept: Vec<Vec<u8>> = []
+    for k in keys {
+        for i in 0u64..lookups.len() {
+            let l: GrpcLookup = lookups[i].clone()
+            let hit: bool = if l.kind is .Longest && f != FAM_EVPN {
+                k[9u64] == longest[i] && grpc_family_key_matches(k, GrpcLookup { nlri: l.nlri.clone(), kind: .Shorter })
+            } else {
+                grpc_family_key_matches(k, l)
+            }
+            if hit {
+                kept.push(k.clone())
+                break
+            }
+        }
+    }
+    PathCursor { table: .Vrf(label), keys_fam: kept }
+}
+
+/// The paths of one table key that a VRF takes, as the customer sees them: without the route
+/// distinguisher, the label and the extended communities. EVPN routes stay whole, as in GoBGP. The
+/// best one is marked across all route distinguishers.
+fn DaemonState.grpc_vrf_routes_at(d: DaemonState, label: u32, nlri: GrpcNlri) -> Vec<GrpcRoute> {
+    let out: Vec<GrpcRoute> = []
+    let .Some(at) = d.vrf_index_of_label(label) else { return out }
+    let .Other(bare) = nlri else { return out }
+    let key: Vec<u8> = bare.table_key()
+    let .Some(ps) = d.fam_rib.entries.get_view(key) else { return out }
+    let choice: Option<VrfChoice> = if family_is_vpn(key[0u64]) { d.vrf_tables.routes[at].best.lookup(vpn_customer_key(key)) } else { .None }
+    for i in 0u64..ps.len() {
+        if !grpc_vrf_shows(d.vrfs[at], ps[i]) { continue }
+        let r: GrpcRoute = grpc_route_from_family(ps[i], false)
+        if (try VpnNlri.from_nlri(ps[i].nlri)) is .Ok(v) {
+            r.best = choice == .Some(VrfChoice { rd: v.rd.raw, peer_ip: ps[i].peer_ip })
+            r.dest = v.to_text()
+            r.attrs.ext_communities = []
+            r.nlri = grpc_customer_nlri(v)
+        }
+        out.push(r)
+    }
+    out
+}
+
+fn grpc_customer_nlri(v: VpnNlri) -> GrpcNlri {
+    let raw: Vec<u8> = v.prefix.clone()
+    while raw.len() < (if v.is_v6 { 16u64 } else { 4u64 }) { raw.push(0u8) }
+    if v.is_v6 && (try Ipv6Addr.from_bytes(raw.view_of())) is .Ok(addr) {
+        .V6(Ipv6Prefix { addr, len: v.len })
+    } else {
+        .V4(Prefix { addr: read_uint_be(raw.view_of()[0u64..4u64]).to_u32(), len: v.len })
+    }
+}
+
+/// `GetTable` of a VRF: entries with a path that the VRF takes, and those paths.
+fn grpc_vrf_table_counts(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, label: u32, family: GrpcFamily) -> api.GetTableResponse fails { grpc.Status } {
+    let f: u8 = grpc_vrf_table_family(family)?
+    let (dests, paths): (u64, u64) = std.sync.Shared.with_mutex(store, { d =>
+        let dests: u64 = 0u64
+        let paths: u64 = 0u64
+        if d.vrf_index_of_label(label) is .Some(at) {
+            d.fam_rib.entries.for_each { k, ps =>
+                if k[0u64] == f {
+                    let n: u64 = 0u64
+                    for p in ps {
+                        if grpc_vrf_shows(d.vrfs[at], p) { n += 1u64 }
+                    }
+                    paths += n
+                    if n > 0u64 { dests += 1u64 }
+                }
+            }
+        }
+        (dests, paths)
+    })
+    api.GetTableResponse { num_destination: dests, num_path: paths, num_accepted: 0u64 }
+}

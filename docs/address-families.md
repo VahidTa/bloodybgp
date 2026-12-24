@@ -13,7 +13,7 @@ IPv4 unicast and IPv6 unicast are always enabled. BloodyBGP can also exchange ro
 
 For these families, BloodyBGP is a route reflector or a controller. It receives, examines, keeps, selects, and sends routes. You can also add routes with an API.
 
-> **Note:** BloodyBGP does not use these routes. It does not make VRFs, bridges, or firewall rules.
+> **Note:** BloodyBGP does not make bridges or firewall rules from these routes. L3VPN routes can go into [VRFs](vrf.md).
 
 ## Enable a family
 
@@ -246,7 +246,7 @@ Routes with SRv6 services do not operate without this attribute. If such routes 
 
 ## Limits
 
-- There are no VRFs and no MAC-VRFs.
+- There are no MAC-VRFs.
 - BloodyBGP does not select a designated forwarder and does not find duplicate MAC addresses.
 - VPN flowspec (SAFI 134) and L2VPN flowspec are not supported.
 - Route target constraint (RFC 4684) is not supported. A peer receives all routes of its families.
@@ -260,7 +260,7 @@ Routes with SRv6 services do not operate without this attribute. If such routes 
 | Subject | GoBGP and RustyBGP | BloodyBGP | Cause |
 |---|---|---|---|
 | L3VPN labels | A stack of labels is permitted | One label | RFC 8277: a stack needs a capability that no router offers |
-| Next hop to an external peer (L3VPN, EVPN) | Own address | Not changed | The label belongs to the first next hop. BloodyBGP does not forward traffic |
+| Next hop to an external peer (L3VPN, EVPN) | Own address | Not changed | The label belongs to the first next hop |
 | `self` | Local address of the session | Router ID | Not dependent on the session |
 | Prefix-SID to an external peer | Sent | Not sent by default | RFC 8669 |
 | MAC mobility | GoBGP uses it only for its own routes. RustyBGP uses it for the best route | Used for the best route, with all rules of the RFC | RFC 7432 |
