@@ -1,41 +1,66 @@
 <div align="center">
 
-<img src="docs/assets/bloodybgp.svg" alt="BloodyBGP" width="360">
+<img src="docs/assets/bloodybgp.svg" alt="BloodyBGP" width="460">
 
 **A fast BGP-4 daemon written in Blood.**
 
-[Blood](https://blood-lang.org) · [Get started](#get-started) · [Examples](#examples) · [Control API](#control-api) · [Benchmarks](#benchmarks) · [Repository](#repository)
+[Features](#features) · [Get started](#get-started) · [Examples](#examples) · [Control API](#control-api) · [Benchmarks](#benchmarks) · [Repository](#repository)
 
 </div>
 
 > [!WARNING]
-> **BloodyBGP is experimental and built on pre-alpha Blood (`0.0.21`), with no backward compatibility yet.**
-> It is not a full drop-in replacement for RustyBGP and lacks production hardening, route-policy engines, and kernel FIB integration. **Do not use it in production.**
+> **BloodyBGP is experimental.** It uses pre-alpha [Blood](https://github.com/anomalyco/blood) (`0.0.21`), which does not guarantee backward compatibility before 1.0.
+> BloodyBGP does not include a route-policy engine or kernel FIB integration. **Do not use BloodyBGP in production.**
 
-BloodyBGP is a core RFC 4271 BGP-4 routing daemon inspired by [RustyBGP](https://github.com/osrg/rustybgp). It compiles to native code with no garbage collector and no `unsafe` blocks.
+BloodyBGP is a core RFC 4271 BGP-4 routing daemon inspired by [RustyBGP](https://github.com/osrg/rustybgp). It compiles to native code without a garbage collector or `unsafe` blocks.
 
-- **RFC 4271 wire codec.** Encodes and decodes `OPEN`, `UPDATE`, `KEEPALIVE`, and `NOTIFICATION`, including IPv4 CIDR prefixes (`/0`–`/32`), extended-length path attributes, and 4-byte ASNs (RFC 6793).
-- **Deterministic FSM.** Pure event-driven state machine (`Idle` → `Connect`/`Active` → `OpenSent` → `OpenConfirm` → `Established`) with `OPEN` validation, hold-time negotiation, and `NOTIFICATION` generation.
-- **7-step best-path selection.** Adj-RIB-In and Loc-RIB implementing RFC 4271 §9.1.2.2 tie-breakers (`LOCAL_PREF`, `AS_PATH` with `AS_SET = 1`, `ORIGIN`, `MED`, eBGP vs iBGP, router-id, peer IP), AS-loop filtering, eBGP prepending/next-hop rewrite, and iBGP split-horizon.
-- **Zero-socket tests.** The HTTP API and two-speaker BGP-4 wire convergence tests run entirely in memory without opening sockets or binding ports.
-- **HTTP/JSON control API.** Built on Blood's first-party `http.App` for managing peers and inspecting or injecting Loc-RIB routes.
-- **Capability-scoped dependencies.** `package.blood` explicitly grants only the host capabilities `http` and its transitive packages need.
+## Contents
+
+- [Features](#features) — What BloodyBGP implements today
+- [Get started](#get-started) — How to install Blood, test, and run the daemon
+  - [Configuration](#configuration) — Environment variables and defaults
+- [Examples](#examples) — Wire codec, socketless BGP session, and in-memory API tests
+- [Control API](#control-api) — HTTP/JSON endpoints and `curl` commands
+- [Benchmarks](#benchmarks) — Speed, binary size, and memory vs RustyBGP
+- [Repository](#repository) — Source files and test suites
+- [Issues and license](#issues-and-license) — Bug reports and MIT license
+
+## Features
+
+- **RFC 4271 wire codec ([`packet.blood`](packet.blood)).** Encodes and decodes `OPEN`, `UPDATE`, `KEEPALIVE`, and `NOTIFICATION`. Supports IPv4 CIDR prefixes (`/0`–`/32`), extended-length attributes, and 4-byte ASNs (RFC 6793).
+- **Deterministic state machine ([`fsm.blood`](fsm.blood)).** Runs pure event-driven transitions from `Idle` to `Established`. Validates `OPEN` messages, negotiates hold timers, and emits `NOTIFICATION` errors.
+- **7-step best-path selection ([`table.blood`](table.blood)).** Stores Adj-RIB-In and Loc-RIB entries. Applies all RFC 4271 §9.1.2.2 tie-breakers (`LOCAL_PREF`, `AS_PATH` with `AS_SET = 1`, `ORIGIN`, `MED`, eBGP over iBGP, router ID, peer IP). Filters AS loops, prepends eBGP AS paths, rewrites eBGP next hops, and enforces iBGP split-horizon.
+- **Socketless tests ([Examples](#examples)).** Runs HTTP API tests and two-speaker BGP-4 wire tests in memory. Opens no sockets and binds no ports.
+- **HTTP/JSON control API ([Control API](#control-api)).** Uses Blood's first-party `http.App` layer to manage peers and inspect, inject, or withdraw Loc-RIB routes.
+- **Explicit capability grants ([`package.blood`](package.blood)).** Grants only the host capabilities that `http` and its dependencies require.
 
 ## Get started
 
-Install [Blood](https://github.com/anomalyco/blood) if you don't have it yet, then clone and run BloodyBGP:
+### 1. Install Blood
+
+Install the [Blood](https://github.com/anomalyco/blood) compiler if it is not on your machine:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
   sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
+```
 
+### 2. Clone, test, and run BloodyBGP
+
+```sh
 git clone https://github.com/VahidTa/bloodybgp && cd bloodybgp
 blood pkg lock
 blood check
 blood test
 blood run
 ```
+
+See [Configuration](#configuration) to change ports or the local AS number. See [Control API](#control-api) to interact with the running daemon.
+
+### Configuration
+
+Set these optional environment variables before you run `blood run`:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -48,7 +73,7 @@ blood run
 
 ### Encode and decode a BGP-4 UPDATE
 
-`encode_message` and `decode_message` operate on raw bytes with no sockets, supporting both 2-byte (`AS_TRANS`) and 4-byte `AS_PATH` encoding.
+`encode_message` and `decode_message` work on byte buffers without sockets. See [`packet_tests.blood`](packet_tests.blood) for all codec tests.
 
 ```rust
 let upd: UpdateMessage = UpdateMessage {
@@ -72,7 +97,7 @@ assert consumed == buf.len()
 
 ### Run a two-speaker BGP-4 session without sockets
 
-`exchange_wire_messages` encodes every message to RFC 4271 wire bytes and decodes it on the receiving speaker, exercising the full FSM, capability negotiation, and Loc-RIB convergence in memory.
+`exchange_wire_messages` encodes each message to RFC 4271 bytes and decodes it on the peer. See [`api_tests.blood`](api_tests.blood) for the full test.
 
 ```rust
 let a_open: Vec<BgpMessage> = a.on_peer_connected(ip_b, 10u64)
@@ -91,7 +116,7 @@ assert b.rib.best_path(parse_prefix("198.51.100.0/24")?) is .Some(_)
 
 ### Test the HTTP control API in memory
 
-`provide` swaps the clock and mounts `ApiApp` directly for `http.call`, testing routing, JSON serialization, and error codes without binding a port.
+`provide` supplies a fixed clock and mounts `ApiApp` for `http.call` without a network socket. See [`api_tests.blood`](api_tests.blood) for all endpoint checks.
 
 ```rust
 let store = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "1.1.1.1")?)
@@ -111,16 +136,18 @@ provide { std.sys.Clock.Fixed, ApiApp(move store) } {
 
 ## Control API
 
+Start the daemon (see [Get started](#get-started)), then call these endpoints on `http://127.0.0.1:8080`. Invalid input returns `400`, duplicate peers return `409`, missing items return `404`, and malformed JSON returns `422`.
+
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/` | API metadata and endpoint list |
-| `GET` | `/global` | Local AS, router ID, peer counts, and RIB counts |
-| `GET` | `/peers` | List configured peers and FSM state |
-| `POST` | `/peers` | Add a peer (`201`, `400` invalid input, `409` duplicate) |
-| `DELETE` | `/peers/{ip}` | Remove a peer and withdraw its routes (`204`, `404` missing) |
-| `GET` | `/rib` | List Loc-RIB best paths |
-| `POST` | `/rib` | Inject a local IPv4 route (`201`, `400` invalid prefix/next-hop) |
-| `DELETE` | `/rib` | Withdraw a local IPv4 route (`204`, `404` missing) |
+| `GET` | `/` | Returns API metadata and endpoint list |
+| `GET` | `/global` | Returns local AS, router ID, peer counts, and RIB counts |
+| `GET` | `/peers` | Lists configured peers and their FSM state |
+| `POST` | `/peers` | Adds a peer (`201`) |
+| `DELETE` | `/peers/{ip}` | Removes a peer and withdraws its routes (`204`) |
+| `GET` | `/rib` | Lists Loc-RIB best paths |
+| `POST` | `/rib` | Injects a local IPv4 route (`201`) |
+| `DELETE` | `/rib` | Withdraws a local IPv4 route (`204`) |
 
 ```sh
 curl http://127.0.0.1:8080/global
@@ -133,39 +160,63 @@ curl http://127.0.0.1:8080/rib
 
 ## Benchmarks
 
-Measured on **Apple M1 (`arm64`)** comparing `bloodybgp` (`blood 0.0.21 --release`) against [`osrg/rustybgp`](https://github.com/osrg/rustybgp) (`rustybgp-packet` + `rustybgp-table`, `rustc 1.100.1 --release`, `lto = true`). Because `rustybgp-kernel` requires Linux (`rtnetlink`), the macOS comparison benchmarks the wire codec and RIB crates head-to-head on identical **91-byte** RFC 4271 frames and **10,000 `/24` prefixes × 2 peers** (median of 3 runs after warmup).
+### Test environment
 
-| Workload | BloodyBGP (Blood) | RustyBGP (Rust) | Comparison |
+- **Machine:** Apple M1 (`arm64`), macOS
+- **BloodyBGP:** `blood 0.0.21 --release` ([`packet.blood`](packet.blood) + [`table.blood`](table.blood))
+- **RustyBGP:** [`osrg/rustybgp`](https://github.com/osrg/rustybgp) on `rustc 1.100.1 --release`, `lto = true` (`rustybgp-packet` + `rustybgp-table`)
+- **Method:** Identical **91-byte** RFC 4271 `UPDATE` frames and **10,000 `/24` prefixes × 2 peers**. Median of 3 runs after warmup.
+
+> [!NOTE]
+> `rustybgp-kernel` requires Linux (`rtnetlink`). This macOS benchmark compares the cross-platform wire codec and RIB crates only.
+
+### Throughput and latency
+
+| Workload | Operations | BloodyBGP | RustyBGP | Per-op (Blood / Rust) | Faster |
+|---|---:|---:|---:|---:|---|
+| **UPDATE decode** (91 B) | 500,000 | **70.40 ms** (7.10M/s) | 177.68 ms (2.81M/s) | **140.8 ns** / 355.4 ns | **BloodyBGP (2.52×)** |
+| **UPDATE encode** (91 B) | 500,000 | 75.34 ms (6.64M/s) | **65.57 ms** (7.63M/s) | 150.6 ns / **131.1 ns** | **RustyBGP (1.15×)** |
+| **RIB insert** (10k × 2 peers) | 20,000 | 6.92 ms (2.89M/s) | **2.93 ms** (6.82M/s) | 346.1 ns / **146.6 ns** | **RustyBGP (2.36×)** |
+| **RIB withdraw** (2 peers) | 20,000 | 2.14 ms (9.36M/s) | **1.13 ms** (17.68M/s) | 106.8 ns / **56.6 ns** | **RustyBGP (1.89×)** |
+
+### Binary size and memory
+
+| Metric | BloodyBGP | RustyBGP | Lower |
 |---|---:|---:|---|
-| **UPDATE decode** (500k ops, 91 B) | **70.40 ms** (`140.8 ns/op`, 7.10M/s) | 177.68 ms (`355.4 ns/op`, 2.81M/s) | **BloodyBGP 2.52× faster** |
-| **UPDATE encode** (500k ops, 91 B) | 75.34 ms (`150.6 ns/op`, 6.64M/s) | **65.57 ms** (`131.1 ns/op`, 7.63M/s) | RustyBGP 1.15× faster |
-| **RIB insert** (20k paths, 10k × 2 peers) | 6.92 ms (`346.1 ns/op`, 2.89M/s) | **2.93 ms** (`146.6 ns/op`, 6.82M/s) | RustyBGP 2.36× faster |
-| **RIB withdraw** (20k paths, 2 peer drops) | 2.14 ms (`106.8 ns/op`, 9.36M/s) | **1.13 ms** (`56.6 ns/op`, 17.68M/s) | RustyBGP 1.89× faster |
-| **Release binary size** | **230 KB** | 631 KB | **BloodyBGP 2.74× smaller** |
-| **Peak RSS** (`/usr/bin/time -l`) | **10.99 MB** | 21.74 MB | **BloodyBGP 1.98× lower** |
+| **Release binary size** | **230 KB** | 631 KB | **BloodyBGP (2.74×)** |
+| **Peak RSS** (`/usr/bin/time -l`) | **10.99 MB** | 21.74 MB | **BloodyBGP (1.98×)** |
 
-- **Decode trade-off.** `bloodybgp` runs a lean single-pass parser over `std.bytes.Reader`, while `rustybgp` allocates an `FnvHashSet` per UPDATE for RFC 7606 duplicate-attribute tracking, sorts/dedups `PathAttributes`, and wraps them in `Arc`.
-- **RIB data structures.** `bloodybgp` keys its RIB as `Map<str, Vec<Path>>` and clones `Path` structs on insert/sort, whereas `rustybgp-table` uses typed prefix keys, `Arc<PathAttributes>`, and an `IdAllocator`.
-- **Overflow checks.** Blood keeps checked integer overflow enabled in `--release` by default; despite that, sequential wire encoding stays within `1.15×` of Rust.
+### Why the results differ
+
+- **Decode speed.** `bloodybgp` runs a single-pass parser over `std.bytes.Reader`. `rustybgp` allocates an `FnvHashSet` per `UPDATE` for RFC 7606 duplicate-attribute checks, sorts and deduplicates `PathAttributes`, and wraps attributes in `Arc`.
+- **RIB speed.** `bloodybgp` uses `Map<str, Vec<Path>>` and clones `Path` structs on insert and sort. `rustybgp-table` uses typed prefix keys, shared `Arc<PathAttributes>`, and an `IdAllocator`.
+- **Overflow checks.** Blood keeps checked integer overflow on in `--release` builds. Even with these checks, sequential `UPDATE` encoding stays within `1.15×` of Rust.
 
 ## Repository
 
-| File | Contents |
+### Source files
+
+| File | Purpose |
 |---|---|
-| [`package.blood`](package.blood) | Package manifest and capability grants |
-| [`packet.blood`](packet.blood) | RFC 4271 wire codec, IPv4/CIDR helpers, and 4-byte ASN support |
-| [`table.blood`](table.blood) | Adj-RIB-In, Loc-RIB, 7-step best-path selection, and split-horizon |
-| [`fsm.blood`](fsm.blood) | RFC 4271 peer Finite State Machine |
-| [`daemon.blood`](daemon.blood) | Shared daemon state, TCP speaker loop, and wire exchange helper |
-| [`api.blood`](api.blood) | HTTP/JSON control API built on `http.App` |
-| [`main.blood`](main.blood) | Daemon entrypoint and environment configuration |
-| [`packet_tests.blood`](packet_tests.blood) | Wire round-trip, stream framing, and decode error tests |
-| [`table_tests.blood`](table_tests.blood) | Best-path tie-breakers, AS-loop filtering, and failover tests |
-| [`fsm_tests.blood`](fsm_tests.blood) | State transition, `OPEN` validation, and timer error tests |
-| [`api_tests.blood`](api_tests.blood) | In-memory HTTP API and two-speaker convergence tests |
+| [`package.blood`](package.blood) | Declares the package entry point and capability grants |
+| [`packet.blood`](packet.blood) | Implements the RFC 4271 wire codec, IPv4/CIDR helpers, and 4-byte ASN support |
+| [`table.blood`](table.blood) | Implements Adj-RIB-In, Loc-RIB, 7-step best-path selection, and split-horizon |
+| [`fsm.blood`](fsm.blood) | Implements the RFC 4271 peer Finite State Machine |
+| [`daemon.blood`](daemon.blood) | Manages shared state, the TCP speaker loop, and the in-memory wire pump |
+| [`api.blood`](api.blood) | Serves the HTTP/JSON [Control API](#control-api) on `http.App` |
+| [`main.blood`](main.blood) | Loads [Configuration](#configuration) and starts both servers |
+
+### Test suites
+
+| File | Coverage |
+|---|---|
+| [`packet_tests.blood`](packet_tests.blood) | Wire round-trips, stream framing, and decode errors |
+| [`table_tests.blood`](table_tests.blood) | All 7 best-path tie-breakers, AS-loop filtering, and failover |
+| [`fsm_tests.blood`](fsm_tests.blood) | State transitions, `OPEN` validation, and hold-timer errors |
+| [`api_tests.blood`](api_tests.blood) | In-memory HTTP API checks and two-speaker wire convergence |
 
 ## Issues and license
 
-Bug reports and ideas are welcome in [issues](https://github.com/VahidTa/bloodybgp/issues).
+Report bugs or suggest features in [issues](https://github.com/VahidTa/bloodybgp/issues).
 
 BloodyBGP is [MIT licensed](LICENSE).
