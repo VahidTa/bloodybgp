@@ -1,0 +1,183 @@
+/// Unit tests for Adj-RIB-In, Loc-RIB, RFC 4271 best-path tie-breaking, and split-horizon.
+namespace bloodbgp
+
+fn mk_path(
+    prefix: Prefix,
+    peer_ip: u32,
+    peer_bgp_id: u32,
+    is_ibgp: bool,
+    origin: Origin,
+    asns: Vec<u32>,
+    med: Option<u32>,
+    local_pref: u32,
+) -> Path {
+    let segs: Vec<AsPathSegment> = if asns.is_empty() {
+        []
+    } else {
+        [AsPathSegment { is_set: false, asns: asns.clone() }]
+    }
+    Path {
+        prefix,
+        peer_ip,
+        peer_bgp_id,
+        is_ibgp,
+        origin,
+        as_path: segs,
+        next_hop: peer_ip,
+        med,
+        local_pref,
+        communities: [],
+        received_at_ms: 0u64,
+    }
+}
+
+test "RFC 4271 best-path selection tie-breakers" {
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    let p1_ip: u32 = parse_ipv4("10.0.0.1")?
+    let p2_ip: u32 = parse_ipv4("10.0.0.2")?
+
+    // 1. Higher LOCAL_PREF wins
+    let a = mk_path(pfx, p1_ip, p1_ip, true, .Incomplete, [65002u32, 65003u32], .None, 200u32)
+    let b = mk_path(pfx, p2_ip, p2_ip, false, .Igp, [65002u32], .None, 100u32)
+    assert compare_paths(a, b) is .Less
+
+    // 2. Shorter AS_PATH wins
+    let c = mk_path(pfx, p2_ip, p2_ip, false, .Incomplete, [65002u32], .None, 100u32)
+    let d = mk_path(pfx, p1_ip, p1_ip, false, .Igp, [65002u32, 65003u32], .None, 100u32)
+    assert compare_paths(c, d) is .Less
+
+    // 3. Lower ORIGIN wins (IGP < EGP < Incomplete)
+    let e = mk_path(pfx, p2_ip, p2_ip, false, .Igp, [65002u32], .None, 100u32)
+    let f = mk_path(pfx, p1_ip, p1_ip, false, .Egp, [65002u32], .None, 100u32)
+    assert compare_paths(e, f) is .Less
+
+    // 4. Lower MED wins when first AS matches
+    let g = mk_path(pfx, p2_ip, p2_ip, false, .Igp, [65002u32], .Some(10u32), 100u32)
+    let h = mk_path(pfx, p1_ip, p1_ip, false, .Igp, [65002u32], .Some(50u32), 100u32)
+    assert compare_paths(g, h) is .Less
+
+    // 4b. MED ignored when first AS differs -> falls through to eBGP / router-id
+    let i = mk_path(pfx, p1_ip, p1_ip, false, .Igp, [65003u32], .Some(999u32), 100u32)
+    let j = mk_path(pfx, p2_ip, p2_ip, false, .Igp, [65002u32], .Some(1u32), 100u32)
+    assert compare_paths(i, j) is .Less
+
+    // 5. eBGP beats iBGP
+    let k = mk_path(pfx, p2_ip, p2_ip, false, .Igp, [65002u32], .None, 100u32)
+    let l = mk_path(pfx, p1_ip, p1_ip, true, .Igp, [65002u32], .None, 100u32)
+    assert compare_paths(k, l) is .Less
+
+    // 6. Lowest router-id wins
+    let m = mk_path(pfx, p2_ip, parse_ipv4("1.1.1.1")?, false, .Igp, [65002u32], .None, 100u32)
+    let n = mk_path(pfx, p1_ip, parse_ipv4("2.2.2.2")?, false, .Igp, [65002u32], .None, 100u32)
+    assert compare_paths(m, n) is .Less
+
+    // 7. Lowest peer IP wins
+    let o = mk_path(pfx, p1_ip, parse_ipv4("1.1.1.1")?, false, .Igp, [65002u32], .None, 100u32)
+    let p = mk_path(pfx, p2_ip, parse_ipv4("1.1.1.1")?, false, .Igp, [65002u32], .None, 100u32)
+    assert compare_paths(o, p) is .Less
+}
+
+test "AS_PATH length counts AS_SET as 1 and detects loops" {
+    let segs: Vec<AsPathSegment> = [
+        AsPathSegment { is_set: false, asns: [65002u32, 65003u32] },
+        AsPathSegment { is_set: true, asns: [65010u32, 65011u32, 65012u32] },
+    ]
+    assert as_path_len(segs) == 3u64
+    assert has_as_loop(segs, 65011u32)
+    assert !has_as_loop(segs, 65001u32)
+    assert format_as_path(segs) == "65002 65003 {65010 65011 65012}"
+}
+
+test "RIB applies updates, filters AS loops, handles withdrawal and failover" {
+    let rib: RibTable = RibTable.new()
+    let pfx: Prefix = parse_prefix("198.51.100.0/24")?
+    let p1: u32 = parse_ipv4("10.0.0.1")?
+    let p2: u32 = parse_ipv4("10.0.0.2")?
+
+    // Loop containing local_as 65001 must be dropped
+    let loop_upd: UpdateMessage = UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32, 65001u32] }]),
+            .NextHop(p1),
+        ],
+        nlri: [pfx],
+    }
+    let d0: UpdateDelta = rib.apply_update(65001u32, p1, p1, false, 100u64, loop_upd)
+    assert d0.advertised.is_empty()
+    assert rib.prefix_count() == 0u64
+
+    // Peer 1 advertises longer path
+    let upd1: UpdateMessage = UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32, 65003u32] }]),
+            .NextHop(p1),
+        ],
+        nlri: [pfx],
+    }
+    let d1: UpdateDelta = rib.apply_update(65001u32, p1, p1, false, 101u64, upd1)
+    assert d1.advertised.len() == 1u64
+    assert rib.path_count() == 1u64
+
+    // Peer 2 advertises shorter path -> takes over Loc-RIB best
+    let upd2: UpdateMessage = UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65004u32] }]),
+            .NextHop(p2),
+        ],
+        nlri: [pfx],
+    }
+    let d2: UpdateDelta = rib.apply_update(65001u32, p2, p2, false, 102u64, upd2)
+    assert d2.advertised.len() == 1u64
+    assert rib.path_count() == 2u64
+    let best = rib.best_path(pfx)
+    assert best is .Some(bp) && bp.peer_ip == p2
+
+    // Peer 2 withdraws -> fails back to Peer 1
+    let w2: UpdateMessage = UpdateMessage { withdrawn: [pfx], attrs: [], nlri: [] }
+    let d3: UpdateDelta = rib.apply_update(65001u32, p2, p2, false, 103u64, w2)
+    assert d3.withdrawn.is_empty()
+    assert d3.advertised.len() == 1u64
+    assert rib.best_path(pfx) is .Some(bp) && bp.peer_ip == p1
+
+    // Peer 1 disconnects -> prefix removed
+    let removed: Vec<Prefix> = rib.withdraw_peer(p1)
+    assert removed.len() == 1u64
+    assert rib.prefix_count() == 0u64
+}
+
+test "split-horizon, eBGP AS prepending, and next-hop rewrite" {
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    let local_ip: u32 = parse_ipv4("1.1.1.1")?
+    let p1: u32 = parse_ipv4("10.0.0.1")?
+    let p2: u32 = parse_ipv4("10.0.0.2")?
+
+    let ibgp_path = mk_path(pfx, p1, p1, true, .Igp, [65002u32], .Some(10u32), 150u32)
+
+    // Never send back to originator
+    assert build_update_for_peer(65001u32, local_ip, p1, false, ibgp_path) is .None
+    // iBGP -> iBGP split-horizon
+    assert build_update_for_peer(65001u32, local_ip, p2, true, ibgp_path) is .None
+
+    // iBGP -> eBGP: prepend local AS and rewrite next-hop to local_ip
+    let .Some(ebgp_upd) = build_update_for_peer(65001u32, local_ip, p2, false, ibgp_path) else {
+        assert false
+        return
+    }
+    assert ebgp_upd.nlri == [pfx]
+    let saw_nh: bool = false
+    let saw_as: bool = false
+    for attr in ebgp_upd.attrs {
+        match attr {
+            .NextHop(ip) => saw_nh = ip == local_ip,
+            .AsPath(segs) => saw_as = segs.len() == 1u64 && segs[0u64].asns == [65001u32, 65002u32],
+            _ => (),
+        }
+    }
+    assert saw_nh && saw_as
+}

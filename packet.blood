@@ -1,0 +1,717 @@
+/// RFC 4271 BGP-4 wire protocol codec, message types, IPv4 prefixes, and 4-byte ASN support (RFC 6793).
+namespace bloodbgp
+
+pub const BGP_HEADER_LEN: u64 = 19u64
+pub const BGP_MAX_MSG_LEN: u64 = 4096u64
+pub const BGP_VERSION: u8 = 4u8
+pub const BGP_DEFAULT_PORT: u16 = 1790u16
+pub const AS_TRANS: u16 = 23456u16
+
+// Message type codes (RFC 4271 §4.1)
+pub const MSG_OPEN: u8 = 1u8
+pub const MSG_UPDATE: u8 = 2u8
+pub const MSG_NOTIFICATION: u8 = 3u8
+pub const MSG_KEEPALIVE: u8 = 4u8
+
+// OPEN optional parameter and capability codes (RFC 5492, RFC 6793)
+pub const OPT_PARAM_CAPABILITY: u8 = 2u8
+pub const CAP_MULTI_PROTOCOL: u8 = 1u8
+pub const CAP_ROUTE_REFRESH: u8 = 2u8
+pub const CAP_FOUR_OCTET_AS: u8 = 65u8
+
+// AS_PATH segment types (RFC 4271 §4.3)
+pub const AS_SET: u8 = 1u8
+pub const AS_SEQUENCE: u8 = 2u8
+
+// Path attribute flags (RFC 4271 §4.3)
+pub const ATTR_FLAG_OPTIONAL: u8 = 0x80u8
+pub const ATTR_FLAG_TRANSITIVE: u8 = 0x40u8
+pub const ATTR_FLAG_PARTIAL: u8 = 0x20u8
+pub const ATTR_FLAG_EXTENDED: u8 = 0x10u8
+
+// Path attribute type codes (RFC 4271 §5.1, RFC 1997)
+pub const ATTR_ORIGIN: u8 = 1u8
+pub const ATTR_AS_PATH: u8 = 2u8
+pub const ATTR_NEXT_HOP: u8 = 3u8
+pub const ATTR_MED: u8 = 4u8
+pub const ATTR_LOCAL_PREF: u8 = 5u8
+pub const ATTR_ATOMIC_AGGREGATE: u8 = 6u8
+pub const ATTR_COMMUNITIES: u8 = 8u8
+
+// NOTIFICATION error codes (RFC 4271 §4.5)
+pub const ERR_HEADER: u8 = 1u8
+pub const ERR_OPEN: u8 = 2u8
+pub const ERR_UPDATE: u8 = 3u8
+pub const ERR_HOLD_TIMER: u8 = 4u8
+pub const ERR_FSM: u8 = 5u8
+pub const ERR_CEASE: u8 = 6u8
+
+// NOTIFICATION OPEN error subcodes
+pub const OPEN_SUB_UNSUPPORTED_VERSION: u8 = 1u8
+pub const OPEN_SUB_BAD_PEER_AS: u8 = 2u8
+pub const OPEN_SUB_BAD_BGP_ID: u8 = 3u8
+pub const OPEN_SUB_UNACCEPTABLE_HOLD_TIME: u8 = 6u8
+
+/// Parse a dotted-quad IPv4 address into host-order `u32`.
+pub fn parse_ipv4(s: str) -> u32 fails { std.Malformed } {
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 4u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let out: u32 = 0u32
+    for i in 0u64..4u64 {
+        let part: str = parts[i].clone()
+        if part.is_empty() {
+            fail std.Malformed { at: i }
+        }
+        let octet: u64 = try {
+            std.num.parse_u64(part)?
+        } catch {
+            std.Malformed { .. } => fail std.Malformed { at: i },
+            std.Overflow => fail std.Malformed { at: i },
+        }
+        if octet > 255u64 {
+            fail std.Malformed { at: i }
+        }
+        let shift: u32 = ((3u64 - i) * 8u64).to_u32()
+        out = out | (octet.to_u32() << shift)
+    }
+    out
+}
+
+/// Format a host-order IPv4 `u32` as dotted-quad text.
+pub fn format_ipv4(ip: u32) -> str {
+    let a: u32 = (ip >> 24u32) & 0xffu32
+    let b: u32 = (ip >> 16u32) & 0xffu32
+    let c: u32 = (ip >> 8u32) & 0xffu32
+    let d: u32 = ip & 0xffu32
+    "$a.$b.$c.$d"
+}
+
+/// Mask host bits of an IPv4 address to the given prefix length (`0..=32`).
+fn mask_ipv4(addr: u32, len: u8) -> u32 {
+    if len == 0u8 {
+        0u32
+    } else if len >= 32u8 {
+        addr
+    } else {
+        let shift: u32 = (32u8 - len).to_u32()
+        (addr >> shift) << shift
+    }
+}
+
+/// Canonical IPv4 CIDR prefix with masked host bits.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Prefix {
+    pub addr: u32,
+    pub len: u8,
+}
+
+pub fn Prefix.new(addr: u32, len: u8) -> Prefix fails { std.Malformed } {
+    if len > 32u8 {
+        fail std.Malformed { at: len.to_u64() }
+    }
+    Prefix { addr: mask_ipv4(addr, len), len }
+}
+
+pub fn parse_prefix(s: str) -> Prefix fails { std.Malformed } {
+    let parts: Vec<str> = s.split("/")
+    if parts.len() != 2u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let ip_s: str = parts[0u64].clone()
+    let len_s: str = parts[1u64].clone()
+    let addr: u32 = parse_ipv4(ip_s)?
+    if len_s.is_empty() {
+        fail std.Malformed { at: ip_s.len() }
+    }
+    let plen: u64 = try {
+        std.num.parse_u64(len_s)?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: ip_s.len() },
+        std.Overflow => fail std.Malformed { at: ip_s.len() },
+    }
+    if plen > 32u64 {
+        fail std.Malformed { at: plen }
+    }
+    Prefix.new(addr, plen.to_u8())?
+}
+
+pub fn Prefix.to_cidr(p: Prefix) -> str {
+    let ip_s: str = format_ipv4(p.addr)
+    "$ip_s/${p.len}"
+}
+
+pub fn format_community(c: u32) -> str {
+    let hi: u32 = (c >> 16u32) & 0xffffu32
+    let lo: u32 = c & 0xffffu32
+    "$hi:$lo"
+}
+
+pub fn parse_community(s: str) -> u32 fails { std.Malformed } {
+    let parts: Vec<str> = s.split(":")
+    if parts.len() != 2u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let hi: u64 = try {
+        std.num.parse_u64(parts[0u64].clone())?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow => fail std.Malformed { at: 0u64 },
+    }
+    let lo: u64 = try {
+        std.num.parse_u64(parts[1u64].clone())?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow => fail std.Malformed { at: 0u64 },
+    }
+    if hi > 65535u64 || lo > 65535u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    (hi.to_u32() << 16u32) | lo.to_u32()
+}
+
+/// BGP ORIGIN attribute values (RFC 4271 §5.1.1).
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    Igp,
+    Egp,
+    Incomplete,
+}
+
+pub fn Origin.rank(o: Origin) -> u8 {
+    match o {
+        .Igp => 0u8,
+        .Egp => 1u8,
+        .Incomplete => 2u8,
+    }
+}
+
+pub fn Origin.to_name(o: Origin) -> str {
+    match o {
+        .Igp => "igp",
+        .Egp => "egp",
+        .Incomplete => "incomplete",
+    }
+}
+
+pub fn parse_origin(s: str) -> Origin fails { std.Malformed } {
+    if s == "igp" || s == "IGP" {
+        .Igp
+    } else if s == "egp" || s == "EGP" {
+        .Egp
+    } else if s == "incomplete" || s == "INCOMPLETE" || s == "?" {
+        .Incomplete
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+/// One segment of an AS_PATH (`AS_SET` when `is_set == true`, otherwise `AS_SEQUENCE`).
+@derive(Eq, Show)
+pub struct AsPathSegment {
+    pub is_set: bool,
+    pub asns: Vec<u32>,
+}
+
+/// BGP optional capability (RFC 5492).
+@derive(Eq, Show)
+pub enum Capability {
+    MultiProtocol { afi: u16, safi: u8 },
+    RouteRefresh,
+    FourOctetAs { asn: u32 },
+    Unknown { code: u8, data: Vec<u8> },
+}
+
+/// BGP OPEN message (RFC 4271 §4.2).
+@derive(Eq, Show)
+pub struct OpenMessage {
+    pub version: u8,
+    pub my_as: u16,
+    pub hold_time: u16,
+    pub bgp_id: u32,
+    pub capabilities: Vec<Capability>,
+}
+
+pub fn OpenMessage.supports_four_byte_as(m: OpenMessage) -> bool {
+    for cap in m.capabilities {
+        if cap is .FourOctetAs { .. } {
+            return true
+        }
+    }
+    false
+}
+
+pub fn OpenMessage.effective_as(m: OpenMessage) -> u32 {
+    for cap in m.capabilities {
+        if cap is .FourOctetAs { asn } {
+            return asn
+        }
+    }
+    m.my_as.to_u32()
+}
+
+/// Build an OPEN message announcing standard BGP-4 capabilities including 4-byte ASN.
+pub fn OpenMessage.new(local_as: u32, hold_time: u16, bgp_id: u32) -> OpenMessage {
+    let my_as: u16 = if local_as > 65535u32 { AS_TRANS } else { local_as.to_u16() }
+    let caps: Vec<Capability> = [
+        .MultiProtocol { afi: 1u16, safi: 1u8 },
+        .RouteRefresh,
+        .FourOctetAs { asn: local_as },
+    ]
+    OpenMessage {
+        version: BGP_VERSION,
+        my_as,
+        hold_time,
+        bgp_id,
+        capabilities: caps,
+    }
+}
+
+/// BGP path attribute (RFC 4271 §5.1).
+@derive(Eq, Show)
+pub enum PathAttr {
+    Origin(Origin),
+    AsPath(Vec<AsPathSegment>),
+    NextHop(u32),
+    Med(u32),
+    LocalPref(u32),
+    AtomicAggregate,
+    Communities(Vec<u32>),
+    Unknown { flags: u8, code: u8, data: Vec<u8> },
+}
+
+/// BGP UPDATE message (RFC 4271 §4.3).
+@derive(Eq, Show)
+pub struct UpdateMessage {
+    pub withdrawn: Vec<Prefix>,
+    pub attrs: Vec<PathAttr>,
+    pub nlri: Vec<Prefix>,
+}
+
+/// BGP NOTIFICATION message (RFC 4271 §4.5).
+@derive(Eq, Show)
+pub struct NotificationMessage {
+    pub code: u8,
+    pub subcode: u8,
+    pub data: Vec<u8>,
+}
+
+/// Top-level BGP-4 message.
+@derive(Eq, Show)
+pub enum BgpMessage {
+    Open(OpenMessage),
+    Update(UpdateMessage),
+    Notification(NotificationMessage),
+    Keepalive,
+}
+
+/// Errors returned by [[decode_message]].
+@derive(Eq, Show)
+pub enum DecodeError {
+    Incomplete,
+    BadMarker,
+    BadLength { len: u16 },
+    UnknownType { msg_type: u8 },
+    BadOpen { subcode: u8 },
+    BadUpdate { subcode: u8 },
+    Truncated,
+}
+
+fn push_prefix(p: Prefix, mut out: std.bytes.Bytes) {
+    out.push_byte(p.len)
+    let nbytes: u64 = ((p.len.to_u64() + 7u64) / 8u64)
+    let masked: u32 = mask_ipv4(p.addr, p.len)
+    for i in 0u64..nbytes {
+        let shift: u32 = ((3u64 - i) * 8u64).to_u32()
+        out.push_byte(((masked >> shift) & 0xffu32).to_u8())
+    }
+}
+
+fn decode_prefix(mut r: std.bytes.Reader) -> Prefix fails { DecodeError } {
+    let .Some(plen) = r.u8() else { fail DecodeError.Truncated }
+    if plen > 32u8 {
+        fail DecodeError.BadUpdate { subcode: 10u8 }
+    }
+    let nbytes: u64 = ((plen.to_u64() + 7u64) / 8u64)
+    let .Some(raw) = r.take(nbytes) else { fail DecodeError.Truncated }
+    let addr: u32 = 0u32
+    for i in 0u64..nbytes {
+        let shift: u32 = ((3u64 - i) * 8u64).to_u32()
+        addr = addr | (raw[i].to_u32() << shift)
+    }
+    Prefix { addr: mask_ipv4(addr, plen), len: plen }
+}
+
+fn push_attr_framed(flags: u8, code: u8, payload: [u8], mut out: std.bytes.Bytes) {
+    if payload.len() > 255u64 {
+        out.push_byte(flags | ATTR_FLAG_EXTENDED)
+        out.push_byte(code)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push_byte(flags & (0xffu8 ^ ATTR_FLAG_EXTENDED))
+        out.push_byte(code)
+        out.push_byte(payload.len().to_u8())
+    }
+    out.push_bytes(payload)
+}
+
+fn encode_attr(attr: PathAttr, four_byte_as: bool, mut out: std.bytes.Bytes) {
+    match attr {
+        .Origin(o) => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+            p.push_byte(o.rank())
+            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_ORIGIN, p.view_of(), mut out)
+        },
+        .AsPath(segs) => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            for seg in segs {
+                let seg_type: u8 = if seg.is_set { AS_SET } else { AS_SEQUENCE }
+                let count: u64 = seg.asns.len()
+                if count > 255u64 {
+                    continue
+                }
+                p.push_byte(seg_type)
+                p.push_byte(count.to_u8())
+                for asn in seg.asns {
+                    if four_byte_as {
+                        p.push_u32_be(asn)
+                    } else {
+                        let wire_as: u16 = if asn > 65535u32 { AS_TRANS } else { asn.to_u16() }
+                        p.push_u16_be(wire_as)
+                    }
+                }
+            }
+            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_AS_PATH, p.view_of(), mut out)
+        },
+        .NextHop(ip) => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            p.push_u32_be(ip)
+            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_NEXT_HOP, p.view_of(), mut out)
+        },
+        .Med(med) => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            p.push_u32_be(med)
+            push_attr_framed(ATTR_FLAG_OPTIONAL, ATTR_MED, p.view_of(), mut out)
+        },
+        .LocalPref(pref) => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            p.push_u32_be(pref)
+            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_LOCAL_PREF, p.view_of(), mut out)
+        },
+        .AtomicAggregate => {
+            let empty: [u8; 0] = b""
+            push_attr_framed(ATTR_FLAG_TRANSITIVE, ATTR_ATOMIC_AGGREGATE, empty, mut out)
+        },
+        .Communities(comms) => {
+            let p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(comms.len() * 4u64)
+            for c in comms {
+                p.push_u32_be(c)
+            }
+            push_attr_framed(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_COMMUNITIES, p.view_of(), mut out)
+        },
+        .Unknown { flags, code, data } => {
+            push_attr_framed(flags, code, data.view_of(), mut out)
+        },
+    }
+}
+
+fn encode_capability(cap: Capability, mut out: std.bytes.Bytes) {
+    match cap {
+        .MultiProtocol { afi, safi } => {
+            out.push_byte(CAP_MULTI_PROTOCOL)
+            out.push_byte(4u8)
+            out.push_u16_be(afi)
+            out.push_byte(0u8)
+            out.push_byte(safi)
+        },
+        .RouteRefresh => {
+            out.push_byte(CAP_ROUTE_REFRESH)
+            out.push_byte(0u8)
+        },
+        .FourOctetAs { asn } => {
+            out.push_byte(CAP_FOUR_OCTET_AS)
+            out.push_byte(4u8)
+            out.push_u32_be(asn)
+        },
+        .Unknown { code, data } => {
+            out.push_byte(code)
+            out.push_byte(data.len().to_u8())
+            out.push_bytes(data.view_of())
+        },
+    }
+}
+
+/// Encode a [[BgpMessage]] onto `out` as RFC 4271 wire bytes.
+pub fn encode_message(msg: BgpMessage, four_byte_as: bool, mut out: std.bytes.Bytes) {
+    let start: u64 = out.len()
+    // 16-byte 0xFF marker
+    for _ in 0u64..16u64 {
+        out.push_byte(0xffu8)
+    }
+    // Placeholder length (2 bytes)
+    out.push_u16_be(0u16)
+    match msg {
+        .Open(open) => {
+            out.push_byte(MSG_OPEN)
+            out.push_byte(open.version)
+            out.push_u16_be(open.my_as)
+            out.push_u16_be(open.hold_time)
+            out.push_u32_be(open.bgp_id)
+            if open.capabilities.is_empty() {
+                out.push_byte(0u8)
+            } else {
+                let caps_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                for cap in open.capabilities {
+                    encode_capability(cap, mut caps_buf)
+                }
+                let opt_len: u64 = 2u64 + caps_buf.len()
+                out.push_byte(opt_len.to_u8())
+                out.push_byte(OPT_PARAM_CAPABILITY)
+                out.push_byte(caps_buf.len().to_u8())
+                out.push_bytes(caps_buf.view_of())
+            }
+        },
+        .Update(upd) => {
+            out.push_byte(MSG_UPDATE)
+            let wlen_at: u64 = out.len()
+            out.push_u16_be(0u16)
+            for p in upd.withdrawn {
+                push_prefix(p, mut out)
+            }
+            let wlen: u64 = out.len() - (wlen_at + 2u64)
+            out.put_u16_be(wlen_at, wlen.to_u16())
+
+            let alen_at: u64 = out.len()
+            out.push_u16_be(0u16)
+            for attr in upd.attrs {
+                encode_attr(attr, four_byte_as, mut out)
+            }
+            let alen: u64 = out.len() - (alen_at + 2u64)
+            out.put_u16_be(alen_at, alen.to_u16())
+
+            for p in upd.nlri {
+                push_prefix(p, mut out)
+            }
+        },
+        .Notification(notif) => {
+            out.push_byte(MSG_NOTIFICATION)
+            out.push_byte(notif.code)
+            out.push_byte(notif.subcode)
+            out.push_bytes(notif.data.view_of())
+        },
+        .Keepalive => {
+            out.push_byte(MSG_KEEPALIVE)
+        },
+    }
+    let total_len: u64 = out.len() - start
+    out.put_u16_be(start + 16u64, total_len.to_u16())
+}
+
+fn decode_open(body: [u8]) -> OpenMessage fails { DecodeError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(body)
+    let .Some(version) = r.u8() else { fail DecodeError.Truncated }
+    let .Some(my_as) = r.u16_be() else { fail DecodeError.Truncated }
+    let .Some(hold_time) = r.u16_be() else { fail DecodeError.Truncated }
+    let .Some(bgp_id) = r.u32_be() else { fail DecodeError.Truncated }
+    let .Some(opt_len) = r.u8() else { fail DecodeError.Truncated }
+    if r.remaining() != opt_len.to_u64() {
+        fail DecodeError.BadOpen { subcode: 0u8 }
+    }
+    let .Some(opt_bytes) = r.take(opt_len.to_u64()) else { fail DecodeError.Truncated }
+    let caps: Vec<Capability> = []
+    let opr: std.bytes.Reader = std.bytes.Reader.new(opt_bytes)
+    while opr.remaining() > 0u64 {
+        let .Some(param_type) = opr.u8() else { fail DecodeError.Truncated }
+        let .Some(param_len) = opr.u8() else { fail DecodeError.Truncated }
+        let .Some(param_val) = opr.take(param_len.to_u64()) else { fail DecodeError.Truncated }
+        if param_type == OPT_PARAM_CAPABILITY {
+            let cr: std.bytes.Reader = std.bytes.Reader.new(param_val)
+            while cr.remaining() > 0u64 {
+                let .Some(code) = cr.u8() else { fail DecodeError.Truncated }
+                let .Some(clen) = cr.u8() else { fail DecodeError.Truncated }
+                let .Some(cval) = cr.take(clen.to_u64()) else { fail DecodeError.Truncated }
+                if code == CAP_MULTI_PROTOCOL && cval.len() == 4u64 {
+                    let mr: std.bytes.Reader = std.bytes.Reader.new(cval)
+                    let afi: u16 = mr.u16_be() ?? 0u16
+                    let _ = mr.u8()
+                    let safi: u8 = mr.u8() ?? 0u8
+                    caps.push(.MultiProtocol { afi, safi })
+                } else if code == CAP_ROUTE_REFRESH && cval.len() == 0u64 {
+                    caps.push(.RouteRefresh)
+                } else if code == CAP_FOUR_OCTET_AS && cval.len() == 4u64 {
+                    let ar: std.bytes.Reader = std.bytes.Reader.new(cval)
+                    let asn: u32 = ar.u32_be() ?? 0u32
+                    caps.push(.FourOctetAs { asn })
+                } else {
+                    caps.push(.Unknown { code, data: cval.to_vec() })
+                }
+            }
+        }
+    }
+    OpenMessage { version, my_as, hold_time, bgp_id, capabilities: caps }
+}
+
+fn decode_as_path(val: [u8], four_byte_as: bool) -> Vec<AsPathSegment> fails { DecodeError } {
+    let segs: Vec<AsPathSegment> = []
+    let r: std.bytes.Reader = std.bytes.Reader.new(val)
+    let width: u64 = if four_byte_as { 4u64 } else { 2u64 }
+    while r.remaining() > 0u64 {
+        let .Some(seg_type) = r.u8() else { fail DecodeError.BadUpdate { subcode: 11u8 } }
+        let .Some(count) = r.u8() else { fail DecodeError.BadUpdate { subcode: 11u8 } }
+        if seg_type != AS_SET && seg_type != AS_SEQUENCE {
+            fail DecodeError.BadUpdate { subcode: 11u8 }
+        }
+        let asns: Vec<u32> = Vec.with_capacity<u32>(count.to_u64())
+        for _ in 0u64..count.to_u64() {
+            if width == 4u64 {
+                let .Some(a) = r.u32_be() else { fail DecodeError.BadUpdate { subcode: 11u8 } }
+                asns.push(a)
+            } else {
+                let .Some(a) = r.u16_be() else { fail DecodeError.BadUpdate { subcode: 11u8 } }
+                asns.push(a.to_u32())
+            }
+        }
+        segs.push(AsPathSegment { is_set: seg_type == AS_SET, asns })
+    }
+    segs
+}
+
+fn decode_update(body: [u8], four_byte_as: bool) -> UpdateMessage fails { DecodeError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(body)
+    let .Some(wlen) = r.u16_be() else { fail DecodeError.Truncated }
+    let .Some(wbytes) = r.take(wlen.to_u64()) else { fail DecodeError.Truncated }
+    let withdrawn: Vec<Prefix> = []
+    let wr: std.bytes.Reader = std.bytes.Reader.new(wbytes)
+    while wr.remaining() > 0u64 {
+        withdrawn.push(decode_prefix(mut wr)?)
+    }
+
+    let .Some(alen) = r.u16_be() else { fail DecodeError.Truncated }
+    let .Some(abytes) = r.take(alen.to_u64()) else { fail DecodeError.Truncated }
+    let attrs: Vec<PathAttr> = []
+    let ar: std.bytes.Reader = std.bytes.Reader.new(abytes)
+    while ar.remaining() > 0u64 {
+        let .Some(flags) = ar.u8() else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+        let .Some(code) = ar.u8() else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+        let attr_len: u64 = if (flags & ATTR_FLAG_EXTENDED) != 0u8 {
+            let .Some(n) = ar.u16_be() else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+            n.to_u64()
+        } else {
+            let .Some(n) = ar.u8() else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+            n.to_u64()
+        }
+        let .Some(val) = ar.take(attr_len) else { fail DecodeError.BadUpdate { subcode: 4u8 } }
+        if code == ATTR_ORIGIN {
+            if val.len() != 1u64 {
+                fail DecodeError.BadUpdate { subcode: 5u8 }
+            }
+            let o: Origin = match val[0u64] {
+                0u8 => .Igp,
+                1u8 => .Egp,
+                2u8 => .Incomplete,
+                _ => fail DecodeError.BadUpdate { subcode: 6u8 },
+            }
+            attrs.push(.Origin(o))
+        } else if code == ATTR_AS_PATH {
+            let segs: Vec<AsPathSegment> = decode_as_path(val, four_byte_as)?
+            attrs.push(.AsPath(move segs))
+        } else if code == ATTR_NEXT_HOP {
+            if val.len() != 4u64 {
+                fail DecodeError.BadUpdate { subcode: 5u8 }
+            }
+            let nr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let ip: u32 = nr.u32_be() ?? 0u32
+            attrs.push(.NextHop(ip))
+        } else if code == ATTR_MED {
+            if val.len() != 4u64 {
+                fail DecodeError.BadUpdate { subcode: 5u8 }
+            }
+            let mr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let med: u32 = mr.u32_be() ?? 0u32
+            attrs.push(.Med(med))
+        } else if code == ATTR_LOCAL_PREF {
+            if val.len() != 4u64 {
+                fail DecodeError.BadUpdate { subcode: 5u8 }
+            }
+            let lr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let pref: u32 = lr.u32_be() ?? 0u32
+            attrs.push(.LocalPref(pref))
+        } else if code == ATTR_ATOMIC_AGGREGATE {
+            if val.len() != 0u64 {
+                fail DecodeError.BadUpdate { subcode: 5u8 }
+            }
+            attrs.push(.AtomicAggregate)
+        } else if code == ATTR_COMMUNITIES {
+            if (val.len() % 4u64) != 0u64 {
+                fail DecodeError.BadUpdate { subcode: 5u8 }
+            }
+            let cr: std.bytes.Reader = std.bytes.Reader.new(val)
+            let comms: Vec<u32> = Vec.with_capacity<u32>(val.len() / 4u64)
+            while cr.remaining() > 0u64 {
+                let c: u32 = cr.u32_be() ?? 0u32
+                comms.push(c)
+            }
+            attrs.push(.Communities(move comms))
+        } else {
+            attrs.push(.Unknown { flags, code, data: val.to_vec() })
+        }
+    }
+
+    let nlri: Vec<Prefix> = []
+    while r.remaining() > 0u64 {
+        nlri.push(decode_prefix(mut r)?)
+    }
+    UpdateMessage { withdrawn, attrs, nlri }
+}
+
+fn decode_notification(body: [u8]) -> NotificationMessage fails { DecodeError } {
+    if body.len() < 2u64 {
+        fail DecodeError.Truncated
+    }
+    let code: u8 = body[0u64]
+    let subcode: u8 = body[1u64]
+    let data: Vec<u8> = if body.len() > 2u64 {
+        body[2u64..body.len()].to_vec()
+    } else {
+        []
+    }
+    NotificationMessage { code, subcode, data }
+}
+
+/// Decode one BGP-4 message from the front of `buf`.
+/// Returns `(message, bytes_consumed)`, or fails with `DecodeError.Incomplete` if more bytes are needed.
+pub fn decode_message(buf: [u8], four_byte_as: bool) -> (BgpMessage, u64) fails { DecodeError } {
+    if buf.len() < BGP_HEADER_LEN {
+        fail DecodeError.Incomplete
+    }
+    for i in 0u64..16u64 {
+        if buf[i] != 0xffu8 {
+            fail DecodeError.BadMarker
+        }
+    }
+    let hr: std.bytes.Reader = std.bytes.Reader.new(buf[16u64..19u64])
+    let len_u16: u16 = hr.u16_be() ?? 0u16
+    let msg_type: u8 = hr.u8() ?? 0u8
+    let msg_len: u64 = len_u16.to_u64()
+    if msg_len < BGP_HEADER_LEN || msg_len > BGP_MAX_MSG_LEN {
+        fail DecodeError.BadLength { len: len_u16 }
+    }
+    if buf.len() < msg_len {
+        fail DecodeError.Incomplete
+    }
+    let body: [u8] = buf[BGP_HEADER_LEN..msg_len]
+    let msg: BgpMessage = match msg_type {
+        1u8 => .Open(decode_open(body)?),
+        2u8 => .Update(decode_update(body, four_byte_as)?),
+        3u8 => .Notification(decode_notification(body)?),
+        4u8 => {
+            if body.len() != 0u64 {
+                fail DecodeError.BadLength { len: len_u16 }
+            }
+            .Keepalive
+        },
+        _ => fail DecodeError.UnknownType { msg_type },
+    }
+    (msg, msg_len)
+}

@@ -1,0 +1,89 @@
+/// Unit tests for the RFC 4271 BGP-4 Finite State Machine.
+namespace bloodbgp
+
+test "FSM transitions Idle -> Connect -> OpenSent -> OpenConfirm -> Established" {
+    let local_id: u32 = parse_ipv4("1.1.1.1")?
+    let remote_id: u32 = parse_ipv4("2.2.2.2")?
+    let fsm: PeerFsm = PeerFsm.new(65001u32, local_id, 65002u32, 90u16)
+    assert fsm.state == .Idle
+
+    let _ = fsm.step(.ManualStart, 0u64)
+    assert fsm.state == .Connect
+
+    let a1: Vec<FsmAction> = fsm.step(.TcpConnected, 10u64)
+    assert fsm.state == .OpenSent
+    assert a1.len() == 1u64
+    assert a1[0u64] is .Send(.Open(_))
+
+    let remote_open: OpenMessage = OpenMessage.new(65002u32, 60u16, remote_id)
+    let a2: Vec<FsmAction> = fsm.step(.RecvOpen(remote_open), 20u64)
+    assert fsm.state == .OpenConfirm
+    assert fsm.negotiated_hold_time == 60u16
+    assert fsm.keepalive_interval == 20u16
+    assert fsm.four_byte_as
+    assert a2[0u64] is .Send(.Keepalive)
+
+    let a3: Vec<FsmAction> = fsm.step(.RecvKeepalive, 30u64)
+    assert fsm.state == .Established
+    assert a3[0u64] is .SessionEstablished { negotiated_hold: 60u16, remote_bgp_id: _, four_byte_as: true }
+
+    // UPDATE in Established emits ProcessUpdate
+    let upd: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [], nlri: [] }
+    let a4: Vec<FsmAction> = fsm.step(.RecvUpdate(upd), 40u64)
+    assert a4[0u64] is .ProcessUpdate(_)
+
+    // Keepalive timer emits Keepalive
+    let a5: Vec<FsmAction> = fsm.step(.KeepaliveTimerExpired, 50u64)
+    assert a5[0u64] is .Send(.Keepalive)
+}
+
+test "FSM rejects bad OPEN messages with NOTIFICATION and resets to Idle" {
+    let local_id: u32 = parse_ipv4("1.1.1.1")?
+    let remote_id: u32 = parse_ipv4("2.2.2.2")?
+
+    // Wrong peer AS
+    let f1: PeerFsm = PeerFsm.new(65001u32, local_id, 65002u32, 90u16)
+    let _ = f1.step(.TcpConnected, 0u64)
+    let bad_as: Vec<FsmAction> = f1.step(.RecvOpen(OpenMessage.new(65099u32, 90u16, remote_id)), 1u64)
+    assert f1.state == .Idle
+    assert bad_as[0u64] is .Send(.Notification(n)) && n.code == ERR_OPEN && n.subcode == OPEN_SUB_BAD_PEER_AS
+
+    // Invalid hold time (1 or 2)
+    let f2: PeerFsm = PeerFsm.new(65001u32, local_id, 65002u32, 90u16)
+    let _ = f2.step(.TcpConnected, 0u64)
+    let bad_hold: Vec<FsmAction> = f2.step(.RecvOpen(OpenMessage.new(65002u32, 2u16, remote_id)), 1u64)
+    assert f2.state == .Idle
+    assert bad_hold[0u64] is .Send(.Notification(n)) && n.code == ERR_OPEN && n.subcode == OPEN_SUB_UNACCEPTABLE_HOLD_TIME
+
+    // Router ID collision
+    let f3: PeerFsm = PeerFsm.new(65001u32, local_id, 65002u32, 90u16)
+    let _ = f3.step(.TcpConnected, 0u64)
+    let bad_id: Vec<FsmAction> = f3.step(.RecvOpen(OpenMessage.new(65002u32, 90u16, local_id)), 1u64)
+    assert f3.state == .Idle
+    assert bad_id[0u64] is .Send(.Notification(n)) && n.code == ERR_OPEN && n.subcode == OPEN_SUB_BAD_BGP_ID
+
+    // Unsupported version
+    let f4: PeerFsm = PeerFsm.new(65001u32, local_id, 65002u32, 90u16)
+    let _ = f4.step(.TcpConnected, 0u64)
+    let bad_ver: OpenMessage = OpenMessage { version: 3u8, my_as: 65002u16, hold_time: 90u16, bgp_id: remote_id, capabilities: [] }
+    let bad_v_act: Vec<FsmAction> = f4.step(.RecvOpen(bad_ver), 1u64)
+    assert f4.state == .Idle
+    assert bad_v_act[0u64] is .Send(.Notification(n)) && n.code == ERR_OPEN && n.subcode == OPEN_SUB_UNSUPPORTED_VERSION
+}
+
+test "FSM handles hold timer expiry and unexpected UPDATE" {
+    let local_id: u32 = parse_ipv4("1.1.1.1")?
+    let f: PeerFsm = PeerFsm.new(65001u32, local_id, 65002u32, 90u16)
+    let _ = f.step(.TcpConnected, 0u64)
+
+    // Unexpected UPDATE in OpenSent -> ERR_FSM
+    let bad_upd: Vec<FsmAction> = f.step(.RecvUpdate(UpdateMessage { withdrawn: [], attrs: [], nlri: [] }), 1u64)
+    assert f.state == .Idle
+    assert bad_upd[0u64] is .Send(.Notification(n)) && n.code == ERR_FSM
+
+    // Hold timer expiry in OpenSent -> ERR_HOLD_TIMER
+    let _ = f.step(.TcpConnected, 2u64)
+    let ht: Vec<FsmAction> = f.step(.HoldTimerExpired, 3u64)
+    assert f.state == .Idle
+    assert ht[0u64] is .Send(.Notification(n)) && n.code == ERR_HOLD_TIMER
+}

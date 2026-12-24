@@ -1,0 +1,461 @@
+/// Adj-RIB-In, Loc-RIB, RFC 4271 §9.1.2.2 best-path selection, and Adj-RIB-Out update builder.
+namespace bloodbgp
+
+pub const DEFAULT_LOCAL_PREF: u32 = 100u32
+
+/// A single received or locally injected BGP-4 path entry.
+@derive(Eq, Show)
+pub struct Path {
+    pub prefix: Prefix,
+    pub peer_ip: u32,
+    pub peer_bgp_id: u32,
+    pub is_ibgp: bool,
+    pub origin: Origin,
+    pub as_path: Vec<AsPathSegment>,
+    pub next_hop: u32,
+    pub med: Option<u32>,
+    pub local_pref: u32,
+    pub communities: Vec<u32>,
+    pub received_at_ms: u64,
+}
+
+/// Result of applying an UPDATE message to a [[RibTable]].
+@derive(Eq, Show)
+pub struct UpdateDelta {
+    pub advertised: Vec<Path>,
+    pub withdrawn: Vec<Prefix>,
+}
+
+/// Compute AS_PATH length per RFC 4271 §9.1.2.2(a): `AS_SET` counts as 1, `AS_SEQUENCE` counts its elements.
+pub fn as_path_len(segs: Vec<AsPathSegment>) -> u64 {
+    let total: u64 = 0u64
+    for seg in segs {
+        if seg.is_set {
+            if !seg.asns.is_empty() {
+                total += 1u64
+            }
+        } else {
+            total += seg.asns.len()
+        }
+    }
+    total
+}
+
+/// Return true if `local_as` already appears anywhere in `segs` (AS-path loop prevention).
+pub fn has_as_loop(segs: Vec<AsPathSegment>, local_as: u32) -> bool {
+    for seg in segs {
+        for asn in seg.asns {
+            if asn == local_as {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return the neighboring (leftmost) AS from the first `AS_SEQUENCE`, if present.
+pub fn first_as(segs: Vec<AsPathSegment>) -> Option<u32> {
+    if segs.is_empty() {
+        return .None
+    }
+    let first = segs[0u64]
+    if first.is_set || first.asns.is_empty() {
+        return .None
+    }
+    .Some(first.asns[0u64])
+}
+
+/// Format an AS_PATH as space-separated text (e.g. `"65002 65003"` or `"{65010 65011}"`).
+pub fn format_as_path(segs: Vec<AsPathSegment>) -> str {
+    let out: str = ""
+    for i in 0u64..segs.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        let seg = segs[i]
+        if seg.is_set {
+            out.push("{")
+        }
+        for j in 0u64..seg.asns.len() {
+            if j > 0u64 {
+                out.push(" ")
+            }
+            std.text.push_u64(mut out, seg.asns[j].to_u64())
+        }
+        if seg.is_set {
+            out.push("}")
+        }
+    }
+    out
+}
+
+/// Prepend `local_as` to an AS_PATH for eBGP advertisement (RFC 4271 §5.1.2).
+pub fn prepend_as_path(segs: Vec<AsPathSegment>, local_as: u32) -> Vec<AsPathSegment> {
+    let out: Vec<AsPathSegment> = []
+    if !segs.is_empty() && !segs[0u64].is_set && segs[0u64].asns.len() < 255u64 {
+        let new_asns: Vec<u32> = Vec.with_capacity<u32>(segs[0u64].asns.len() + 1u64)
+        new_asns.push(local_as)
+        for a in segs[0u64].asns {
+            new_asns.push(a)
+        }
+        out.push(AsPathSegment { is_set: false, asns: new_asns })
+        for i in 1u64..segs.len() {
+            out.push(segs[i].clone())
+        }
+    } else {
+        out.push(AsPathSegment { is_set: false, asns: [local_as] })
+        for seg in segs {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+/// Compare two paths for the same prefix according to RFC 4271 §9.1.2.2.
+/// Returns `std.Ordering.Less` when `a` is strictly preferred over `b`.
+pub fn compare_paths(a: Path, b: Path) -> std.Ordering {
+    // 1. Highest LOCAL_PREF wins
+    if a.local_pref != b.local_pref {
+        return if a.local_pref > b.local_pref { .Less } else { .Greater }
+    }
+    // 2. Shortest AS_PATH wins
+    let len_a: u64 = as_path_len(a.as_path)
+    let len_b: u64 = as_path_len(b.as_path)
+    if len_a != len_b {
+        return if len_a < len_b { .Less } else { .Greater }
+    }
+    // 3. Lowest ORIGIN wins (IGP < EGP < INCOMPLETE)
+    let orig_a: u8 = a.origin.rank()
+    let orig_b: u8 = b.origin.rank()
+    if orig_a != orig_b {
+        return if orig_a < orig_b { .Less } else { .Greater }
+    }
+    // 4. Lowest MED wins when both come from the same neighboring AS
+    let fa: Option<u32> = first_as(a.as_path)
+    let fb: Option<u32> = first_as(b.as_path)
+    if fa == fb {
+        let med_a: u32 = a.med ?? 0u32
+        let med_b: u32 = b.med ?? 0u32
+        if med_a != med_b {
+            return if med_a < med_b { .Less } else { .Greater }
+        }
+    }
+    // 5. eBGP preferred over iBGP
+    if a.is_ibgp != b.is_ibgp {
+        return if !a.is_ibgp { .Less } else { .Greater }
+    }
+    // 6. Lowest peer BGP Identifier (router-id) wins
+    if a.peer_bgp_id != b.peer_bgp_id {
+        return if a.peer_bgp_id < b.peer_bgp_id { .Less } else { .Greater }
+    }
+    // 7. Lowest peer IP address wins
+    if a.peer_ip != b.peer_ip {
+        return if a.peer_ip < b.peer_ip { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+fn sort_paths(mut paths: Vec<Path>) {
+    let n: u64 = paths.len()
+    if n <= 1u64 {
+        return
+    }
+    // Insertion sort keeps implementation simple and deterministic for small per-prefix Adj-RIB-In lists.
+    for i in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 {
+            if compare_paths(paths[j], paths[j - 1u64]) is .Less {
+                let tmp: Path = paths[j].clone()
+                let prev: Path = paths[j - 1u64].clone()
+                paths[j] = move prev
+                paths[j - 1u64] = move tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// BGP-4 routing table storing Adj-RIB-In candidates per prefix sorted best-first (index 0 = Loc-RIB best).
+pub struct RibTable {
+    entries: Map<str, Vec<Path>>,
+}
+
+pub fn RibTable.new() -> RibTable {
+    RibTable { entries: Map.new() }
+}
+
+pub fn RibTable.prefix_count(t: RibTable) -> u64 {
+    t.entries.len()
+}
+
+pub fn RibTable.path_count(t: RibTable) -> u64 {
+    let total: u64 = 0u64
+    t.entries.for_each { _k, paths =>
+        total += paths.len()
+    }
+    total
+}
+
+/// Insert or replace a path from `path.peer_ip` for `path.prefix`, then re-run best-path selection.
+/// Returns `true` if the Loc-RIB best path changed.
+pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
+    let key: str = path.prefix.to_cidr()
+    let prev_best: Option<Path> = match t.entries.get_view(key) {
+        .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
+        _ => .None,
+    }
+    let next_list: Vec<Path> = []
+    match t.entries.get_view(key) {
+        .Some(ps) => {
+            for p in ps.view_of() {
+                if p.peer_ip != path.peer_ip {
+                    next_list.push(p.clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    next_list.push(move path)
+    sort_paths(mut next_list)
+    let new_best: Path = next_list[0u64].clone()
+    t.entries.insert(move key, move next_list)
+    match prev_best {
+        .Some(pb) => pb != new_best,
+        .None => true,
+    }
+}
+
+/// Withdraw `prefix` learned from `peer_ip`.
+/// Returns `true` if a matching path was removed.
+pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -> bool {
+    let key: str = prefix.to_cidr()
+    let found: bool = false
+    let remaining: Vec<Path> = []
+    match t.entries.get_view(key) {
+        .Some(ps) => {
+            for p in ps.view_of() {
+                if p.peer_ip == peer_ip {
+                    found = true
+                } else {
+                    remaining.push(p.clone())
+                }
+            }
+        },
+        .None => return false,
+    }
+    if !found {
+        return false
+    }
+    if remaining.is_empty() {
+        let _ = t.entries.remove(key)
+    } else {
+        sort_paths(mut remaining)
+        t.entries.insert(move key, move remaining)
+    }
+    true
+}
+
+/// Withdraw all paths learned from `peer_ip` (e.g. when a session drops).
+/// Returns the list of withdrawn prefixes that no longer have a best path.
+pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
+    let keys: Vec<str> = []
+    t.entries.for_each { k, _v => keys.push(k.clone()) }
+    let removed_prefixes: Vec<Prefix> = []
+    for key in keys {
+        let had_peer: bool = false
+        let sample_prefix: Option<Prefix> = .None
+        let remaining: Vec<Path> = []
+        match t.entries.get_view(key) {
+            .Some(ps) => {
+                for p in ps.view_of() {
+                    if p.peer_ip == peer_ip {
+                        had_peer = true
+                        sample_prefix = .Some(p.prefix)
+                    } else {
+                        remaining.push(p.clone())
+                    }
+                }
+            },
+            .None => (),
+        }
+        if had_peer {
+            if remaining.is_empty() {
+                let _ = t.entries.remove(key)
+                if sample_prefix is .Some(pfx) {
+                    removed_prefixes.push(pfx)
+                }
+            } else {
+                sort_paths(mut remaining)
+                t.entries.insert(key.clone(), move remaining)
+            }
+        }
+    }
+    removed_prefixes
+}
+
+/// Return the current best (Loc-RIB) path for `prefix`.
+pub fn RibTable.best_path(t: RibTable, prefix: Prefix) -> Option<Path> {
+    let key: str = prefix.to_cidr()
+    match t.entries.get_view(key) {
+        .Some(ps) if !ps.is_empty() => .Some(ps[0u64].clone()),
+        _ => .None,
+    }
+}
+
+/// Return all Loc-RIB best paths (one per prefix).
+pub fn RibTable.loc_rib(t: RibTable) -> Vec<Path> {
+    let out: Vec<Path> = []
+    t.entries.for_each { _k, ps =>
+        if !ps.is_empty() {
+            out.push(ps[0u64].clone())
+        }
+    }
+    out
+}
+
+/// Return every path across all Adj-RIB-In entries.
+pub fn RibTable.all_paths(t: RibTable) -> Vec<Path> {
+    let out: Vec<Path> = []
+    t.entries.for_each { _k, ps =>
+        for p in ps {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Apply an incoming UPDATE message from a peer and return the Loc-RIB delta.
+pub fn RibTable.apply_update(
+    mut t: RibTable,
+    local_as: u32,
+    peer_ip: u32,
+    peer_bgp_id: u32,
+    is_ibgp: bool,
+    now_ms: u64,
+    upd: UpdateMessage,
+) -> UpdateDelta {
+    let advertised: Vec<Path> = []
+    let withdrawn: Vec<Prefix> = []
+
+    for pfx in upd.withdrawn {
+        let prev: Option<Path> = t.best_path(pfx)
+        if t.withdraw_prefix(pfx, peer_ip) {
+            let next: Option<Path> = t.best_path(pfx)
+            match next {
+                .Some(np) => {
+                    let changed: bool = match prev {
+                        .Some(pp) => pp != np,
+                        .None => true,
+                    }
+                    if changed {
+                        advertised.push(move np)
+                    }
+                },
+                .None => withdrawn.push(pfx),
+            }
+        }
+    }
+
+    if upd.nlri.is_empty() {
+        return UpdateDelta { advertised, withdrawn }
+    }
+
+    // Extract path attributes
+    let origin: Origin = .Incomplete
+    let as_path: Vec<AsPathSegment> = []
+    let next_hop: u32 = peer_ip
+    let med: Option<u32> = .None
+    let local_pref: u32 = DEFAULT_LOCAL_PREF
+    let communities: Vec<u32> = []
+
+    for attr in upd.attrs {
+        match attr {
+            .Origin(o) => origin = o,
+            .AsPath(segs) => as_path = segs.clone(),
+            .NextHop(ip) => next_hop = ip,
+            .Med(m) => med = .Some(m),
+            .LocalPref(lp) => {
+                if is_ibgp {
+                    local_pref = lp
+                }
+            },
+            .AtomicAggregate => (),
+            .Communities(cs) => communities = cs.clone(),
+            .Unknown { .. } => (),
+        }
+    }
+
+    // AS-path loop detection: drop advertisements containing our own AS
+    if has_as_loop(as_path, local_as) {
+        return UpdateDelta { advertised, withdrawn }
+    }
+
+    for pfx in upd.nlri {
+        let p: Path = Path {
+            prefix: pfx,
+            peer_ip,
+            peer_bgp_id,
+            is_ibgp,
+            origin,
+            as_path: as_path.clone(),
+            next_hop,
+            med,
+            local_pref,
+            communities: communities.clone(),
+            received_at_ms: now_ms,
+        }
+        if t.insert_path(p.clone()) {
+            if t.best_path(pfx) is .Some(best) {
+                advertised.push(move best)
+            }
+        }
+    }
+
+    UpdateDelta { advertised, withdrawn }
+}
+
+/// Build an outbound UPDATE message for advertising `path` to a peer, applying split-horizon rules.
+/// Returns `None` if the route must not be advertised back to `peer_ip`.
+pub fn build_update_for_peer(
+    local_as: u32,
+    local_ip: u32,
+    peer_ip: u32,
+    peer_is_ibgp: bool,
+    path: Path,
+) -> Option<UpdateMessage> {
+    // Never advertise a path back to the peer that sent it
+    if path.peer_ip == peer_ip {
+        return .None
+    }
+    // iBGP split-horizon: do not re-advertise iBGP-learned routes to another iBGP peer
+    if path.is_ibgp && peer_is_ibgp {
+        return .None
+    }
+    let out_as_path: Vec<AsPathSegment> = if peer_is_ibgp {
+        path.as_path.clone()
+    } else {
+        prepend_as_path(path.as_path, local_as)
+    }
+    let out_next_hop: u32 = if peer_is_ibgp { path.next_hop } else { local_ip }
+    let attrs: Vec<PathAttr> = [
+        .Origin(path.origin),
+        .AsPath(move out_as_path),
+        .NextHop(out_next_hop),
+    ]
+    if peer_is_ibgp {
+        attrs.push(.LocalPref(path.local_pref))
+    }
+    if path.med is .Some(m) {
+        attrs.push(.Med(m))
+    }
+    if !path.communities.is_empty() {
+        attrs.push(.Communities(path.communities.clone()))
+    }
+    .Some(UpdateMessage {
+        withdrawn: [],
+        attrs,
+        nlri: [path.prefix],
+    })
+}

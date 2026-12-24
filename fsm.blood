@@ -1,0 +1,299 @@
+/// RFC 4271 §8 BGP-4 Finite State Machine (Idle -> Connect/Active -> OpenSent -> OpenConfirm -> Established).
+namespace bloodbgp
+
+/// BGP-4 peer session state.
+@derive(Copy, Eq, Show)
+pub enum FsmState {
+    Idle,
+    Connect,
+    Active,
+    OpenSent,
+    OpenConfirm,
+    Established,
+}
+
+pub fn FsmState.to_name(s: FsmState) -> str {
+    match s {
+        .Idle => "idle",
+        .Connect => "connect",
+        .Active => "active",
+        .OpenSent => "opensent",
+        .OpenConfirm => "openconfirm",
+        .Established => "established",
+    }
+}
+
+/// Global local speaker configuration.
+@derive(Eq, Show)
+pub struct LocalConfig {
+    pub local_as: u32,
+    pub router_id: u32,
+    pub listen_addr: str,
+    pub bgp_port: u16,
+    pub http_port: u16,
+}
+
+/// Configured BGP peer definition.
+@derive(Eq, Show)
+pub struct PeerConfig {
+    pub peer_ip: u32,
+    pub peer_port: u16,
+    pub remote_as: u32,
+    pub hold_time: u16,
+    pub passive: bool,
+    pub description: str,
+}
+
+/// Input event driving [[PeerFsm.step]].
+@derive(Eq, Show)
+pub enum FsmEvent {
+    ManualStart,
+    ManualStop,
+    TcpConnected,
+    TcpConnectionFailed,
+    RecvOpen(OpenMessage),
+    RecvKeepalive,
+    RecvUpdate(UpdateMessage),
+    RecvNotification(NotificationMessage),
+    HoldTimerExpired,
+    KeepaliveTimerExpired,
+    DecodeFailed(DecodeError),
+}
+
+/// Side effect emitted by [[PeerFsm.step]].
+@derive(Eq, Show)
+pub enum FsmAction {
+    Send(BgpMessage),
+    CloseConnection,
+    ProcessUpdate(UpdateMessage),
+    SessionEstablished { negotiated_hold: u16, remote_bgp_id: u32, four_byte_as: bool },
+    SessionDown { reason: str },
+}
+
+/// Pure RFC 4271 state machine for a single BGP peer.
+@derive(Eq, Show)
+pub struct PeerFsm {
+    pub state: FsmState,
+    pub local_as: u32,
+    pub local_router_id: u32,
+    pub remote_as: u32,
+    pub remote_bgp_id: u32,
+    pub configured_hold_time: u16,
+    pub negotiated_hold_time: u16,
+    pub keepalive_interval: u16,
+    pub four_byte_as: bool,
+    pub msg_in: u64,
+    pub msg_out: u64,
+    pub last_error: str,
+}
+
+pub fn PeerFsm.new(local_as: u32, local_router_id: u32, remote_as: u32, hold_time: u16) -> PeerFsm {
+    PeerFsm {
+        state: .Idle,
+        local_as,
+        local_router_id,
+        remote_as,
+        remote_bgp_id: 0u32,
+        configured_hold_time: hold_time,
+        negotiated_hold_time: 0u16,
+        keepalive_interval: 0u16,
+        four_byte_as: false,
+        msg_in: 0u64,
+        msg_out: 0u64,
+        last_error: "",
+    }
+}
+
+pub fn PeerFsm.is_ibgp(f: PeerFsm) -> bool {
+    f.local_as == f.remote_as
+}
+
+fn validate_open(f: PeerFsm, open: OpenMessage) -> Option<NotificationMessage> {
+    if open.version != BGP_VERSION {
+        return .Some(NotificationMessage {
+            code: ERR_OPEN,
+            subcode: OPEN_SUB_UNSUPPORTED_VERSION,
+            data: [0u8, BGP_VERSION],
+        })
+    }
+    let peer_asn: u32 = open.effective_as()
+    if peer_asn != f.remote_as {
+        return .Some(NotificationMessage {
+            code: ERR_OPEN,
+            subcode: OPEN_SUB_BAD_PEER_AS,
+            data: [],
+        })
+    }
+    if open.hold_time == 1u16 || open.hold_time == 2u16 {
+        return .Some(NotificationMessage {
+            code: ERR_OPEN,
+            subcode: OPEN_SUB_UNACCEPTABLE_HOLD_TIME,
+            data: [],
+        })
+    }
+    if open.bgp_id == 0u32 || open.bgp_id == f.local_router_id {
+        return .Some(NotificationMessage {
+            code: ERR_OPEN,
+            subcode: OPEN_SUB_BAD_BGP_ID,
+            data: [],
+        })
+    }
+    .None
+}
+
+fn reset_to_idle(mut f: PeerFsm, move reason: str, mut actions: Vec<FsmAction>) {
+    let was_established: bool = f.state is .Established
+    f.state = .Idle
+    f.negotiated_hold_time = 0u16
+    f.keepalive_interval = 0u16
+    f.last_error = reason.clone()
+    actions.push(.CloseConnection)
+    if was_established || !reason.is_empty() {
+        actions.push(.SessionDown { reason })
+    }
+}
+
+/// Process one [[FsmEvent]] and return the resulting [[FsmAction]]s.
+pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmAction> {
+    let actions: Vec<FsmAction> = []
+    match ev {
+        .ManualStop => {
+            if !(f.state is .Idle) {
+                if f.state is .Established || f.state is .OpenSent || f.state is .OpenConfirm {
+                    actions.push(.Send(.Notification(NotificationMessage {
+                        code: ERR_CEASE,
+                        subcode: 2u8,
+                        data: [],
+                    })))
+                    f.msg_out += 1u64
+                }
+                reset_to_idle(mut f, move "manual stop", mut actions)
+            }
+        },
+        .ManualStart => {
+            if f.state is .Idle {
+                f.state = .Connect
+                f.last_error = ""
+            }
+        },
+        .TcpConnected => {
+            if f.state is .Idle || f.state is .Connect || f.state is .Active {
+                let open: OpenMessage = OpenMessage.new(f.local_as, f.configured_hold_time, f.local_router_id)
+                actions.push(.Send(.Open(move open)))
+                f.msg_out += 1u64
+                f.state = .OpenSent
+            }
+        },
+        .TcpConnectionFailed => {
+            if f.state is .Connect {
+                f.state = .Active
+            } else if f.state is .OpenSent || f.state is .OpenConfirm || f.state is .Established {
+                reset_to_idle(mut f, move "tcp connection failed", mut actions)
+            }
+        },
+        .RecvOpen(open) => {
+            f.msg_in += 1u64
+            if f.state is .OpenSent {
+                if validate_open(f, open) is .Some(notif) {
+                    let msg: str = "invalid OPEN (${notif.code}/${notif.subcode})"
+                    actions.push(.Send(.Notification(move notif)))
+                    f.msg_out += 1u64
+                    reset_to_idle(mut f, move msg, mut actions)
+                } else {
+                    let neg_hold: u16 = if open.hold_time < f.configured_hold_time {
+                        open.hold_time
+                    } else {
+                        f.configured_hold_time
+                    }
+                    f.negotiated_hold_time = neg_hold
+                    f.keepalive_interval = neg_hold / 3u16
+                    f.remote_bgp_id = open.bgp_id
+                    f.four_byte_as = open.supports_four_byte_as()
+                    actions.push(.Send(.Keepalive))
+                    f.msg_out += 1u64
+                    f.state = .OpenConfirm
+                }
+            } else {
+                actions.push(.Send(.Notification(NotificationMessage {
+                    code: ERR_FSM,
+                    subcode: 0u8,
+                    data: [],
+                })))
+                f.msg_out += 1u64
+                reset_to_idle(mut f, move "unexpected OPEN in state ${f.state.to_name()}", mut actions)
+            }
+        },
+        .RecvKeepalive => {
+            f.msg_in += 1u64
+            if f.state is .OpenConfirm {
+                f.state = .Established
+                actions.push(.SessionEstablished {
+                    negotiated_hold: f.negotiated_hold_time,
+                    remote_bgp_id: f.remote_bgp_id,
+                    four_byte_as: f.four_byte_as,
+                })
+            } else if f.state is .Established {
+                // Keepalive resets hold timer (handled by transport loop).
+                ()
+            } else {
+                actions.push(.Send(.Notification(NotificationMessage {
+                    code: ERR_FSM,
+                    subcode: 0u8,
+                    data: [],
+                })))
+                f.msg_out += 1u64
+                reset_to_idle(mut f, move "unexpected KEEPALIVE in state ${f.state.to_name()}", mut actions)
+            }
+        },
+        .RecvUpdate(upd) => {
+            f.msg_in += 1u64
+            if f.state is .Established {
+                actions.push(.ProcessUpdate(move upd))
+            } else {
+                actions.push(.Send(.Notification(NotificationMessage {
+                    code: ERR_FSM,
+                    subcode: 0u8,
+                    data: [],
+                })))
+                f.msg_out += 1u64
+                reset_to_idle(mut f, move "unexpected UPDATE in state ${f.state.to_name()}", mut actions)
+            }
+        },
+        .RecvNotification(notif) => {
+            f.msg_in += 1u64
+            let reason: str = "notification ${notif.code}/${notif.subcode}"
+            reset_to_idle(mut f, move reason, mut actions)
+        },
+        .HoldTimerExpired => {
+            if f.state is .OpenSent || f.state is .OpenConfirm || f.state is .Established {
+                actions.push(.Send(.Notification(NotificationMessage {
+                    code: ERR_HOLD_TIMER,
+                    subcode: 0u8,
+                    data: [],
+                })))
+                f.msg_out += 1u64
+                reset_to_idle(mut f, move "hold timer expired", mut actions)
+            }
+        },
+        .KeepaliveTimerExpired => {
+            if f.state is .OpenConfirm || f.state is .Established {
+                actions.push(.Send(.Keepalive))
+                f.msg_out += 1u64
+            }
+        },
+        .DecodeFailed(err) => {
+            let notif: NotificationMessage = match err {
+                .BadMarker => NotificationMessage { code: ERR_HEADER, subcode: 1u8, data: [] },
+                .BadLength { .. } => NotificationMessage { code: ERR_HEADER, subcode: 2u8, data: [] },
+                .UnknownType { .. } => NotificationMessage { code: ERR_HEADER, subcode: 3u8, data: [] },
+                .BadOpen { subcode } => NotificationMessage { code: ERR_OPEN, subcode, data: [] },
+                .BadUpdate { subcode } => NotificationMessage { code: ERR_UPDATE, subcode, data: [] },
+                .Truncated | .Incomplete => NotificationMessage { code: ERR_HEADER, subcode: 2u8, data: [] },
+            }
+            actions.push(.Send(.Notification(move notif)))
+            f.msg_out += 1u64
+            reset_to_idle(mut f, move "decode error: ${std.text.show(err)}", mut actions)
+        },
+    }
+    actions
+}

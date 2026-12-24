@@ -1,0 +1,107 @@
+/// `bloodbgp` daemon entrypoint: loads configuration, runs BGP-4 TCP speaker + HTTP/JSON control API.
+namespace bloodbgp
+
+fn env_u32(name: str, default_val: u32) -> u32 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return default_val }
+    let parsed: u64 = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow => return default_val,
+    }
+    if parsed == 0u64 || parsed > std.u32.MAX.to_u64() {
+        default_val
+    } else {
+        parsed.to_u32()
+    }
+}
+
+fn env_u16(name: str, default_val: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return default_val }
+    let parsed: u64 = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow => return default_val,
+    }
+    if parsed == 0u64 || parsed > 65535u64 {
+        default_val
+    } else {
+        parsed.to_u16()
+    }
+}
+
+fn env_ipv4(name: str, default_ip: str) -> u32 needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var(name) ?? default_ip
+    try {
+        parse_ipv4(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            try {
+                parse_ipv4(default_ip)?
+            } catch {
+                std.Malformed { .. } => 0x01010101u32,
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let local_as: u32 = env_u32("BLOODBGP_AS", 65001u32)
+        let router_id: u32 = env_ipv4("BLOODBGP_ROUTER_ID", "1.1.1.1")
+        let bgp_port: u16 = env_u16("BLOODBGP_PORT", BGP_DEFAULT_PORT)
+        let http_port: u16 = env_u16("BLOODBGP_HTTP_PORT", 8080u16)
+
+        let cfg: LocalConfig = LocalConfig {
+            local_as,
+            router_id,
+            listen_addr: "127.0.0.1",
+            bgp_port,
+            http_port,
+        }
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(DaemonState.new(move cfg))
+
+        let listener_res: Result<std.os.Fd, std.sys.IoError> = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(bgp_port), std.sys.ListenOptions {})?
+        }
+        let listener: std.os.Fd = match listener_res {
+            .Ok(fd) => fd,
+            .Err(err) => {
+                release_daemon_store(move store)
+                std.sys.Stdio.eprintln("bloodbgp: failed to bind BGP port $bgp_port: ${std.text.show(err)}")
+                return 1u8
+            },
+        }
+        defer release_daemon_store(move store)
+        defer std.sys.Net.close_quiet(move listener)
+
+        std.sys.Stdio.eprintln("bloodbgp AS$local_as (router-id ${format_ipv4(router_id)})")
+        std.sys.Stdio.eprintln("  BGP-4 TCP:   127.0.0.1:$bgp_port")
+        std.sys.Stdio.eprintln("  Control API: http://127.0.0.1:$http_port")
+
+        let exit_code: u8 = 0u8
+        let api_store: std.sync.Shared<std.sync.Mutex<DaemonState>> = store.share()
+        scope {
+            let bgp_task = fork {
+                serve_bgp_tcp(store.share(), listener)
+            }
+            provide { ApiApp(move api_store) } {
+                let served: u8 = try {
+                    http.serve(http_port)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("bloodbgp: HTTP server error")
+                        1u8
+                    },
+                    err => {
+                        std.sys.Stdio.eprintln("bloodbgp: route error: ${std.text.show(err)}")
+                        1u8
+                    },
+                }
+                exit_code = served
+            }
+            std.tasks.Task.cancel(move bgp_task)
+        }
+        exit_code
+    }
+}
