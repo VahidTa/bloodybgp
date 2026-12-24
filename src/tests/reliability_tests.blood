@@ -1,0 +1,586 @@
+/// Regression tests for failover announcements, Adj-RIB-Out stale-route withdrawal,
+/// non-blocking buffered `send_from`, strict IP-based peer matching, and large-table TCP transfer.
+namespace bloodybgp
+
+fn mk_established_peer(
+    mut d: DaemonState,
+    peer_ip: u32,
+    remote_as: u32,
+    gr_enabled: bool,
+    now_ms: u64,
+) {
+    assert d.add_peer(PeerConfig {
+        peer_ip,
+        peer_port: 1790u16,
+        remote_as,
+        hold_time: 90u16,
+        passive: true,
+        description: "test-peer",
+        gr_enabled,
+        gr_restart_time: 60u16,
+    })
+    let _ = d.on_peer_connected(peer_ip, now_ms)
+    let _ = d.on_peer_message(peer_ip, .Open(OpenMessage.new(remote_as, 90u16, peer_ip)), now_ms + 1u64)
+    let _ = d.on_peer_message(peer_ip, .Keepalive, now_ms + 2u64)
+    let _ = d.drain_peer_outbox(peer_ip)
+}
+
+fn outbox_has_v4_adv_with_as(msgs: Vec<BgpMessage>, pfx: Prefix, want_as: u32) -> bool {
+    for m in msgs {
+        if m is .Update(u) {
+            for np in u.nlri {
+                if np == pfx {
+                    for attr in u.attrs {
+                        if attr is .AsPath(segs) {
+                            for seg in segs {
+                                for a in seg.asns {
+                                    if a == want_as {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn outbox_has_v4_withdraw(msgs: Vec<BgpMessage>, pfx: Prefix) -> bool {
+    for m in msgs {
+        if m is .Update(u) {
+            for wp in u.withdrawn {
+                if wp == pfx {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn outbox_has_v6_adv_with_as(msgs: Vec<BgpMessage>, pfx: Ipv6Prefix, want_as: u32) -> bool {
+    for m in msgs {
+        if m is .Update(u) {
+            let has_pfx: bool = false
+            let has_as: bool = false
+            for attr in u.attrs {
+                match attr {
+                    .MpReachNlri { nlri, .. } => {
+                        for np in nlri {
+                            if np == pfx {
+                                has_pfx = true
+                            }
+                        }
+                    },
+                    .AsPath(segs) => {
+                        for seg in segs {
+                            for a in seg.asns {
+                                if a == want_as {
+                                    has_as = true
+                                }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if has_pfx && has_as {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "failover: peer drop announces backup path to other peers for IPv4 and IPv6" {
+    let ip_a: u32 = parse_ipv4("10.0.0.2")?
+    let ip_b: u32 = parse_ipv4("10.0.0.3")?
+    let ip_c: u32 = parse_ipv4("10.0.0.4")?
+    let pfx4: Prefix = parse_prefix("203.0.113.0/24")?
+    let pfx6: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1::/48")?
+
+    let r: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    mk_established_peer(mut r, ip_a, 65002u32, false, 10u64)
+    mk_established_peer(mut r, ip_b, 65003u32, false, 10u64)
+    mk_established_peer(mut r, ip_c, 65004u32, false, 10u64)
+
+    // Peer A advertises preferred path (MED 10); Peer B advertises backup path (MED 50).
+    let _ = r.on_peer_message(ip_a, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+            .NextHop(ip_a),
+            .Med(10u32),
+        ],
+        nlri: [pfx4],
+    }), 20u64)
+    let _ = r.on_peer_message(ip_b, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65003u32, 65099u32] }]),
+            .NextHop(ip_b),
+            .Med(50u32),
+        ],
+        nlri: [pfx4],
+    }), 21u64)
+    let _ = r.on_peer_message(ip_a, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+            .MpReachNlri {
+                afi: AFI_IPV6,
+                safi: SAFI_UNICAST,
+                next_hop: parse_ipv6("2001:db8::2")?.to_bytes(),
+                nlri: [pfx6],
+            },
+        ],
+        nlri: [],
+    }), 22u64)
+    let _ = r.on_peer_message(ip_b, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65003u32, 65099u32] }]),
+            .MpReachNlri {
+                afi: AFI_IPV6,
+                safi: SAFI_UNICAST,
+                next_hop: parse_ipv6("2001:db8::3")?.to_bytes(),
+                nlri: [pfx6],
+            },
+        ],
+        nlri: [],
+    }), 23u64)
+    let _ = r.drain_peer_outbox(ip_c)
+
+    // Peer A drops -> Peer C must receive backup path via AS 65003 for both IPv4 and IPv6!
+    r.on_peer_disconnected(ip_a, 100u64)
+    let (c_out, _): (Vec<BgpMessage>, bool) = r.drain_peer_outbox(ip_c)
+    assert outbox_has_v4_adv_with_as(c_out, pfx4, 65003u32)
+    assert outbox_has_v6_adv_with_as(c_out, pfx6, 65003u32)
+    assert !outbox_has_v4_withdraw(c_out, pfx4)
+}
+
+test "failover: Graceful Restart stale sweep announces backup path to other peers" {
+    let ip_a: u32 = parse_ipv4("10.0.0.2")?
+    let ip_b: u32 = parse_ipv4("10.0.0.3")?
+    let ip_c: u32 = parse_ipv4("10.0.0.4")?
+    let pfx4: Prefix = parse_prefix("203.0.113.0/24")?
+    let pfx6: Ipv6Prefix = parse_ipv6_prefix("2001:db8:2::/48")?
+
+    let r: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert r.add_peer(PeerConfig {
+        peer_ip: ip_a,
+        peer_port: 1790u16,
+        remote_as: 65002u32,
+        hold_time: 90u16,
+        passive: true,
+        description: "gr-primary",
+        gr_enabled: true,
+        gr_restart_time: 30u16,
+    })
+    let _ = r.on_peer_connected(ip_a, 10u64)
+    let _ = r.on_peer_message(ip_a, .Open(OpenMessage.new_with_caps(65002u32, 90u16, ip_a, .Some(30u16), false, false)), 11u64)
+    let _ = r.on_peer_message(ip_a, .Keepalive, 12u64)
+    mk_established_peer(mut r, ip_b, 65003u32, false, 10u64)
+    mk_established_peer(mut r, ip_c, 65004u32, false, 10u64)
+
+    let _ = r.on_peer_message(ip_a, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip_a)],
+        nlri: [pfx4],
+    }), 20u64)
+    let _ = r.on_peer_message(ip_b, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65003u32, 65088u32] }]), .NextHop(ip_b)],
+        nlri: [pfx4],
+    }), 21u64)
+    let _ = r.on_peer_message(ip_a, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+            .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: parse_ipv6("2001:db8::2")?.to_bytes(), nlri: [pfx6] },
+        ],
+        nlri: [],
+    }), 22u64)
+    let _ = r.on_peer_message(ip_b, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65003u32, 65088u32] }]),
+            .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: parse_ipv6("2001:db8::3")?.to_bytes(), nlri: [pfx6] },
+        ],
+        nlri: [],
+    }), 23u64)
+    let _ = r.drain_peer_outbox(ip_c)
+
+    // Peer A drops -> routes kept stale during GR window.
+    r.on_peer_disconnected(ip_a, 100u64)
+    assert r.rib.best_path(pfx4) is .Some(Path { stale: true, .. })
+
+    // GR timer expires -> stale sweep promotes Peer B and notifies Peer C!
+    r.sweep_expired_gr(40_000u64)
+    let (c_out, _): (Vec<BgpMessage>, bool) = r.drain_peer_outbox(ip_c)
+    assert outbox_has_v4_adv_with_as(c_out, pfx4, 65003u32)
+    assert outbox_has_v6_adv_with_as(c_out, pfx6, 65003u32)
+}
+
+test "Adj-RIB-Out withdraws stale route when new best path is blocked by split horizon" {
+    let ip_a: u32 = parse_ipv4("10.0.0.2")?
+    let ip_c: u32 = parse_ipv4("10.0.0.4")?
+    let pfx: Prefix = parse_prefix("198.51.100.0/24")?
+
+    let r: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    mk_established_peer(mut r, ip_a, 65002u32, false, 10u64)
+    mk_established_peer(mut r, ip_c, 65004u32, false, 10u64)
+
+    // Peer A wins (shorter AS_PATH); Peer C also has a backup path.
+    let _ = r.on_peer_message(ip_c, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65004u32, 65077u32] }]), .NextHop(ip_c)],
+        nlri: [pfx],
+    }), 20u64)
+    let _ = r.on_peer_message(ip_a, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip_a)],
+        nlri: [pfx],
+    }), 21u64)
+
+    let (c_init, _): (Vec<BgpMessage>, bool) = r.drain_peer_outbox(ip_c)
+    assert outbox_has_v4_adv_with_as(c_init, pfx, 65002u32)
+    let .Some(ci) = r.find_peer_index(ip_c) else { assert false; return }
+    assert r.peers[ci].adj_rib_out_v4.contains(pfx.to_key())
+
+    // Peer A drops -> Peer C's own path becomes best -> split horizon suppresses it ->
+    // R must send an explicit WITHDRAW to C!
+    r.on_peer_disconnected(ip_a, 100u64)
+    let (c_after, _): (Vec<BgpMessage>, bool) = r.drain_peer_outbox(ip_c)
+    assert outbox_has_v4_withdraw(c_after, pfx)
+    assert !r.peers[ci].adj_rib_out_v4.contains(pfx.to_key())
+}
+
+test "Adj-RIB-Out withdraws stale route when export policy rejects new best path or changes live" {
+    let ip_a: u32 = parse_ipv4("10.0.0.2")?
+    let ip_b: u32 = parse_ipv4("10.0.0.3")?
+    let ip_c: u32 = parse_ipv4("10.0.0.4")?
+    let pfx: Prefix = parse_prefix("192.0.2.0/24")?
+    let blocked_comm: u32 = parse_community("65003:666")?
+
+    let r: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    mk_established_peer(mut r, ip_a, 65002u32, false, 10u64)
+    mk_established_peer(mut r, ip_b, 65003u32, false, 10u64)
+    mk_established_peer(mut r, ip_c, 65004u32, false, 10u64)
+
+    r.policy.upsert_policy(RoutePolicy {
+        name: "no-bad-comm",
+        statements: [
+            PolicyStatement {
+                name: "drop-666",
+                conditions: [.Community { values: [blocked_comm], option: .Any }],
+                actions: PolicyActions {},
+                disposition: .Reject,
+            },
+        ],
+    })?
+    assert r.set_peer_policy(ip_c, [], ["no-bad-comm"], true, true) is .Ok(true)
+    let _ = r.drain_peer_outbox(ip_c)
+
+    // Peer A (clean, shorter AS_PATH) wins over Peer B (tagged 65003:666).
+    let _ = r.on_peer_message(ip_a, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip_a)],
+        nlri: [pfx],
+    }), 20u64)
+    let _ = r.on_peer_message(ip_b, .Update(UpdateMessage {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsPathSegment { is_set: false, asns: [65003u32, 65099u32] }]),
+            .NextHop(ip_b),
+            .Communities([blocked_comm]),
+        ],
+        nlri: [pfx],
+    }), 21u64)
+    let (c_init, _): (Vec<BgpMessage>, bool) = r.drain_peer_outbox(ip_c)
+    assert outbox_has_v4_adv_with_as(c_init, pfx, 65002u32)
+
+    // Peer A drops -> Peer B becomes best -> export policy rejects B for C -> WITHDRAW sent!
+    r.on_peer_disconnected(ip_a, 100u64)
+    let (c_wd, _): (Vec<BgpMessage>, bool) = r.drain_peer_outbox(ip_c)
+    assert outbox_has_v4_withdraw(c_wd, pfx)
+
+    // Live export policy change: advertise a new route, then tighten policy to reject all -> WITHDRAW sent!
+    let pfx2: Prefix = parse_prefix("198.51.100.0/24")?
+    r.inject_route(Path {
+        prefix: pfx2,
+        peer_ip: r.local.router_id,
+        peer_bgp_id: r.local.router_id,
+        is_ibgp: true,
+        origin: .Igp,
+        as_path: [],
+        next_hop: r.local.router_id,
+        med: .None,
+        local_pref: 100u32,
+        communities: [],
+        received_at_ms: 0u64,
+    })
+    let (c_adv2, _): (Vec<BgpMessage>, bool) = r.drain_peer_outbox(ip_c)
+    assert outbox_has_v4_adv_with_as(c_adv2, pfx2, 65001u32)
+
+    assert r.set_peer_policy(ip_c, [], [], true, false) is .Ok(true)
+    let (c_wd2, _): (Vec<BgpMessage>, bool) = r.drain_peer_outbox(ip_c)
+    assert outbox_has_v4_withdraw(c_wd2, pfx2)
+}
+
+test "strict IP-based peer auth rejects unconfigured incoming TCP session claiming known AS" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        // Only allow 10.9.9.9 with AS 65002 (NOT 127.0.0.1).
+        assert d.add_peer(PeerConfig {
+            peer_ip: parse_ipv4("10.9.9.9")?,
+            peer_port: 1790u16,
+            remote_as: 65002u32,
+            hold_time: 90u16,
+            passive: true,
+            description: "configured-remote",
+        })
+        let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+        defer release_daemon_store(move store)
+
+        scope {
+            let eng = fork { run_bgp_engine(store.share(), listener, 5i64) }
+            defer std.tasks.Task.cancel(move eng)
+
+            let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+            defer std.sys.Net.close_quiet(move client)
+
+            let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_message(.Open(OpenMessage.new(65002u32, 90u16, parse_ipv4("2.2.2.2")?)), true, mut tx)
+            let _ = try std.sys.Net.send(client, tx.view_of())
+
+            // Server must immediately close the socket (EOF) without adding a dynamic peer.
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            let closed: bool = match (try std.sys.Net.recv_upto(client, mut rx, 128u64)) {
+                .Ok(0u64) => true,
+                .Err(_) => true,
+                .Ok(_) => false,
+            }
+            assert closed
+            assert std.sync.Shared.with_mutex(store, { st => st.peers.len() == 1u64 && st.status().established_count == 0u64 })
+        }
+    }
+}
+
+priv struct PartialNetState {
+    priv calls: u64 = 0u64,
+    priv captured: Vec<u8> = [],
+}
+
+priv fn release_partial_store(move s: std.sync.Shared<std.sync.Mutex<PartialNetState>>) {
+    std.sync.Shared.release_mutex<PartialNetState>(move s)
+}
+
+priv layer PartialSendNet(move store: std.sync.Shared<std.sync.Mutex<PartialNetState>>): std.sys.Net {
+    defer release_partial_store(move store)
+    fn socket(_f: std.sys.IpFamily, _k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, _b: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "send must not be called") }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } {
+        let should_block: bool = false
+        let take: u64 = 0u64
+        std.sync.Shared.with_mutex(store, { mut st =>
+            st.calls += 1u64
+            if st.calls % 2u64 == 0u64 {
+                should_block = true
+            } else {
+                let rem: u64 = tx.len() - r#from
+                take = if rem > 17u64 { 17u64 } else { rem }
+                st.captured.push_bytes(tx.view_of()[r#from..(r#from + take)])
+            }
+        })
+        if should_block {
+            fail std.sys.io(.WouldBlock, "full send buffer")
+        }
+        take
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _off: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _a: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn send_to(_fd: std.os.Fd, _a: std.sys.SocketAddr, _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail std.sys.io(.Invalid, "unused") }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } { [] }
+    fn join_multicast_v4(_fd: std.os.Fd, _m: std.sys.Ipv4Addr, _i: std.sys.Ipv4Addr) fails { std.sys.IoError } { () }
+    fn set_mark(_fd: std.os.Fd, _m: u32) fails { std.sys.IoError } { () }
+    fn connect_fd(_fd: std.os.Fd, _a: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn close(move _fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move _fd)
+    }
+}
+
+test "non-blocking flush_conn_tx handles partial writes and WouldBlock without dropping session" {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..100u64 {
+        let oct2: u8 = ((i / 256u64) & 0xFFu64).to_u8()
+        let oct3: u8 = (i & 0xFFu64).to_u8()
+        let addr: u32 = (10u32 << 24u32) | (oct2.to_u32() << 8u32) | oct3.to_u32()
+        encode_message_with_opts(.Update(UpdateMessage {
+            withdrawn: [],
+            attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65001u32] }]), .NextHop(parse_ipv4("1.1.1.1")?)],
+            nlri: [Prefix { addr: mask_ipv4(addr, 24u8), len: 24u8 }],
+        }), WireOpts { four_byte_as: true, add_path_v4: false, add_path_v6: false }, mut payload)
+    }
+    let expected: Vec<u8> = payload.view_of().to_vec()
+    let pstore: std.sync.Shared<std.sync.Mutex<PartialNetState>> = std.sync.Shared.new_mutex<PartialNetState>(PartialNetState {})
+    defer std.sync.Shared.release_mutex<PartialNetState>(move pstore)
+
+    let peer_ip: u32 = parse_ipv4("10.0.0.2")?
+    provide { PartialSendNet(pstore.share()) } {
+        let conn: BgpConn = BgpConn {
+            token: 1u64,
+            fd: std.os.from_raw(-1),
+            peer_ip,
+            connecting: false,
+            rx: std.bytes.Bytes.new(),
+            tx: payload,
+            tx_off: 0u64,
+            enc_opts: WireOpts {},
+            dec_opts: WireOpts {},
+            last_recv_ms: 0u64,
+            last_send_ms: 0u64,
+            watched: std.sys.Interest.of(.Readable),
+            closing_after_flush: false,
+        }
+        let saw_partial: bool = false
+        let drained: bool = false
+        for tick in 0u64..1000u64 {
+            match flush_conn_tx(mut conn, tick) {
+                .Ok(true) => {
+                    drained = true
+                    break
+                },
+                .Ok(false) => {
+                    saw_partial = true
+                },
+                .Err(_) => assert false,
+            }
+        }
+        assert saw_partial
+        assert drained
+        assert conn.tx.len() == 0u64
+        assert conn.tx_off == 0u64
+        close_bgp_conn(move conn)
+    }
+    let got: Vec<u8> = std.sync.Shared.with_mutex(pstore, { st => st.captured.clone() })
+    assert got == expected
+}
+
+test "Poll reactor transfers 1,000 IPv4 routes over live loopback TCP without dropping" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener_a: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_a)
+        let listener_b: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_b)
+        let port_a: u16 = std.sys.Net.local_port(listener_a)?
+        let port_b: u16 = std.sys.Net.local_port(listener_b)?
+        let loopback: u32 = parse_ipv4("127.0.0.1")?
+
+        let da: DaemonState = DaemonState.new(LocalConfig {
+            local_as: 65001u32,
+            router_id: parse_ipv4("1.1.1.1")?,
+            listen_addr: "127.0.0.1",
+            bgp_port: port_a,
+            http_port: 0u16,
+        })
+        let db: DaemonState = DaemonState.new(LocalConfig {
+            local_as: 65002u32,
+            router_id: parse_ipv4("2.2.2.2")?,
+            listen_addr: "127.0.0.1",
+            bgp_port: port_b,
+            http_port: 0u16,
+        })
+        assert da.add_peer_with_retry(PeerConfig {
+            peer_ip: loopback,
+            peer_port: port_b,
+            remote_as: 65002u32,
+            hold_time: 30u16,
+            passive: false,
+            description: "b",
+        }, 50u64)
+        assert db.add_peer(PeerConfig {
+            peer_ip: loopback,
+            peer_port: port_a,
+            remote_as: 65001u32,
+            hold_time: 30u16,
+            passive: true,
+            description: "a",
+        })
+
+        // Pre-load 1,000 IPv4 routes on A before session comes up.
+        let local_id: u32 = parse_ipv4("1.1.1.1")?
+        for i in 0u64..1000u64 {
+            let oct1: u32 = 10u32
+            let oct2: u32 = ((i / 256u64) & 0xFFu64).to_u32()
+            let oct3: u32 = (i & 0xFFu64).to_u32()
+            let pfx: Prefix = Prefix { addr: (oct1 << 24u32) | (oct2 << 16u32) | (oct3 << 8u32), len: 24u8 }
+            da.inject_route(Path {
+                prefix: pfx,
+                peer_ip: local_id,
+                peer_bgp_id: local_id,
+                is_ibgp: true,
+                origin: .Igp,
+                as_path: [],
+                next_hop: local_id,
+                med: .None,
+                local_pref: 100u32,
+                communities: [],
+                received_at_ms: 0u64,
+            })
+        }
+
+        let store_a: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move da)
+        defer release_daemon_store(move store_a)
+        let store_b: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move db)
+        defer release_daemon_store(move store_b)
+
+        let ok: bool = false
+        scope {
+            let eng_a = fork { run_bgp_engine(store_a.share(), listener_a, 5i64) }
+            let eng_b = fork { run_bgp_engine(store_b.share(), listener_b, 5i64) }
+            defer std.tasks.Task.cancel(move eng_a)
+            defer std.tasks.Task.cancel(move eng_b)
+
+            for _ in 0u64..500u64 {
+                let b_count: u64 = std.sync.Shared.with_mutex(store_b, { d => d.rib.prefix_count() })
+                let a_est: u64 = std.sync.Shared.with_mutex(store_a, { d => d.status().established_count })
+                let b_est: u64 = std.sync.Shared.with_mutex(store_b, { d => d.status().established_count })
+                if b_count == 1000u64 && a_est == 1u64 && b_est == 1u64 {
+                    ok = true
+                    break
+                }
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+            }
+        }
+        assert ok
+    }
+}

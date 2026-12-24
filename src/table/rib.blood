@@ -476,19 +476,23 @@ pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -
     t.withdraw_prefix_path_id(prefix, peer_ip, 0u32)
 }
 
-/// Withdraw all paths learned from `peer_ip` (e.g. when a session drops).
+/// Withdraw all IPv4 paths learned from `peer_ip` (e.g. when a session drops),
+/// returning both newly promoted backup best paths (`advertised`) and prefixes
+/// with no remaining paths (`withdrawn`).
 /// Adaptive: uses a single sequential bucket scan + `clear()`/`retain()` for bulk drops
 /// and the `peer_v4` reverse index (O(peer's routes)) for sparse drops.
-pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
+pub fn RibTable.withdraw_peer_delta(mut t: RibTable, peer_ip: u32) -> UpdateDelta {
     let .Some(keys) = t.peer_v4.remove(peer_ip) else {
-        return []
+        return UpdateDelta { advertised: [], withdrawn: [] }
     }
-    let removed_prefixes: Vec<Prefix> = []
+    let advertised: Vec<Path> = []
+    let withdrawn: Vec<Prefix> = []
     let n: u64 = t.entries.len()
     if keys.len() * 4u64 >= n {
         let empty_count: u64 = 0u64
         for idx in 0u64..n {
             t.entries.with_value_mut(idx) { mut ps =>
+                let was_best: bool = !ps.is_empty() && ps[0u64].peer_ip == peer_ip
                 let removed_prefix: Option<Prefix> = .None
                 let i: u64 = 0u64
                 while i < ps.len() {
@@ -501,10 +505,15 @@ pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
                 }
                 if removed_prefix is .Some(pfx) {
                     if ps.is_empty() {
-                        removed_prefixes.push(pfx)
+                        withdrawn.push(pfx)
                         empty_count += 1u64
-                    } else if ps.len() > 1u64 {
-                        sort_paths(mut ps)
+                    } else {
+                        if ps.len() > 1u64 {
+                            sort_paths(mut ps)
+                        }
+                        if was_best {
+                            advertised.push(ps[0u64].clone())
+                        }
                     }
                 }
             }
@@ -514,7 +523,7 @@ pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
         } else if empty_count > 0u64 {
             t.entries.retain { _k, ps => !ps.is_empty() }
         }
-        return removed_prefixes
+        return UpdateDelta { advertised, withdrawn }
     }
     let empty_keys: Vec<u64> = []
     for key in keys {
@@ -522,6 +531,7 @@ pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
             continue
         }
         t.entries.with_value_mut(idx) { mut ps =>
+            let was_best: bool = !ps.is_empty() && ps[0u64].peer_ip == peer_ip
             let removed_prefix: Option<Prefix> = .None
             let i: u64 = 0u64
             while i < ps.len() {
@@ -534,10 +544,15 @@ pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
             }
             if removed_prefix is .Some(pfx) {
                 if ps.is_empty() {
-                    removed_prefixes.push(pfx)
+                    withdrawn.push(pfx)
                     empty_keys.push(key)
-                } else if ps.len() > 1u64 {
-                    sort_paths(mut ps)
+                } else {
+                    if ps.len() > 1u64 {
+                        sort_paths(mut ps)
+                    }
+                    if was_best {
+                        advertised.push(ps[0u64].clone())
+                    }
                 }
             }
         }
@@ -549,7 +564,14 @@ pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
             let _ = t.entries.remove(key)
         }
     }
-    removed_prefixes
+    UpdateDelta { advertised, withdrawn }
+}
+
+/// Withdraw all paths learned from `peer_ip` (e.g. when a session drops).
+/// Returns only prefixes with no remaining paths; use [[RibTable.withdraw_peer_delta]]
+/// when callers also need promoted backup best paths.
+pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
+    t.withdraw_peer_delta(peer_ip).withdrawn
 }
 
 /// Mark all IPv4 paths from `peer_ip` as stale (RFC 4724 Graceful Restart).
@@ -569,13 +591,16 @@ pub fn RibTable.mark_peer_stale(mut t: RibTable, peer_ip: u32) -> u64 {
     marked
 }
 
-/// Sweep stale IPv4 paths from `peer_ip` after EOR or GR timer expiration (RFC 4724).
-pub fn RibTable.sweep_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
-    let removed_prefixes: Vec<Prefix> = []
+/// Sweep stale IPv4 paths from `peer_ip` after EOR or GR timer expiration (RFC 4724),
+/// returning both newly promoted backup best paths (`advertised`) and withdrawn prefixes.
+pub fn RibTable.sweep_stale_peer_delta(mut t: RibTable, peer_ip: u32) -> UpdateDelta {
+    let advertised: Vec<Path> = []
+    let withdrawn: Vec<Prefix> = []
     let n: u64 = t.entries.len()
     let empty_count: u64 = 0u64
     for idx in 0u64..n {
         t.entries.with_value_mut(idx) { mut ps =>
+            let was_best: bool = !ps.is_empty() && ps[0u64].peer_ip == peer_ip && ps[0u64].stale
             let removed_prefix: Option<Prefix> = .None
             let i: u64 = 0u64
             while i < ps.len() {
@@ -588,10 +613,15 @@ pub fn RibTable.sweep_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
             }
             if removed_prefix is .Some(pfx) {
                 if ps.is_empty() {
-                    removed_prefixes.push(pfx)
+                    withdrawn.push(pfx)
                     empty_count += 1u64
-                } else if ps.len() > 1u64 {
-                    sort_paths(mut ps)
+                } else {
+                    if ps.len() > 1u64 {
+                        sort_paths(mut ps)
+                    }
+                    if was_best {
+                        advertised.push(ps[0u64].clone())
+                    }
                 }
             }
         }
@@ -601,7 +631,12 @@ pub fn RibTable.sweep_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
     } else if empty_count > 0u64 {
         t.entries.retain { _k, ps => !ps.is_empty() }
     }
-    removed_prefixes
+    UpdateDelta { advertised, withdrawn }
+}
+
+/// Sweep stale IPv4 paths from `peer_ip` after EOR or GR timer expiration (RFC 4724).
+pub fn RibTable.sweep_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
+    t.sweep_stale_peer_delta(peer_ip).withdrawn
 }
 
 /// Return all stored IPv4 paths for `prefix` (best-first, for ADD-PATH).
@@ -1168,19 +1203,22 @@ pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip:
     t.withdraw_v6_prefix_path_id(prefix, peer_ip, 0u32)
 }
 
-/// Withdraw all IPv6 unicast paths learned from `peer_ip`.
+/// Withdraw all IPv6 unicast paths learned from `peer_ip`, returning both newly
+/// promoted backup best paths (`advertised`) and prefixes with no remaining paths (`withdrawn`).
 /// Adaptive: uses a single sequential bucket scan + `clear()`/`retain()` for bulk drops
 /// and the `peer_v6` reverse index (O(peer's routes)) for sparse drops.
-pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefix> {
+pub fn RibTable.withdraw_v6_peer_delta(mut t: RibTable, peer_ip: u32) -> Ipv6UpdateDelta {
     let .Some(keys) = t.peer_v6.remove(peer_ip) else {
-        return []
+        return Ipv6UpdateDelta { advertised: [], withdrawn: [] }
     }
-    let removed_prefixes: Vec<Ipv6Prefix> = []
+    let advertised: Vec<Ipv6Path> = []
+    let withdrawn: Vec<Ipv6Prefix> = []
     let n: u64 = t.v6_entries.len()
     if keys.len() * 4u64 >= n {
         let empty_count: u64 = 0u64
         for idx in 0u64..n {
             t.v6_entries.with_value_mut(idx) { mut ps =>
+                let was_best: bool = !ps.is_empty() && ps[0u64].peer_ip == peer_ip
                 let removed_prefix: Option<Ipv6Prefix> = .None
                 let i: u64 = 0u64
                 while i < ps.len() {
@@ -1193,10 +1231,15 @@ pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefi
                 }
                 if removed_prefix is .Some(pfx) {
                     if ps.is_empty() {
-                        removed_prefixes.push(pfx)
+                        withdrawn.push(pfx)
                         empty_count += 1u64
-                    } else if ps.len() > 1u64 {
-                        sort_v6_paths(mut ps)
+                    } else {
+                        if ps.len() > 1u64 {
+                            sort_v6_paths(mut ps)
+                        }
+                        if was_best {
+                            advertised.push(ps[0u64].clone())
+                        }
                     }
                 }
             }
@@ -1206,7 +1249,7 @@ pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefi
         } else if empty_count > 0u64 {
             t.v6_entries.retain { _k, ps => !ps.is_empty() }
         }
-        return removed_prefixes
+        return Ipv6UpdateDelta { advertised, withdrawn }
     }
     let empty_keys: Vec<Ipv6Prefix> = []
     for key in keys {
@@ -1214,6 +1257,7 @@ pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefi
             continue
         }
         t.v6_entries.with_value_mut(idx) { mut ps =>
+            let was_best: bool = !ps.is_empty() && ps[0u64].peer_ip == peer_ip
             let removed_prefix: Option<Ipv6Prefix> = .None
             let i: u64 = 0u64
             while i < ps.len() {
@@ -1226,10 +1270,15 @@ pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefi
             }
             if removed_prefix is .Some(pfx) {
                 if ps.is_empty() {
-                    removed_prefixes.push(pfx)
+                    withdrawn.push(pfx)
                     empty_keys.push(key)
-                } else if ps.len() > 1u64 {
-                    sort_v6_paths(mut ps)
+                } else {
+                    if ps.len() > 1u64 {
+                        sort_v6_paths(mut ps)
+                    }
+                    if was_best {
+                        advertised.push(ps[0u64].clone())
+                    }
                 }
             }
         }
@@ -1241,7 +1290,12 @@ pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefi
             let _ = t.v6_entries.remove(pfx)
         }
     }
-    removed_prefixes
+    Ipv6UpdateDelta { advertised, withdrawn }
+}
+
+/// Withdraw all IPv6 unicast paths learned from `peer_ip`.
+pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefix> {
+    t.withdraw_v6_peer_delta(peer_ip).withdrawn
 }
 
 /// Mark all IPv6 paths from `peer_ip` as stale (RFC 4724 Graceful Restart).
@@ -1261,13 +1315,16 @@ pub fn RibTable.mark_v6_peer_stale(mut t: RibTable, peer_ip: u32) -> u64 {
     marked
 }
 
-/// Sweep stale IPv6 paths from `peer_ip` after EOR or GR timer expiration (RFC 4724).
-pub fn RibTable.sweep_v6_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefix> {
-    let removed_prefixes: Vec<Ipv6Prefix> = []
+/// Sweep stale IPv6 paths from `peer_ip` after EOR or GR timer expiration (RFC 4724),
+/// returning both newly promoted backup best paths (`advertised`) and withdrawn prefixes.
+pub fn RibTable.sweep_v6_stale_peer_delta(mut t: RibTable, peer_ip: u32) -> Ipv6UpdateDelta {
+    let advertised: Vec<Ipv6Path> = []
+    let withdrawn: Vec<Ipv6Prefix> = []
     let n: u64 = t.v6_entries.len()
     let empty_count: u64 = 0u64
     for idx in 0u64..n {
         t.v6_entries.with_value_mut(idx) { mut ps =>
+            let was_best: bool = !ps.is_empty() && ps[0u64].peer_ip == peer_ip && ps[0u64].stale
             let removed_prefix: Option<Ipv6Prefix> = .None
             let i: u64 = 0u64
             while i < ps.len() {
@@ -1280,10 +1337,15 @@ pub fn RibTable.sweep_v6_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Pr
             }
             if removed_prefix is .Some(pfx) {
                 if ps.is_empty() {
-                    removed_prefixes.push(pfx)
+                    withdrawn.push(pfx)
                     empty_count += 1u64
-                } else if ps.len() > 1u64 {
-                    sort_v6_paths(mut ps)
+                } else {
+                    if ps.len() > 1u64 {
+                        sort_v6_paths(mut ps)
+                    }
+                    if was_best {
+                        advertised.push(ps[0u64].clone())
+                    }
                 }
             }
         }
@@ -1293,7 +1355,12 @@ pub fn RibTable.sweep_v6_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Pr
     } else if empty_count > 0u64 {
         t.v6_entries.retain { _k, ps => !ps.is_empty() }
     }
-    removed_prefixes
+    Ipv6UpdateDelta { advertised, withdrawn }
+}
+
+/// Sweep stale IPv6 paths from `peer_ip` after EOR or GR timer expiration (RFC 4724).
+pub fn RibTable.sweep_v6_stale_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefix> {
+    t.sweep_v6_stale_peer_delta(peer_ip).withdrawn
 }
 
 /// Return all stored IPv6 paths for `prefix` (best-first, for ADD-PATH).

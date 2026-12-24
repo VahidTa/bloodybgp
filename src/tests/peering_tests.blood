@@ -71,7 +71,7 @@ test "active dial scheduler selects non-passive peer and applies retry backoff" 
 }
 
 test "live TCP active-to-passive BGP-4 peering propagates routes and withdrawals" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let listener_a: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener_a)
         let listener_b: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -94,7 +94,7 @@ test "live TCP active-to-passive BGP-4 peering propagates routes and withdrawals
             http_port: 0u16,
         })
 
-        // Configure A to actively dial B over 127.0.0.1:port_b.
+        // Configure A to actively dial B over 127.0.0.1:port_b, and B to allow A by IP.
         let loopback_ip: u32 = parse_ipv4("127.0.0.1")?
         assert da.add_peer_with_retry(PeerConfig {
             peer_ip: loopback_ip,
@@ -104,6 +104,14 @@ test "live TCP active-to-passive BGP-4 peering propagates routes and withdrawals
             passive: false,
             description: "peer-b",
         }, 50u64)
+        assert db.add_peer(PeerConfig {
+            peer_ip: loopback_ip,
+            peer_port: port_a,
+            remote_as: 65001u32,
+            hold_time: 30u16,
+            passive: true,
+            description: "peer-a",
+        })
 
         let store_a: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move da)
         defer release_daemon_store(move store_a)

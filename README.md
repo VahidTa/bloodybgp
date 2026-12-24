@@ -9,7 +9,7 @@
 </div>
 
 > [!WARNING]
-> **Early & experimental.** BloodyBGP is built on pre-alpha [Blood](https://github.com/anomalyco/blood) (`0.0.21`), which may still break between releases. It includes a full routing core (codec, FSM, dual-stack RIB, policy engine, RPKI/RTR, BMP, Prometheus metrics, declarative config reload, and `bldctl`), but no kernel FIB integration yet.
+> **Early & experimental.** BloodyBGP is built on pre-alpha [Blood](https://github.com/anomalyco/blood) (`0.0.22`), which may still break between releases. It includes a full routing core (codec, FSM, dual-stack RIB, per-peer Adj-RIB-Out, policy engine, RPKI/RTR, BMP, Prometheus metrics, declarative config reload, and `bldctl`), but no kernel FIB integration yet.
 
 BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://github.com/osrg/rustybgp). It compiles to a tiny native binary with no garbage collector and no `unsafe` code.
 
@@ -37,14 +37,14 @@ BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://git
 
 - **BGP-4 & MP-BGP wire codec ([`src/packet/codec.blood`](src/packet/codec.blood))** — Encodes and decodes `OPEN`, `UPDATE`, `KEEPALIVE`, `NOTIFICATION`, and `ROUTE-REFRESH` (RFC 2918), including IPv4/IPv6 unicast (`MP_REACH_NLRI` / `MP_UNREACH_NLRI`, RFC 4760), extended-length attributes, 4-byte ASNs (RFC 6793), and zero-alloc RFC 7606 error handling (bitmask duplicate tracking, canonical flag checks, treat-as-withdraw, and attribute discard).
 - **Clean peer state machine ([`src/fsm/peer.blood`](src/fsm/peer.blood))** — A pure event-driven RFC 4271 FSM (`Idle` → `Established`) with `OPEN` validation, capability negotiation (IPv6, Route Refresh, 4-byte ASN, Graceful Restart RFC 4724, ADD-PATH RFC 7911), hold-time negotiation, per-peer max-prefix Cease protection, and `NOTIFICATION` generation.
-- **Dual-stack `u64`-keyed RIB & Route Reflector ([`src/table/rib.blood`](src/table/rib.blood))** — Stores IPv4 Adj-RIB-In/Loc-RIB entries keyed by packed `u64` prefixes plus IPv6 unicast entries with in-place updates, adaptive withdrawal (reverse index for sparse drops, sequential scan + `clear()`/`retain()` for bulk drops), Graceful Restart stale retention/EOR sweeping, and ADD-PATH multi-path selection. Runs RFC 4271 §9.1.2.2 + RFC 4456 best-path selection (`ORIGINATOR_ID`, `CLUSTER_LIST` loop prevention & tie-breaker), filters AS loops, prepends eBGP AS paths, rewrites eBGP next hops, and supports RR client reflection.
+- **Dual-stack `u64`-keyed RIB, Adj-RIB-Out & Route Reflector ([`src/table/rib.blood`](src/table/rib.blood), [`src/daemon/server.blood`](src/daemon/server.blood))** — Stores IPv4 Adj-RIB-In/Loc-RIB entries keyed by packed `u64` prefixes plus IPv6 unicast entries with in-place updates, adaptive withdrawal (reverse index for sparse drops, sequential scan + `clear()`/`retain()` for bulk drops), Graceful Restart stale retention/EOR sweeping, and ADD-PATH multi-path selection. Full-delta withdrawals (`withdraw_peer_delta` / `sweep_stale_peer_delta`) promote and announce backup paths on peer drop or GR expiration, while per-peer **Adj-RIB-Out** tracking sends explicit withdrawals whenever a best-path change is suppressed by export policy, split horizon, or live policy reload. Runs RFC 4271 §9.1.2.2 + RFC 4456 best-path selection (`ORIGINATOR_ID`, `CLUSTER_LIST` loop prevention & tie-breaker), filters AS loops, prepends eBGP AS paths, rewrites eBGP next hops, and supports RR client reflection.
 - **Route Policy Engine ([`src/table/policy.blood`](src/table/policy.blood))** — Evaluates pre-compiled IPv4/IPv6 import and export policy chains with `ge`/`le` prefix sets, structured AS-path matching, standard/extended (RFC 4360)/large (RFC 8092) community lists (`any`/`all`/`invert`), **RPKI origin validation state** (`valid`/`invalid`/`not-found`), neighbor/MED/local-pref/origin/family conditions, and in-place attribute rewrites (`local-pref`, `med` replace/add with clamping, AS-path prepend, community add/remove/replace, origin, next-hop). Updating a peer's policy automatically queues `ROUTE-REFRESH` or re-advertises the Loc-RIB.
 - **RPKI / RTR Origin Validation ([`src/rpki/roa.blood`](src/rpki/roa.blood), [`src/rpki/rtr.blood`](src/rpki/rtr.blood))** — Sorted dual-stack VRP table implementing RFC 6811 origin validation (`Valid`/`Invalid`/`NotFound`) with source isolation (`static` vs `rtr`), plus an RFC 8210 RTR v1/v0 PDU codec and background sync worker that automatically revalidates the RIB when VRPs change or expire.
 - **Declarative Config & Live Reload ([`src/config/config.blood`](src/config/config.blood))** — Loads JSON configs at startup (`--config` / `BLOODYBGP_CONFIG`, see [`examples/bloodybgp.json`](examples/bloodybgp.json)) and applies atomic live reloads via `POST /config/reload` — reconciling policies, peers, static ROAs, RTR caches, and BMP collectors without dropping unchanged `Established` sessions.
 - **Observability: BMP & Prometheus ([`src/bmp/bmp.blood`](src/bmp/bmp.blood), [`src/metrics/prometheus.blood`](src/metrics/prometheus.blood))** — Streams RFC 7854 BMP v3 frames (`Initiation`, `PeerUp`, `PeerDown`, `RouteMonitoring`, `StatsReport`, `Termination`) to configured TCP collectors and exposes Prometheus 0.0.4 metrics on `GET /metrics`.
-- **Concurrent peering & real timers ([`src/daemon/server.blood`](src/daemon/server.blood))** — Runs 4 parallel non-blocking peer workers alongside an active dial scheduler (`ConnectRetry` backoff), RPKI/RTR client worker, and BMP collector worker. Enforces live Keepalive and Hold timers and propagates route updates and withdrawals immediately.
+- **Event-driven `std.sys.Poll` BGP reactor ([`src/daemon/server.blood`](src/daemon/server.blood))** — Runs a single non-blocking `Poll` reactor with no fixed peer limit, buffered `send_from` TX queues that survive partial writes and `WouldBlock` on full tables, strict remote-IP peer matching via `getpeername` (unconfigured incoming peers are rejected), configurable bind address (`BLOODYBGP_LISTEN` / `listen_addr`), live Keepalive/Hold timers, and background RPKI/RTR and BMP workers.
 - **HTTP/JSON control API & `bldctl` CLI ([`src/api/http.blood`](src/api/http.blood), [`src/cli/bldctl.blood`](src/cli/bldctl.blood))** — GoBGP-style REST endpoints and a standalone pure-Blood CLI covering neighbors, dual-stack RIB/`adj-in`/`adj-out`, policies, RPKI/RTR, BMP, Prometheus metrics, and config reload.
-- **Easy to test ([Examples](#examples))** — 45 tests covering wire codec, FSM, RIB, policies, RFC extensions, HTTP API, `bldctl`, RPKI/RTR, BMP, metrics, config reload, and live loopback TCP peering/RTR/BMP sessions.
+- **Easy to test ([Examples](#examples))** — 52 tests covering wire codec, FSM, RIB, failover announcements, Adj-RIB-Out stale withdrawals, partial non-blocking `send_from`, strict IP peer auth, policies, RFC extensions, HTTP API, `bldctl`, RPKI/RTR, BMP, metrics, config reload, and live loopback TCP peering/large-table/RTR/BMP sessions.
 - **Explicit capability grants ([`workspace.blood`](workspace.blood))** — Blood gives dependencies zero host access by default; `workspace.blood` grants only what `http` and its transitive packages actually need.
 
 ## Quick start
@@ -78,6 +78,7 @@ Start with a declarative JSON config file via `--config <path>` / `-c <path>` (s
 | `--config` / `BLOODYBGP_CONFIG` | *(none)* | Path to declarative JSON config file |
 | `BLOODYBGP_AS` | `65001` | Local AS number |
 | `BLOODYBGP_ROUTER_ID` | `1.1.1.1` | BGP Identifier (IPv4) |
+| `BLOODYBGP_LISTEN` | `127.0.0.1` | IPv4 bind address for BGP & HTTP listeners (e.g. `0.0.0.0`) |
 | `BLOODYBGP_PORT` | `1790` | BGP-4 TCP listen port |
 | `BLOODYBGP_HTTP_PORT` | `8080` | HTTP control API port |
 
@@ -363,7 +364,8 @@ bloodybgp/
         ├── policy_tests.blood
         ├── milestone4_tests.blood
         ├── bldctl_tests.blood
-        └── milestone5_tests.blood
+        ├── milestone5_tests.blood
+        └── reliability_tests.blood
 ```
 
 ## Issues & license
