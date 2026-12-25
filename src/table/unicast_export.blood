@@ -10,9 +10,11 @@ pub fn v4_mapped_v6(ip: u32) -> Ipv6Addr {
 }
 
 /// `true` when our own address replaces the route's next hop: towards another AS, except for a local
-/// route with an explicit next hop, and wherever a local route leaves it unspecified.
-fn uses_self_next_hop(is_local: bool, unspecified: bool, peer_is_ibgp: bool) -> bool {
-    if is_local { unspecified } else { !peer_is_ibgp }
+/// route with an explicit next hop, and wherever a local route leaves it unspecified. A gateway from
+/// the kernel is not explicit, because the other AS may not reach it. The address of the peer never
+/// goes to that peer in a route of ours (RFC 4271 §5.1.3).
+fn uses_self_next_hop(is_local: bool, from_kernel: bool, unspecified: bool, is_peer: bool, peer_is_ibgp: bool) -> bool {
+    if is_local && !(from_kernel && !peer_is_ibgp) { unspecified || is_peer } else { !peer_is_ibgp }
 }
 
 /// Drop communities that must not cross an AS border (RFC 4360 §6, type bit 0x40).
@@ -107,7 +109,7 @@ fn v4_path_as_sent(
         // RFC 4271 §5.1.4: a MED from one neighboring AS stays out of others. Policy may set a new one.
         w.med = .None
     }
-    if uses_self_next_hop(w.is_local, w.next_hop == 0u32 && w.hop6 is .None, peer_is_ibgp) {
+    if uses_self_next_hop(w.is_local, w.path_id == KERNEL_PATH_ID, w.next_hop == 0u32 && w.hop6 is .None, w.hop6 is .None && w.next_hop == own.policy_address(peer_ip), peer_is_ibgp) {
         own.put_v4(mut w)
     } else {
         own.relay_v4(mut w)
@@ -144,7 +146,7 @@ fn v6_path_as_sent(
         // RFC 4271 §5.1.4: a MED from one neighboring AS stays out of others. Policy may set a new one.
         w.med = .None
     }
-    if uses_self_next_hop(w.is_local, w.next_hop == V6_UNSPECIFIED, peer_is_ibgp) {
+    if uses_self_next_hop(w.is_local, w.path_id == KERNEL_PATH_ID, w.next_hop == V6_UNSPECIFIED, own.peer_v6 == .Some(w.next_hop), peer_is_ibgp) {
         own.put_v6(mut w)
     } else {
         own.relay_v6(mut w)

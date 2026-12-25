@@ -101,6 +101,8 @@ pub struct OwnHops {
     /// IPv4 address of the peer for the `neighbor` condition of a policy, if its number in the route
     /// table is not that, or 0.
     pub peer_v4: u32 = 0u32,
+    /// IPv6 address of the peer.
+    pub peer_v6: Option<Ipv6Addr> = .None,
 }
 
 /// The address that the `neighbor` condition of an export policy compares.

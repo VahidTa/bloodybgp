@@ -134,7 +134,6 @@ test "kernel routes: our VRF device is made again for another table" {
     let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
     let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
     let _ = ft_vpn_step(mut d)
-    let _ = ft_vpn_step(mut d)
     let s: KernelSnapshot = KernelSnapshot { links: [KernelLink { index: 7u32, name: "red", up: true, vrf_table: .Some(100u32) }] }
     d.fib_load(s.clone())
     let _ = ft_vpn_step(mut d)
@@ -142,8 +141,8 @@ test "kernel routes: our VRF device is made again for another table" {
     let _ = tv_add(mut d, "red", 101u32, "65001:1", ["65001:1"], [])?
     d.fib_load(move s)
     let ops: Vec<str> = ft_vpn_step(mut d)
-    assert ops.contains("unvrf 7") && ops.contains("vrf red 101")
-    assert ft_vpn_step(mut d) == ["guard 101 false", "guard 101 true", "unguard 100 false", "unguard 100 true"]
+    assert ops.contains("unvrf 7") && ops.contains("vrf red 101") && ops.contains("guard 101 false") && ops.contains("guard 101 true")
+    assert ft_vpn_step(mut d) == ["unguard 100 false", "unguard 100 true"]
 }
 
 test "unnumbered: a renamed interface or a connection attempt to an old address ends" {

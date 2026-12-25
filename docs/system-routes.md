@@ -98,6 +98,8 @@ bldctl kernel enable --redistribute connect,static
 - Only routes in the main table apply. Link-local and loopback addresses do not apply.
 - Interfaces in a VRF and the VRF devices do not apply.
 - The metric of the kernel route becomes the MED.
+- The next hop of a directly connected network is the address of the session (RFC 4271, section 5.1.3). `bldctl global rib` shows it as `0.0.0.0` or `::`.
+- For a route with a gateway, internal peers get the gateway as the next hop. External peers get the address of the session.
 - A route that you added for the same prefix has priority.
 - To stop, use `--redistribute none`.
 
@@ -135,7 +137,7 @@ A [VRF](vrf.md) with an `id` gets its own kernel table. The traffic between the 
 BloodyBGP does these steps for you:
 
 - It creates the VRF device with the name of the VRF. If a VRF device with this name and table exists, BloodyBGP uses it.
-- It adds a route that rejects all traffic without a different route. Thus, no traffic goes from the VRF into the main table.
+- Before it creates the device, it adds a route that rejects all traffic without a different route. Thus, no traffic goes from the VRF into the main table.
 - It installs the L3VPN routes with the label of the other router.
 - It sends the received traffic with the label of the VRF to the VRF device.
 - It installs the routes from the [peers in the VRF](vrf.md#connect-a-customer-router) without a label.
@@ -143,6 +145,21 @@ BloodyBGP does these steps for you:
 - If Linux cannot remove the device, the route that rejects traffic stays. BloodyBGP tries again after 5 seconds.
 - When you change the `id` of the VRF, it removes the device and creates it again. Then you must do step 4 again.
 - When the daemon stops, the device stays, because the interfaces of customers are connected to it.
+
+> **Caution:** When a VRF device is removed, Linux moves its interfaces to the main table. The traffic of the customer then uses the main table. This occurs when you remove a VRF, or change its name or `id`. Before the change, set each interface of the customer to down:
+>
+> ```sh
+> sudo ip link set eth1 down
+> ```
+>
+> After the change, connect the interface to the new VRF, and set it to up:
+>
+> ```sh
+> sudo ip link set eth1 master red
+> sudo ip link set eth1 up
+> ```
+>
+> Linux removes the IPv6 addresses of an interface during these steps. Add them again.
 
 If the other router is not directly connected, the kernel route to it must have a label. Without this label, a router between the two cannot forward the traffic (RFC 4364). BloodyBGP does not install the route and shows the cause.
 

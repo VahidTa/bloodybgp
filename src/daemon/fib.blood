@@ -142,7 +142,7 @@ pub struct FibState {
     undone: Vec<FibOp> = [],
     undone_at_ms: u64 = 0u64,
     vrf_removed: Vec<str> = [],
-    /// What comes after a VRF device was made or removed, once the kernel has said so.
+    /// What comes after a VRF device was removed or could not be made, once the kernel has said so.
     follow: Vec<FibOp> = [],
     /// When to try again to remove a VRF device, or 0.
     vrf_retry_ms: u64 = 0u64,
@@ -616,6 +616,13 @@ pub fn DaemonState.fib_take_work(mut d: DaemonState, max: u64) -> Vec<FibOp> {
 /// Wait before a refused removal is tried again.
 const FIB_UNDONE_MS: u64 = 5_000u64
 
+/// The table gets its end before the device is there. Otherwise a packet or a connection could go on to
+/// the main table in between.
+fn add_vrf_ops(v: FibVrf, mut out: Vec<FibOp>) {
+    for v6 in [false, true] { out.push(.GuardVrf { name: v.name.clone(), table: v.table, v6 }) }
+    out.push(.AddVrf { name: v.name.clone(), table: v.table })
+}
+
 fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
     d.fib.vrf_dirty = false
     d.fib.vrf_retry_ms = 0u64
@@ -625,11 +632,11 @@ fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
         let link: Option<KernelLink> = .None
         for l in d.fib.links { if l.name == v.name { link = .Some(l.clone()) } }
         match link {
-            .None => out.push(.AddVrf { name: v.name.clone(), table: v.table }),
+            .None => add_vrf_ops(v, mut out),
             .Some(l) if !(l.vrf_table is .None) && l.vrf_table != .Some(v.table) && d.fib.vrf_created.contains(v.name) => {
                 // Our own device, for the table that the VRF had before.
                 out.push(.RemoveVrf { index: l.index, table: l.vrf_table ?? 0u32 })
-                out.push(.AddVrf { name: v.name.clone(), table: v.table })
+                add_vrf_ops(v, mut out)
                 d.log("VRF ${v.name}: a new device for table ${v.table}; add its interfaces to the VRF again")
             },
             .Some(l) if l.vrf_table != .Some(v.table) => {
@@ -687,12 +694,12 @@ pub fn DaemonState.fib_done(mut d: DaemonState, results: Vec<(FibOp, i32)>) {
             },
             .AddVrf { name, table } => {
                 if code == 0 {
-                    for v6 in [false, true] { d.fib.follow.push(.GuardVrf { name: name.clone(), table, v6 }) }
                     let _ = d.fib.vrf_created.insert(name.clone())
                     let _ = d.fib.vrf_errors.remove(name)
                     d.fib.resync = true
                 } else {
                     d.fib.vrf_errors.insert(name.clone(), "cannot create the VRF device: ${errno_text(code)}")
+                    for v6 in [false, true] { d.fib.follow.push(.UnguardVrf { table, v6 }) }
                 }
             },
             .GuardVrf { name, v6, .. } => {
@@ -726,7 +733,10 @@ pub fn DaemonState.fib_done(mut d: DaemonState, results: Vec<(FibOp, i32)>) {
 /// The end of the table may only go when the device is gone: until then packets still use the table.
 fn DaemonState.vrf_device_removed(mut d: DaemonState, index: u32, table: u32, code: i32) {
     if code == 0 || code == ERRNO_NODEV {
-        if table != 0u32 { for v6 in [false, true] { d.fib.follow.push(.UnguardVrf { table, v6 }) } }
+        // Another VRF can have the table by now, for example after a new name.
+        let used: bool = table == 0u32
+        for v in d.fib.vrfs { used = used || v.table == table }
+        if !used { for v6 in [false, true] { d.fib.follow.push(.UnguardVrf { table, v6 }) } }
         d.fib.resync = true
         return
     }
@@ -796,22 +806,17 @@ pub fn DaemonState.update_kernel_settings(mut d: DaemonState, req: KernelUpdateR
 
 // Kernel routes into BGP -------------------------------------------------------------------------
 
-fn FibState.address_on(f: FibState, index: u32, v6: bool) -> Option<IpKey> {
-    for a in f.addrs {
-        if a.index == index && a.addr.v6 == v6 && !a.addr.is_link_local() && !a.addr.is_loopback() { return .Some(a.addr) }
-    }
-    .None
-}
-
 /// Interface is up and not part of a VRF.
 fn FibState.is_main_link(f: FibState, index: u32) -> bool {
     for l in f.links { if l.index == index { return l.up && table_of_link(f.links, index) == 0u32 } }
     false
 }
 
+fn no_gateway(v6: bool) -> IpKey { if v6 { IpKey.v6(V6_UNSPECIFIED) } else { IpKey.v4(0u32) } }
+
 /// Prefix, next hop, and MED of every kernel route to announce. As in GoBGP and RustyBGP the kernel
-/// metric becomes the MED. The next hop of a connected network is our address in it (RFC 4271
-/// §5.1.3).
+/// metric becomes the MED. A network that is directly connected has no next hop: each session puts
+/// its own address there (RFC 4271 §5.1.3).
 fn FibState.to_redistribute(f: FibState) -> Map<IpNet, (IpKey, u32)> {
     let out: Map<IpNet, (IpKey, u32)> = Map.new()
     if !f.active { return out }
@@ -823,7 +828,7 @@ fn FibState.to_redistribute(f: FibState) -> Map<IpNet, (IpKey, u32)> {
         for a in f.addrs {
             if a.addr.is_link_local() || a.addr.is_loopback() || !f.is_main_link(a.index) { continue }
             let net: IpNet = IpNet.new(a.addr, a.len)
-            if !out.contains(net) { out.insert(net, (a.addr, 0u32)) }
+            if !out.contains(net) { out.insert(net, (no_gateway(a.addr.v6), 0u32)) }
         }
     }
     let connected: Set<IpNet> = Set.new<IpNet>()
@@ -832,11 +837,10 @@ fn FibState.to_redistribute(f: FibState) -> Map<IpNet, (IpKey, u32)> {
         if k.table != RT_TABLE_MAIN || connected.contains(k.dst) { return }
         for r in rs {
             if r.gone || r.kind != RTN_UNICAST || r.protocol == RTPROT_KERNEL || !protocols.contains(r.protocol) { continue }
-            let nh: Option<IpKey> = match r.gateway {
-                .Some(gw) if gw.v6 == k.dst.addr.v6 && !gw.is_link_local() => .Some(gw),
-                _ => f.address_on(r.oif, k.dst.addr.v6),
+            let ip: IpKey = match r.gateway {
+                .Some(gw) if gw.v6 == k.dst.addr.v6 && !gw.is_link_local() => gw,
+                _ => no_gateway(k.dst.addr.v6),
             }
-            let .Some(ip) = nh else { continue }
             if out.lookup(k.dst) is .Some(old) && old.1 <= r.metric { continue }
             out.insert(k.dst, (ip, r.metric))
         }

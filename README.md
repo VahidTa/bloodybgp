@@ -39,7 +39,7 @@ BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://git
 - **[API security](docs/api-security.md)** — one token protects both APIs, and the daemon refuses to open either on a non-loopback address without one. gRPC can use TLS.
 - **[Monitoring](docs/monitoring.md)** — Prometheus metrics and BMP (RFC 7854) to any number of collectors.
 - **[Declarative config](docs/configuration.md)** — one JSON file, validated as a whole and reloaded without dropping unchanged sessions.
-- **Tested** — 479 tests, set to run on every push, plus live runs on Linux, most of them against GoBGP 3.12 and 4.12: sessions, TCP MD5, TTL security, Graceful Restart, unnumbered peers, a route server, BFD, kernel routes, labelled VRF traffic, customer routers in VRFs and a table of a million routes.
+- **Tested** — 481 tests, set to run on every push, plus live runs on Linux, most of them against GoBGP 3.12 and 4.12: sessions, TCP MD5, TTL security, Graceful Restart, unnumbered peers, a route server, BFD, kernel routes, labelled VRF traffic, customer routers in VRFs and a table of a million routes.
 
 See [Supported RFCs](docs/supported-rfcs.md) for the full list, and [RFC differences](docs/rfc-support.md) for what is missing and where it deliberately differs from GoBGP and RustyBGP.
 

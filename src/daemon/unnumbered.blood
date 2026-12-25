@@ -107,7 +107,7 @@ fn DaemonState.has_unnumbered(d: DaemonState) -> bool {
 
 /// Our own next hops towards a peer, and what it accepts.
 pub fn DaemonState.session_hops(d: DaemonState, idx: u64) -> OwnHops {
-    let own: OwnHops = OwnHops { v4: d.session_self_v4(idx), v6: d.session_self_v6(idx), ext_v4: d.peers[idx].fsm.ext_next_hop_v4 }
+    let own: OwnHops = OwnHops { v4: d.session_self_v4(idx), v6: d.session_self_v6(idx), ext_v4: d.peers[idx].fsm.ext_next_hop_v4, peer_v6: d.peers[idx].config.peer_ip_v6 }
     if d.peers[idx].link is .Some(l) && d.peers[idx].local_addr is .Some(.V6Link { ip, ifindex }) {
         own.link = .Some(Hop6 { global: l.own_global, link: ip, ifindex })
     }
