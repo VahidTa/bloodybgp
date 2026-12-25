@@ -9,7 +9,7 @@ BloodyBGP supplies the gRPC API of GoBGP v4 (`api.GoBgpService`, version 4.12.0)
 The API is enabled by default at `127.0.0.1:50051`.
 
 ```sh
-./bloodybgp
+sudo ./bloodybgp
 gobgp global
 gobgp neighbor add 10.0.0.2 as 65002
 gobgp global rib add 192.0.2.0/24 nexthop 10.0.0.1 community 65001:100
@@ -203,7 +203,9 @@ You cannot add these attributes:
 - `DeletePath` with only a VRF removes the routes that you added to this VRF.
 - `ListPath` with the table type `VRF` and the name of the VRF shows all routes that the VRF accepts. A prefix has one entry for each route distinguisher. The IPv4 and IPv6 routes have no route distinguisher, label, or extended communities.
 - `best` shows the one route that the VRF selected for a prefix.
-- The field `vrf` of a peer is not supported.
+- To add a peer to a VRF, set `vrf` in `conf`. `replace_peer_asn` is the setting [`as_override`](vrf.md#sites-with-the-same-as-number). The full name of the peer is `<ip>@<vrf>`.
+- The API cannot express the Site of Origin. `UpdatePeer` keeps it.
+- `DeleteVrf` refuses a VRF that has peers with `FAILED_PRECONDITION`.
 
 ### Filters
 
@@ -214,7 +216,7 @@ You cannot add these attributes:
 | EVPN | `a-d`, `macadv`, `multicast`, `esi`, or `prefix` |
 | Flowspec, BGP-LS | No filter |
 
-The adj-in table shows only accepted routes, because BloodyBGP does not keep rejected routes. Thus, `received` is equal to `accepted`.
+The adj-in table shows only accepted routes. Thus, `received` is equal to `accepted`.
 
 BloodyBGP reads a table in small parts so that BGP can continue. Thus, routes can change while you read the table.
 
@@ -282,11 +284,11 @@ BloodyBGP obeys the RFCs first, then GoBGP v4.12.0, then RustyBGP.
 | `UpdatePeerGroup` with dynamic neighbors | They keep the old settings | They get the new settings | One group has one set of settings |
 | Peer without an AS number, also not in its group | Accepts all AS numbers | Refused. Only [dynamic neighbors](peer-groups.md#accept-all-as-numbers) can have all AS numbers | BloodyBGP must know if it connects to an internal or an external peer |
 | `StartBgp`, `StopBgp` | Start and stop BGP | Not available | BGP operates with the daemon |
-| Soft reset for import | Uses stored routes | Sends Route Refresh (RFC 2918) | BloodyBGP does not keep rejected routes |
+| Soft reset for import | Uses stored routes | Sends Route Refresh (RFC 2918) | BloodyBGP [keeps the received routes](route-policies.md#received-routes) only for some peers |
 | `enable_filtered` | Shows rejected routes | Refused | Same cause |
 | `communication` | Sent to the peer (RFC 9003) | Refused | Not supported |
 | `peer_address` for best routes and End-of-RIB events | Ignored | Used | Fewer unwanted events |
-| `init` for adj-in and End-of-RIB | Supported | Refused | BloodyBGP does not keep rejected routes |
+| `init` for adj-in and End-of-RIB | Supported | Refused | BloodyBGP [keeps the received routes](route-policies.md#received-routes) only for some peers |
 | Slow `WatchEvent` client | Events wait without a limit | Disconnected | Memory |
 
 ### Routes and policies

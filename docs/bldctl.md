@@ -39,6 +39,7 @@ The exit code is 0 if the command is successful. It is 1 if the daemon gives an 
 | `neighbor add <ip> as <asn> [options]` | Add a peer |
 | `neighbor add <ip> --peer-group <name> [options]` | Add a peer to a [peer group](peer-groups.md) |
 | `neighbor add interface <name> [as <asn>] [options]` | Add an [unnumbered peer](unnumbered.md) |
+| `neighbor add <ip> as <asn> --vrf <name> [options]` | Add a peer to a [VRF](vrf.md#connect-a-customer-router) |
 | `neighbor update <ip> [options]` | Change some settings of a peer |
 | `neighbor del <ip>` | Remove a peer |
 | `neighbor <ip> enable` | Enable a peer |
@@ -48,13 +49,15 @@ The exit code is 0 if the command is successful. It is 1 if the daemon gives an 
 | `neighbor <ip> adj-in [-a <family>]` | Show the routes from the peer |
 | `neighbor <ip> adj-out [-a <family>]` | Show the routes that the daemon sends to the peer |
 
+For a peer in a VRF, write `<ip>@<vrf>`, for example `192.168.1.2@red`.
+
 ### Options for a peer
 
 | `neighbor add` and `neighbor update` | Only `neighbor update` | Setting |
 |---|---|---|
 | `as <asn>` | | AS number |
 | `--peer-group <name>` | | [Peer group](peer-groups.md) |
-| `--port <port>` | | BGP port of the peer |
+| `--port <port>` | | BGP port of the peer. The default is 179 |
 | `--hold <seconds>` | | Hold time |
 | `--active` | `--passive` | Start the connection, or wait for it |
 | `--extended-next-hop` | `--no-extended-next-hop` | Use [IPv6 next hops](unnumbered.md#ipv4-routes-with-an-ipv6-next-hop) for IPv4 routes |
@@ -74,6 +77,8 @@ The exit code is 0 if the command is successful. It is 1 if the daemon gives an 
 | `--no-flowspec-validation` | `--flowspec-validation` | Flowspec validation |
 | `--prefix-sid` | `--no-prefix-sid` | Prefix-SID attribute with an external peer |
 | `--next-hop unchanged` or `self` | | Next hop of VPN, EVPN, and BGP-LS routes |
+| `--site-of-origin <as>:<number>` | `--no-site-of-origin` | [Site of Origin](vrf.md#customer-with-two-connections) of a peer in a VRF |
+| `--as-override` | `--no-as-override` | Replace the AS number of a [peer in a VRF](vrf.md#sites-with-the-same-as-number) |
 | `--password-file <file>` | `--no-password` | TCP MD5 password |
 | `--multihop <ttl>` | `--no-multihop` | Refer to [Multihop and TTL security](multihop-ttl.md) |
 | `--ttl-security <ttl>` | `--no-ttl-security` | Refer to [Multihop and TTL security](multihop-ttl.md) |
@@ -146,7 +151,7 @@ For VPN, EVPN, flowspec, and BGP-LS routes, refer to [Address families](address-
 |---|---|
 | `vrf` | Show the VRFs |
 | `vrf add <name> [id <table>] rd <rd> [rt import\|export\|both <rt>...]` | Add a VRF |
-| `vrf del <name>` | Remove a VRF and the routes that you added to it |
+| `vrf del <name>` | Remove a VRF and the routes that you added to it. The VRF must have no peers |
 | `vrf <name> rib` | Show the best routes of a VRF |
 | `vrf <name> rib add <prefix> [nexthop <ip>] [options]` | Add a route to a VRF |
 | `vrf <name> rib del <prefix>` | Remove a route that you added |

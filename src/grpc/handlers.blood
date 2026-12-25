@@ -64,6 +64,7 @@ fn DaemonState.grpc_add_peer(mut d: DaemonState, req: api.AddPeerRequest) fails 
     let spec: GrpcPeerSpec = grpc_peer_from_api(req.peer, d.local.local_as, d.local.router_id, .None)?
     if !spec.cfg.peer_group.is_empty() { return d.grpc_add_member(req.peer, spec)? }
     d.grpc_check_policies(spec.cfg)?
+    grpc_check_settings(d.neighbor_error(spec.cfg))?
     let addr: str = spec.cfg.addr_str()
     if !d.add_peer_with_retry(spec.cfg.clone(), spec.retry_ms) {
         fail grpc.Status.already_exists("neighbor $addr already exists")
@@ -107,7 +108,7 @@ fn grpc_do_list_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: a
 fn DaemonState.grpc_update_peer(mut d: DaemonState, req: api.UpdatePeerRequest, now_ms: u64) -> api.UpdatePeerResponse fails { grpc.Status } {
     let address: str = match req.peer {
         .Some(p) => match p.conf {
-            .Some(c) => if c.neighbor_interface.is_empty() { c.neighbor_address.clone() } else { c.neighbor_interface.clone() },
+            .Some(c) => if !c.vrf.is_empty() { "${c.neighbor_address}@${c.vrf}" } else if c.neighbor_interface.is_empty() { c.neighbor_address.clone() } else { c.neighbor_interface.clone() },
             .None => "",
         },
         .None => "",
@@ -116,6 +117,7 @@ fn DaemonState.grpc_update_peer(mut d: DaemonState, req: api.UpdatePeerRequest, 
     let old: PeerConfig = d.peers[i].config.clone()
     let (spec, own): (GrpcPeerSpec, UpdatePeerRequest) = d.grpc_changed_peer(i, req.peer)?
     d.grpc_check_policies(spec.cfg)?
+    grpc_check_settings(d.neighbor_error(spec.cfg))?
     let key: u32 = old.peer_ip
     d.peers[i].connect_retry_ms = spec.retry_ms
     let (_, needs_soft_reset_in): (bool, bool) = d.update_peer(i, spec.cfg, req.do_soft_reset_in, now_ms)
@@ -171,7 +173,10 @@ fn DaemonState.grpc_reset_peer(mut d: DaemonState, req: api.ResetPeerRequest, no
             targets.push(i)
         }
     }
-    for i in targets { d.reapply_peer_policy(i, inbound, outbound) }
+    for i in targets {
+        if inbound { d.ask_for_routes(i) }
+        d.reapply_peer_policy(i, false, outbound)
+    }
 }
 
 fn grpc_do_reset_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ResetPeerRequest, now_ms: u64, _wall_s: i64) fails { grpc.Status } {

@@ -20,6 +20,8 @@ fn DaemonState.family_export_ctx(d: DaemonState, idx: u64) -> FamilyExportCtx {
         next_hop: d.peers[idx].config.next_hop,
         own_address: d.local.router_id,
         transparent: d.peers[idx].config.route_server_client,
+        session_v4: d.session_self_v4(idx),
+        session_v6: d.session_self_v6(idx),
     }
 }
 
@@ -212,6 +214,7 @@ fn DaemonState.gr_sweep_unicast(mut d: DaemonState, idx: u64, mask: u16) {
         d.peers[idx].gr_deadline_ms = 0u64
     }
     d.long_lived_done(idx, due)
+    if !d.peers[idx].config.vrf.is_empty() { d.drop_family_mask(peer_ip, d.customer_bits(idx, due), true) }
     if (due & GR_V4_UNICAST) != 0u16 {
         d.broadcast_v4_changes(d.rib.sweep_stale_peer_changes(peer_ip))
         d.rs_broadcast_v4(d.rs_rib.sweep_stale_peer_changes(peer_ip), peer_ip)
@@ -252,7 +255,7 @@ fn DaemonState.drop_family_mask(mut d: DaemonState, peer_ip: u32, mask: u16, sta
 /// hold stale routes for ever. Long-lived routes have their own timer (RFC 9494 §4.2).
 fn DaemonState.gr_session_established(mut d: DaemonState, idx: u64, now_ms: u64) {
     let agreed: u16 = d.peers[idx].fsm.neg_families
-        | GR_V4_UNICAST
+        | (if d.peers[idx].fsm.supports_ipv4 { GR_V4_UNICAST } else { 0u16 })
         | (if d.peers[idx].fsm.supports_ipv6 { GR_V6_UNICAST } else { 0u16 })
     d.peers[idx].gr_forwarding = agreed
     let kept: u16 = if d.peers[idx].fsm.adv_gr_restart_time is .Some(_) {
@@ -288,13 +291,15 @@ fn DaemonState.gr_waiting(d: DaemonState, idx: u64) -> u16 {
 /// A session, or an attempt to set one up, ended. Routes are kept when an established session was cut
 /// without a NOTIFICATION. Sending or receiving one means normal BGP procedures (RFC 4724 §4), unless
 /// both sides support RFC 8538 and it was not a Hard Reset. A failed attempt changes nothing for routes
-/// kept from before, unless the operator or the prefix limit stopped the peer.
+/// kept from before, unless the operator, the prefix limit or a Hard Reset ends them.
 fn DaemonState.gr_session_down(mut d: DaemonState, idx: u64, reason: str, was_up: bool, now_ms: u64) {
     d.peers[idx].adj_rib_out_fam.clear()
     d.peers[idx].rs_sent_fam.clear()
     let peer_ip: u32 = d.peers[idx].config.peer_ip
     let stopped: bool = reason == "manual stop" || reason == "admin reset" || reason == "admin shutdown"
         || reason == "max prefixes exceeded"
+        // Also while the session is set up again (RFC 8538 §3.1: "all the routes ... are cleared").
+        || (d.peers[idx].fsm.hard_reset && reason != TCP_FAILED && !was_up)
     if !was_up && !stopped {
         return
     }
@@ -337,8 +342,9 @@ fn DaemonState.gr_session_down(mut d: DaemonState, idx: u64, reason: str, was_up
     d.peers[idx].gr_deadline_ms = if d.peers[idx].gr_active { deadline } else { 0u64 }
 
     let fam_keep: u16 = d.peers[idx].fsm.neg_families & keep
-    d.drop_family_mask(peer_ip, ALL_FAMILIES ^ fam_keep, false)
-    d.fam_rib.mark_peer_stale(peer_ip, fam_keep)
+    let customer_keep: u16 = d.customer_bits(idx, keep)
+    d.drop_family_mask(peer_ip, ALL_FAMILIES ^ (fam_keep | customer_keep), false)
+    d.fam_rib.mark_peer_stale(peer_ip, fam_keep | customer_keep)
     d.rs_fam.mark_peer_stale(peer_ip, fam_keep)
     d.peers[idx].fam_gr_mask = fam_keep
     d.peers[idx].fam_gr_deadline_ms = deadline

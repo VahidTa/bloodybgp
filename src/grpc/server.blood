@@ -84,6 +84,8 @@ struct GrpcConn {
     session: GrpcSession,
     watched: std.sys.Interest,
     last_write_ms: u64,
+    /// The last turn stopped before the end of the input.
+    unread: bool = false,
 }
 
 /// What a turn on a connection asks for.
@@ -192,7 +194,7 @@ fn grpc_turn(
     now_ms: u64,
     wall_s: i64,
 ) -> (Option<GrpcConn>, bool) needs { std.sys.Net, std.sys.Random } {
-    let GrpcConn { token, wire, session, watched, last_write_ms } = conn
+    let GrpcConn { token, wire, session, watched, last_write_ms, unread } = conn
     let turn: GrpcTurn = GrpcTurn {}
     let just_opened: bool = false
 
@@ -221,12 +223,14 @@ fn grpc_turn(
     }
     let secure: bool = ready is .Secure { .. }
     // The first request may have arrived together with the end of the handshake.
-    let input: bool = readable || (secure && just_opened)
+    let input: bool = readable || unread || (secure && just_opened)
+    // Records already decrypted into the TLS buffer do not make the socket readable again, so remember
+    // that the input was not read to its end.
+    let more_input: bool = input
 
     let reads: u64 = 0u64
     while input && turn.alive && session.wants_input() {
         if reads >= GRPC_READS_PER_TURN {
-            // Records already decrypted into the TLS buffer do not make the socket readable again.
             turn.again = true
             break
         }
@@ -236,7 +240,10 @@ fn grpc_turn(
         ready = move next
         match io {
             .Moved(_) => session.receive(store, auth, mut usage, rx.view_of(), now_ms, wall_s),
-            .Blocked => break,
+            .Blocked => {
+                more_input = false
+                break
+            },
             .Closed => turn.alive = false,
         }
     }
@@ -289,7 +296,9 @@ fn grpc_turn(
     if (session.closing && !unsent && !tls_pending) || now_ms >= last_write_ms + GRPC_WRITE_STALL_MS {
         turn.alive = false
     }
-    let kept: GrpcConn = GrpcConn { token, wire: move ready, session: move session, watched, last_write_ms }
+    // Input can go on as soon as the session takes it again.
+    if more_input && session.wants_input() { turn.again = true }
+    let kept: GrpcConn = GrpcConn { token, wire: move ready, session: move session, watched, last_write_ms, unread: more_input }
     if !turn.alive {
         grpc_drop_conn(store, mut usage, move kept)
         return (.None, false)

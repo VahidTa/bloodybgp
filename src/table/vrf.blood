@@ -48,7 +48,7 @@ fn Vrf.owns_nlri(v: Vrf, n: FamilyNlri) -> bool {
 /// Whether a VPN route belongs in this VRF. Its own routes do, whatever the import targets are: the
 /// customer sites on this router reach each other without a route target (RFC 4364 §4.3.2).
 pub fn Vrf.takes(v: Vrf, p: FamilyPath) -> bool {
-    v.can_import(p.ext_communities) || v.owns(p)
+    v.can_import(p.ext_communities) || v.owns(p) || (p.vrf_label != 0u32 && p.vrf_label == v.label)
 }
 
 fn vpn_nlri_rd(n: FamilyNlri) -> Option<u64> {

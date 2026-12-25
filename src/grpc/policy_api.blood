@@ -257,6 +257,12 @@ fn grpc_check_set(s: api.DefinedSet) fails { grpc.Status } {
     }
 }
 
+fn grpc_rule_set<R: Eq + Hash + std.Clone>(rules: Vec<R>) -> Set<R> {
+    let out: Set<R> = Set.new<R>()
+    for r in rules { let _ = out.insert(r.clone()) }
+    out
+}
+
 /// `AddDefinedSet`: add entries to a set, creating it if needed, or replace its contents.
 pub fn GrpcPolicyTxn.add_set(mut t: GrpcPolicyTxn, s: api.DefinedSet, replace: bool) fails { grpc.Status } {
     grpc_check_set(s)?
@@ -267,11 +273,13 @@ pub fn GrpcPolicyTxn.add_set(mut t: GrpcPolicyTxn, s: api.DefinedSet, replace: b
         let add: PrefixSet = grpc_rules_from_api(s.prefixes, s.name)?
         if !replace && t.eng.get_prefix_set(s.name) is .Some(old) {
             let merged: PrefixSet = old.clone()
+            let known4: Set<PrefixRule> = grpc_rule_set<PrefixRule>(merged.v4)
+            let known6: Set<Ipv6PrefixRule> = grpc_rule_set<Ipv6PrefixRule>(merged.v6)
             for r in add.v4 {
-                if !merged.v4.contains(r) { merged.v4.push(r) }
+                if known4.insert(r) { merged.v4.push(r) }
             }
             for r in add.v6 {
-                if !merged.v6.contains(r) { merged.v6.push(r) }
+                if known6.insert(r) { merged.v6.push(r) }
             }
             if merged.v4.len() + merged.v6.len() > GRPC_MAX_SET_ENTRIES {
                 fail grpc.Status.resource_exhausted("a defined set can have at most $GRPC_MAX_SET_ENTRIES entries")
@@ -286,9 +294,10 @@ pub fn GrpcPolicyTxn.add_set(mut t: GrpcPolicyTxn, s: api.DefinedSet, replace: b
     if !replace && at is .Some(i) {
         list = t.cat.sets[i].list.clone()
     }
+    let known: Set<str> = grpc_name_set(list)
     for raw in s.list {
         let e: str = grpc_canonical_entry(s.defined_type, raw)?
-        if !list.contains(e) { list.push(e) }
+        if known.insert(e.clone()) { list.push(e) }
     }
     if list.len() > GRPC_MAX_SET_ENTRIES {
         fail grpc.Status.resource_exhausted("a defined set can have at most $GRPC_MAX_SET_ENTRIES entries")
@@ -298,6 +307,12 @@ pub fn GrpcPolicyTxn.add_set(mut t: GrpcPolicyTxn, s: api.DefinedSet, replace: b
         .Some(i) => t.cat.sets[i] = set,
         .None => t.cat.sets.push(set),
     }
+}
+
+fn grpc_name_set(list: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    for e in list { let _ = out.insert(e.clone()) }
+    out
 }
 
 fn grpc_uses_set(c: api.Conditions, kind: api.DefinedType, name: str) -> bool {
@@ -350,17 +365,21 @@ pub fn GrpcPolicyTxn.delete_set(mut t: GrpcPolicyTxn, s: api.DefinedSet, whole: 
         }
         let del: PrefixSet = grpc_rules_from_api(s.prefixes, s.name)?
         let next: PrefixSet = PrefixSet { name: s.name.clone(), v4: [], v6: [] }
+        let old4: Set<PrefixRule> = grpc_rule_set<PrefixRule>(old.v4)
+        let old6: Set<Ipv6PrefixRule> = grpc_rule_set<Ipv6PrefixRule>(old.v6)
+        let del4: Set<PrefixRule> = grpc_rule_set<PrefixRule>(del.v4)
+        let del6: Set<Ipv6PrefixRule> = grpc_rule_set<Ipv6PrefixRule>(del.v6)
         for r in del.v4 {
-            if !old.v4.contains(r) { fail grpc.Status.not_found("${r.prefix.to_cidr()} ${r.min_len}..${r.max_len} is not in prefix set ${s.name}") }
+            if !old4.contains(r) { fail grpc.Status.not_found("${r.prefix.to_cidr()} ${r.min_len}..${r.max_len} is not in prefix set ${s.name}") }
         }
         for r in del.v6 {
-            if !old.v6.contains(r) { fail grpc.Status.not_found("${r.prefix.to_cidr()} ${r.min_len}..${r.max_len} is not in prefix set ${s.name}") }
+            if !old6.contains(r) { fail grpc.Status.not_found("${r.prefix.to_cidr()} ${r.min_len}..${r.max_len} is not in prefix set ${s.name}") }
         }
         for r in old.v4 {
-            if !del.v4.contains(r) { next.v4.push(r) }
+            if !del4.contains(r) { next.v4.push(r) }
         }
         for r in old.v6 {
-            if !del.v6.contains(r) { next.v6.push(r) }
+            if !del6.contains(r) { next.v6.push(r) }
         }
         t.eng.upsert_prefix_set(next.clone())
         return
@@ -372,13 +391,14 @@ pub fn GrpcPolicyTxn.delete_set(mut t: GrpcPolicyTxn, s: api.DefinedSet, whole: 
         let _ = try std.Vec.remove(mut t.cat.sets, i)
         return
     }
-    let del: Vec<str> = []
+    let del: Set<str> = Set.new<str>()
+    let known: Set<str> = grpc_name_set(t.cat.sets[i].list)
     for raw in s.list {
         let e: str = grpc_canonical_entry(s.defined_type, raw)?
-        if !t.cat.sets[i].list.contains(e) {
+        if !known.contains(e) {
             fail grpc.Status.not_found("$raw is not in defined set ${s.name}")
         }
-        del.push(e)
+        let _ = del.insert(e)
     }
     let kept: Vec<str> = []
     for e in t.cat.sets[i].list {
@@ -435,7 +455,7 @@ fn GrpcPolicyTxn.compile_conditions(t: GrpcPolicyTxn, c: api.Conditions) -> Vec<
         if option is .All {
             fail grpc.Status.invalid_argument("prefix_set.type must be ANY or INVERT")
         }
-        if t.eng.get_prefix_set(m.name) is .None {
+        if !t.eng.has_prefix_set(m.name) {
             fail grpc.Status.not_found("prefix set ${m.name} not found")
         }
         out.push(.PrefixSet { name: m.name.clone(), option })
@@ -1451,6 +1471,11 @@ pub fn DaemonState.grpc_set_policies(mut d: DaemonState, req: api.SetPoliciesReq
         if key == GRPC_GLOBAL_NAME {
             if side { global_in = pa } else { global_out = pa }
         }
+    }
+
+    // Peer groups are not part of the request, and must not be left with policies that do not exist.
+    if group_with_policy(d.peer_groups, { n => !t.eng.has_policy(n) }) is .Some(user) {
+        fail grpc.Status.failed_precondition("$user uses a policy that is not in the request")
     }
 
     let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()

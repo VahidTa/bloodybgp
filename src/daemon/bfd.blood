@@ -142,7 +142,7 @@ fn BfdTable.select(t: BfdTable, d: BfdDatagram, p: BfdPacket) -> Option<u64> {
         let found: bool = if p.your_discr != 0u32 {
             e.session.local_discr == p.your_discr
         } else {
-            e.spec.peer == d.src && (d.dst is .None || d.dst == .Some(e.local)) && (e.ifindex == 0u32 || e.ifindex == d.ifindex)
+            e.spec.peer.unscoped() == d.src && (d.dst is .None || d.dst == .Some(e.local.unscoped())) && (e.ifindex == 0u32 || e.ifindex == d.ifindex)
         }
         // Without this, a packet to the multihop port could avoid the TTL check of a single-hop session.
         if found && e.spec.multihop == d.multihop { return .Some(i) }
@@ -306,7 +306,7 @@ pub fn DaemonState.bfd_wanted(mut d: DaemonState, running_ms: u64) -> Vec<BfdSpe
         }
         if d.peers[i].session_up && d.peers[i].local_addr is .Some(addr) {
             // The interface of a link-local address is in the specification.
-            d.peers[i].bfd_source = .Some(if addr is .V6Link { ip, .. } { .V6(ip) } else { addr })
+            d.peers[i].bfd_source = .Some(addr.unscoped())
         }
         let c: PeerConfig = d.peers[i].config
         if c.admin_down { continue }

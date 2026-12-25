@@ -46,12 +46,16 @@ fn NextHopTracker.learn(mut t: NextHopTracker, results: Map<IpKey, bool>) -> Map
 }
 
 /// Next hop of a route in another family, for the families where it is used to forward packets to
-/// it: VPN routes, as in GoBGP. A 32-octet next hop starts with the global address (RFC 2545 §3).
+/// it: VPN routes, as in GoBGP. The next hop of a customer route is in the VRF. A 32-octet next hop starts with the global address (RFC 2545 §3).
 pub fn FamilyPath.tracked_next_hop(p: FamilyPath) -> Option<IpKey> {
     if p.is_local || !family_is_vpn(p.nlri.family) { return .None }
     let n: u64 = if p.next_hop.len() == 32u64 { 16u64 } else { p.next_hop.len() }
     match IpKey.from_octets(p.next_hop.view_of()[0u64..n]) {
-        .Some(ip) => .Some(ip.unmapped()),
+        .Some(ip) => {
+            let k: IpKey = ip.unmapped()
+            k.table = p.vrf_table
+            .Some(k)
+        },
         .None => .None,
     }
 }

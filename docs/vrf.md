@@ -48,7 +48,7 @@ In the configuration file:
 ] }
 ```
 
-After a reload, a VRF keeps its label and its routes if only `import_rt` is different. If a different field changed, BloodyBGP removes the VRF and adds it again. Then you must add its routes again.
+After a reload, a VRF keeps its label and its routes if only `import_rt` is different. If a different field changed, BloodyBGP removes the VRF and adds it again. Then you must add its routes again, and the sessions of its peers start again.
 
 ## Add and remove routes
 
@@ -75,6 +75,63 @@ curl -X POST http://127.0.0.1:8080/rib -H "Content-Type: application/json" \
 
 The next hop `0.0.0.0` means the router ID.
 
+## Connect a customer router
+
+A customer router (CE) can be a peer in a VRF. The session is a usual external session with IPv4 unicast and IPv6 unicast.
+
+1. If the VRF has an `id`, connect the interface of the customer to the VRF. Refer to [System routes](system-routes.md#vrfs).
+2. Add the peer with the name of the VRF:
+
+   ```sh
+   bldctl neighbor add 192.168.1.2 as 65010 --vrf red
+   ```
+
+3. Show the peer:
+
+   ```sh
+   bldctl neighbor 192.168.1.2@red
+   ```
+
+In the configuration file:
+
+```json
+{ "peers": [
+  { "peer_ip": "192.168.1.2", "vrf": "red", "remote_as": 65010 }
+] }
+```
+
+The full name of such a peer is `<ip>@<vrf>`. Peers in different VRFs can have the same address. You can write only the address if no other peer has it.
+
+BloodyBGP does these steps with the routes:
+
+- It removes the route targets that the CE sent. A CE must not select the VRFs that get its routes (RFC 4364, section 4.3.1). Other communities stay.
+- It adds the RD, the label, and the export route targets of the VRF. The other routers get the routes as L3VPN routes, with the router ID as the next hop.
+- It sends the best routes of the VRF to the CE as unicast routes, without route targets. The next hop is the address of the session.
+- It sends no route back to the CE that sent it.
+
+If the VRF has an `id`, BloodyBGP accepts connections for the VRF only from the interfaces of the VRF. This function operates only on Linux 5.0 or later. If the VRF has no `id`, its peers use the main routing table.
+
+### Customer with two connections
+
+A site can connect to more than one router of the provider. Give all these connections the same Site of Origin. BloodyBGP then does not send the routes of the site back to the site (RFC 4364, section 8).
+
+```sh
+bldctl neighbor update 192.168.1.2@red --site-of-origin 65001:7
+```
+
+- The format is the same as the format of a route target.
+- BloodyBGP replaces a Site of Origin that the CE sends.
+
+### Sites with the same AS number
+
+A CE refuses routes that contain its own AS number. If two sites of a customer have the same AS number, use `as_override`. BloodyBGP then replaces the AS number of the CE with its own AS number, in the routes to this CE.
+
+```sh
+bldctl neighbor update 192.168.1.2@red --as-override
+```
+
+> **Caution:** `as_override` disables the loop detection of the CE. If the site has two connections, also set the Site of Origin.
+
 ## Show the routes
 
 ```sh
@@ -85,6 +142,7 @@ The list has the best route of each prefix. A VRF gets these routes:
 
 - the L3VPN routes that have one of its import route targets
 - the routes that you added to this VRF, with all route targets
+- the routes from the peers in this VRF, with all route targets
 
 Many routers can send the same prefix, each with a different RD. BloodyBGP compares the routes of all RDs and selects one. If this route goes away, BloodyBGP immediately selects the subsequent one.
 
@@ -96,7 +154,9 @@ EVPN routes do not go into this list. To show them, use `bldctl global rib -a ev
 bldctl vrf del red
 ```
 
-BloodyBGP also withdraws the routes that you added to this VRF. The routes from the peers stay in the VPN tables.
+BloodyBGP also withdraws the routes that you added to this VRF. The L3VPN routes from the peers stay in the VPN tables.
+
+BloodyBGP refuses to remove a VRF that has peers. Remove the peers first.
 
 ## Use the gRPC API
 
@@ -113,7 +173,8 @@ Refer to [gRPC API](grpc-api.md#vrfs) for the calls.
 
 ## Limits
 
-- A peer cannot be a member of a VRF. Its unicast routes always go into the global table.
+- A peer in a VRF must be an external peer. An internal session in a VRF needs RFC 6368, and BloodyBGP does not support it.
+- A peer in a VRF has only the two unicast families. ADD-PATH and BFD are not supported for it. It cannot be an unnumbered peer, a dynamic neighbor, a route reflector client, or a route server client.
 - BloodyBGP does not copy routes between the global table and a VRF.
 - Flowspec routes in a VRF (SAFI 134) are not supported.
 - Route target constraint (RFC 4684) is not supported. A peer receives the L3VPN routes of all VRFs.
@@ -126,6 +187,8 @@ Refer to [gRPC API](grpc-api.md#vrfs) for the calls.
 | Best route of a prefix with more than one RD | RustyBGP compares only the routes of one RD | All RDs are compared | RFC 4364 |
 | Routes that you added to a VRF | They must have an import route target | They are always in their VRF | RFC 4364: the sites of one router do not need a route target |
 | Label | GoBGP uses 0 if Zebra does not operate | From 16 | RFC 3032: 0 is a reserved label |
+| Extended communities from a CE | GoBGP removes all of them | Only the route targets are removed | RFC 4364, section 4.3.1 |
+| Routes of a site that go back to the site | GoBGP has no Site of Origin setting | `site_of_origin` prevents this | RFC 4364, section 8 |
 | `id` of two VRFs | Can be the same | Must be different | One Linux table can have the routes of only one VRF |
 | Incorrect name | Permitted | Refused | Linux cannot use such a name for a device |
 | Same RD and prefix in two VRFs | The second route replaces the first one | Refused | The first VRF must not lose its route |

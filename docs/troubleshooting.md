@@ -89,7 +89,8 @@ BloodyBGP accepts connections only from the addresses in its configuration. The 
 
 | Message | Correction |
 |---|---|
-| `failed to bind` | A different program uses the port. Stop the program or use a different port. |
+| `failed to bind` with `Permission denied` | Refer to [Permission for port 179](installation.md#permission-for-port-179). |
+| Other `failed to bind` messages | A different program uses the port. Stop the program or use a different port. |
 | `refusing to start the HTTP API on non-loopback address ... without authentication` | Set an API token, or set `BLOODYBGP_HTTP_LISTEN=127.0.0.1`. |
 | `the API token is too short` | Use a token with 16 characters or more. |
 | `auth_password needs TCP MD5 support` | Remove the password, or run the daemon on Linux. |

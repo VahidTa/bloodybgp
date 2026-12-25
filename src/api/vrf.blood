@@ -235,7 +235,11 @@ fn handle_vrf_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
     match req.route_id() {
         37u32 => http.Response.json(200u16, std.sync.Shared.with_mutex(store, { d => d.vrf_views() })),
         38u32 => handle_vrf_post(store, req),
-        39u32 => if std.sync.Shared.with_mutex(store, { mut d => d.delete_vrf(name) }) { http.Response.no_content() } else { vrf_not_found(name) },
+        39u32 => match std.sync.Shared.with_mutex(store, { mut d => d.delete_unused_vrf(name) }) {
+            .Ok(true) => http.Response.no_content(),
+            .Ok(false) => vrf_not_found(name),
+            .Err((code, why)) => http.Response.error_json(409u16, code, why),
+        },
         _ => {
             let views: Option<Vec<FamilyRouteView>> = std.sync.Shared.with_mutex(store, { d =>
                 if d.vrf_index(name) is .None { .None } else { .Some(d.family_views(d.vrf_routes(name))) }

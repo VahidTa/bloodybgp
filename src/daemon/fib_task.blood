@@ -78,6 +78,21 @@ fn read_netlink(fd: std.os.Fd) -> Vec<KernelEvent> needs { std.os.Libc } fails {
     }
 }
 
+/// Hand a request to the kernel. A signal, or a full buffer, is no reason to give up.
+fn write_netlink(fd: std.os.Fd, bytes: Vec<u8>) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let waits: u64 = 0u64
+    loop {
+        match (try std.os.Libc.write(fd.borrow().raw_fd(), bytes.view_of())) {
+            .Ok(_) => return,
+            .Err(std.os.Errno { code }) => {
+                if code != ERRNO_INTR && code != ERRNO_AGAIN || waits >= 200u64 { fail std.os.Errno { code } }
+                if code == ERRNO_AGAIN { let _ = try std.tasks.sleep(std.time.millis(5i64)) }
+                waits += 1u64
+            },
+        }
+    }
+}
+
 /// Netlink request socket with its sequence number.
 linear struct NlRequests {
     fd: std.os.Fd,
@@ -92,13 +107,15 @@ fn NlRequests.next_seq(mut q: NlRequests) -> u32 {
 /// Send requests and collect one answer for each sequence number from `first`. The kernel handles
 /// them while they are being sent, so the answers are there at once.
 fn NlRequests.exchange(q: NlRequests, bytes: Vec<u8>, first: u32, count: u64) -> Vec<i32> needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
-    let _ = std.os.Libc.write(q.fd.borrow().raw_fd(), bytes.view_of())?
+    write_netlink(q.fd, bytes)?
     let codes: Vec<i32> = Vec.with_capacity<i32>(count)
     for _ in 0u64..count { codes.push(-1) }
     let left: u64 = count
     let waits: u64 = 0u64
     loop {
         for ev in read_netlink(q.fd)? {
+            // Answers are gone, so nobody knows what the kernel did: start again from its tables.
+            if ev is .Lost { fail std.os.Errno { code: ERRNO_NOBUFS } }
             if ev is .Ack { seq, errno } && seq >= first && (seq - first).to_u64() < count {
                 let i: u64 = (seq - first).to_u64()
                 if codes[i] == -1 { left -= 1u64 }
@@ -116,14 +133,15 @@ fn NlRequests.exchange(q: NlRequests, bytes: Vec<u8>, first: u32, count: u64) ->
 fn NlRequests.dump(mut q: NlRequests, typ: u16, family: u8, mut into: KernelSnapshot) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
     let seq: u32 = q.next_seq()
     let ask: Vec<u8> = encode_dump(typ, family, seq)
-    let _ = std.os.Libc.write(q.fd.borrow().raw_fd(), ask.view_of())?
+    write_netlink(q.fd, ask)?
     let intact: bool = true
     let waits: u64 = 0u64
     loop {
         for ev in read_netlink(q.fd)? {
             match ev {
-                .Done { .. } => return intact,
-                .Ack { errno, .. } => fail std.os.Errno { code: errno },
+                // The end of an earlier listing, or a late answer, is not about this one.
+                .Done { seq: of } => if of == seq { return intact },
+                .Ack { seq: of, errno } => if of == seq && errno != 0 { fail std.os.Errno { code: errno } },
                 .Lost => intact = false,
                 _ => into.add(ev.clone()),
             }
@@ -142,11 +160,19 @@ fn NlRequests.snapshot(mut q: NlRequests) -> KernelSnapshot needs { std.os.Libc,
         whole = q.dump(RTM_GETADDR, AF_UNSPEC, mut s)? && whole
         whole = q.dump(RTM_GETROUTE, AF_INET, mut s)? && whole
         // A host may have IPv6 switched off.
-        whole = (match (try q.dump(RTM_GETROUTE, AF_INET6, mut s)) { .Ok(ok) => ok, .Err(_) => true }) && whole
+        whole = (match (try q.dump(RTM_GETROUTE, AF_INET6, mut s)) {
+            .Ok(ok) => ok,
+            .Err(std.os.Errno { code }) => if without_ipv6(code) { true } else { fail std.os.Errno { code } },
+        }) && whole
         tries += 1u64
         // Tables that never stand still are used as they are; the events correct them.
         if whole || tries >= 5u64 { return s }
     }
+}
+
+/// The kernel says that it does not have IPv6: EPROTONOSUPPORT, EOPNOTSUPP or EAFNOSUPPORT.
+fn without_ipv6(code: i32) -> bool {
+    code == 93 || code == 95 || code == 97
 }
 
 /// End lookups in a VRF table, so that packets do not go on to the main table and leave the VPN.
@@ -165,7 +191,9 @@ fn encode_fib_op(op: FibOp, seq: u32) -> Vec<u8> {
         }, seq),
         .Remove { key, metric } => encode_route_del(key.table, key.dst, RTPROT_BGP, metric, seq),
         .AddVrf { name, table } => encode_vrf_add(name, table, seq),
+        .GuardVrf { table, v6, .. } => encode_route_set(vrf_guard(table, v6), seq),
         .RemoveVrf { index, .. } => encode_link_del(index, seq),
+        .UnguardVrf { table, v6 } => encode_route_del(table, vrf_guard(table, v6).dst, RTPROT_STATIC, VRF_UNREACHABLE_METRIC, seq),
         .LinkUp { index } => encode_link_up(index, seq),
         .SetLabel { label, index } => encode_label_set(label, index, seq),
         .RemoveLabel { label } => encode_label_del(label, seq),
@@ -184,19 +212,6 @@ fn NlRequests.apply(mut q: NlRequests, ops: Vec<FibOp>) -> Vec<(FibOp, i32)> nee
         let codes: Vec<i32> = q.exchange(bytes, first, end - at)?
         for i in at..end { out.push((ops[i].clone(), codes[i - at])) }
         at = end
-    }
-    // Follow-up for VRF devices; a failure here leaves the VRF usable.
-    for (op, code) in out {
-        if code != 0 { continue }
-        for v6 in [false, true] {
-            if op is .AddVrf { table, .. } {
-                let seq: u32 = q.next_seq()
-                let _ = try q.exchange(encode_route_set(vrf_guard(table, v6), seq), seq, 1u64)
-            } else if op is .RemoveVrf { table, .. } && table != 0u32 {
-                let seq: u32 = q.next_seq()
-                let _ = try q.exchange(encode_route_del(table, vrf_guard(table, v6).dst, RTPROT_STATIC, VRF_UNREACHABLE_METRIC, seq), seq, 1u64)
-            }
-        }
     }
     out
 }

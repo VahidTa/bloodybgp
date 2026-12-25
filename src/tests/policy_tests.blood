@@ -386,6 +386,11 @@ test "HTTP control API: policy CRUD, peer assignment, error codes, and ROUTE-REF
         assert g.policy_count == 1u64
         assert g.prefix_set_count == 1u64
 
+        // A policy or a prefix set that is in use stays.
+        assert http.call(http.Method.Delete, "/policies/edge-in").status == 409u16
+        assert http.call(http.Method.Delete, "/policies/prefix-sets/block-bogon").status == 409u16
+        assert http.call(http.Method.Post, "/peers/10.0.0.2/policy", "Content-Type: application/json\r\n", r#"{"import_policies":[]}"#).status == 200u16
+
         // Delete policy & prefix set
         assert http.call(http.Method.Delete, "/policies/edge-in").status == 204u16
         assert http.call(http.Method.Delete, "/policies/edge-in").status == 404u16

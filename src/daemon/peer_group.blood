@@ -38,7 +38,7 @@ fn DaemonState.neighbor_config(d: DaemonState, groups: Vec<PeerGroup>, i: u64, o
             let out: PeerConfig = c.clone()
             // An IPv6 neighbor may have another internal key than its address suggests.
             out.peer_ip = d.peers[i].config.peer_ip
-            if route_server_error(out, d.local.local_as) is .Some(why) { return .Err(why.clone()) }
+            if d.neighbor_error(out) is .Some(why) { return .Err(why.clone()) }
             .Ok(out)
         },
         .Err(why) => .Err(why.clone()),
@@ -97,7 +97,7 @@ pub fn DaemonState.add_neighbor(mut d: DaemonState, r: AddPeerRequest) -> Result
         .Err(why) => return .Err(why.clone()),
     }
     if unknown_policy_error(d.policy, cfg) is .Some(why) { return .Err(why.clone()) }
-    if route_server_error(cfg, d.local.local_as) is .Some(why) { return .Err(why.clone()) }
+    if d.neighbor_error(cfg) is .Some(why) { return .Err(why.clone()) }
     if !d.add_peer(move cfg) {
         return .Err(("peer_exists", "peer already configured"))
     }

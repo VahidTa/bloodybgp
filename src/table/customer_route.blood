@@ -1,0 +1,205 @@
+/// Routes of customer routers (CEs) in a VRF. A CE speaks IPv4 and IPv6 unicast; its routes are kept as
+/// VPN routes with the route distinguisher, the label and the export targets of the VRF
+/// (RFC 4364 §4.3.1), and what it gets are the routes of the VRF as unicast routes again (§8).
+namespace bloodybgp
+
+/// The VRF a neighbor belongs to, and which site is behind the neighbor (RFC 4364 §7).
+@derive(Eq, Show)
+pub struct CustomerSite {
+    pub vrf: Vrf,
+    pub site_of_origin: Option<ExtCommunity> = .None,
+}
+
+/// What has to be known of a CE to send it a route.
+@derive(Copy, Eq, Show)
+pub struct CustomerPeer {
+    pub local_as: u32,
+    pub remote_as: u32,
+    pub site_of_origin: Option<ExtCommunity> = .None,
+    /// Put our own AS in the place of the CE's, for sites that share one AS number.
+    pub as_override: bool = false,
+}
+
+/// Type and sub-type without the transitive bit.
+fn ext_community_kind(c: ExtCommunity) -> u64 {
+    (c.raw >> 48u64) & 0xbfffu64
+}
+
+/// A route target of any layout, transitive or not (RFC 4360 §4, RFC 5668 §2).
+fn looks_like_route_target(c: ExtCommunity) -> bool {
+    let k: u64 = ext_community_kind(c)
+    k == 0x0002u64 || k == 0x0102u64 || k == 0x0202u64
+}
+
+/// The Route Origin Community, which RFC 4364 calls Site of Origin (RFC 4360 §5).
+pub fn is_site_of_origin(c: ExtCommunity) -> bool {
+    let k: u64 = ext_community_kind(c)
+    k == 0x0003u64 || k == 0x0103u64 || k == 0x0203u64
+}
+
+/// `ASN:N` or `A.B.C.D:N`, like a route target.
+pub fn parse_site_of_origin(s: str) -> ExtCommunity fails { std.Malformed } {
+    if s.starts_with("rt:") { fail std.Malformed { at: 0u64 } }
+    let c: ExtCommunity = if s.starts_with("0x") { ExtCommunity { raw: parse_rd(s)?.raw } } else { ExtCommunity { raw: parse_route_target(s)?.raw | (1u64 << 48u64) } }
+    if !is_site_of_origin(c) { fail std.Malformed { at: 0u64 } }
+    c
+}
+
+/// Text that [[parse_site_of_origin]] turns back into the same community.
+pub fn format_site_of_origin(c: ExtCommunity) -> str {
+    let text: str = format_two_part(c)
+    if (try parse_site_of_origin(text)) is .Ok(back) && back == c { text } else { hex_u64_text(c.raw) }
+}
+
+/// IPv6 address specific communities without the route targets among them (RFC 5701 §2, §3).
+fn ipv6_communities_without_targets(data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0u64
+    while at + 20u64 <= data.len() {
+        if (data[at] & 0xbfu8) != 0u8 || data[at + 1u64] != 2u8 { push_all(data.view_of()[at..at + 20u64], mut out) }
+        at += 20u64
+    }
+    out
+}
+
+/// A CE is not allowed to choose the VRFs that its routes get into, so its route targets are removed
+/// before anything else happens (RFC 4364 §4.3.1).
+fn attrs_without_targets(attrs: Vec<PathAttr>) -> Vec<PathAttr> {
+    let out: Vec<PathAttr> = []
+    for a in attrs {
+        match a {
+            .NextHop(_) | .MpNextHopV4(_) | .MpReachNlri { .. } | .MpUnreachNlri { .. } | .MpReachFamily { .. } | .MpUnreachFamily { .. } => (),
+            .ExtCommunities(ecs) => {
+                let kept: Vec<ExtCommunity> = []
+                for c in ecs { if !looks_like_route_target(c) { kept.push(c) } }
+                if !kept.is_empty() { out.push(.ExtCommunities(kept)) }
+            },
+            .Unknown { flags, code, data } if code == ATTR_IPV6_EXT_COMMUNITIES => {
+                let kept: Vec<u8> = ipv6_communities_without_targets(data)
+                if !kept.is_empty() { out.push(.Unknown { flags, code, data: kept }) }
+            },
+            _ => out.push(a.clone()),
+        }
+    }
+    out
+}
+
+fn Vrf.nlri_of_v4(v: Vrf, p: Prefix) -> FamilyNlri {
+    v.vpn_nlri(false, IpKey.v4(p.addr).octets(), p.len)
+}
+
+fn Vrf.nlri_of_v6(v: Vrf, p: Ipv6Prefix) -> FamilyNlri {
+    v.vpn_nlri(true, p.addr.to_bytes(), p.len)
+}
+
+/// An UPDATE from a CE as VPN routes, one UPDATE per address family. Export targets come later, after
+/// import policy.
+fn Vrf.customer_update(v: Vrf, u: UpdateMessage) -> Vec<UpdateMessage> {
+    let out: Vec<UpdateMessage> = []
+    let attrs: Vec<PathAttr> = attrs_without_targets(u.attrs)
+    if !u.withdrawn.is_empty() || !u.nlri.is_empty() {
+        let gone: Vec<FamilyNlri> = []
+        for p in u.withdrawn { gone.push(v.nlri_of_v4(p)) }
+        let nlri: Vec<FamilyNlri> = []
+        for p in u.nlri { nlri.push(v.nlri_of_v4(p)) }
+        let hop: Vec<u8> = []
+        for a in u.attrs {
+            match a {
+                .NextHop(ip) if u.mp_v4 == 0u64 => hop = IpKey.v4(ip).octets(),
+                .MpNextHopV4(raw) => hop = raw.clone(),
+                _ => (),
+            }
+        }
+        out.push(vpn_update_of(FAM_VPNV4, attrs, gone, nlri, hop))
+    }
+    let gone6: Vec<FamilyNlri> = []
+    let nlri6: Vec<FamilyNlri> = []
+    let hop6: Vec<u8> = []
+    for a in u.attrs {
+        match a {
+            .MpUnreachNlri { afi, safi, withdrawn } if afi == AFI_IPV6 && safi == SAFI_UNICAST => for p in withdrawn { gone6.push(v.nlri_of_v6(p)) },
+            .MpReachNlri { afi, safi, next_hop, nlri } if afi == AFI_IPV6 && safi == SAFI_UNICAST => {
+                hop6 = next_hop.clone()
+                for p in nlri { nlri6.push(v.nlri_of_v6(p)) }
+            },
+            _ => (),
+        }
+    }
+    if !gone6.is_empty() || !nlri6.is_empty() { out.push(vpn_update_of(FAM_VPNV6, attrs, gone6, nlri6, hop6)) }
+    out
+}
+
+fn vpn_update_of(family: u8, attrs: Vec<PathAttr>, move gone: Vec<FamilyNlri>, move nlri: Vec<FamilyNlri>, move next_hop: Vec<u8>) -> UpdateMessage {
+    let all: Vec<PathAttr> = []
+    if !gone.is_empty() { all.push(.MpUnreachFamily { family, withdrawn: gone }) }
+    if !nlri.is_empty() {
+        for a in attrs { all.push(a.clone()) }
+        all.push(.MpReachFamily { family, next_hop, nlri })
+    }
+    UpdateMessage { withdrawn: [], attrs: all, nlri: [] }
+}
+
+/// Finish a route that import policy accepted: where it came from, its site, and the export targets,
+/// which decide what other VRFs take it (RFC 4364 §4.3.1).
+fn CustomerSite.mark(s: CustomerSite, mut p: FamilyPath) {
+    p.vrf_label = s.vrf.label
+    p.vrf_table = s.vrf.id
+    if s.site_of_origin is .Some(soo) {
+        p.ext_communities.retain { c => !is_site_of_origin(c) }
+        p.ext_communities.push(soo)
+    }
+    s.vrf.tag(mut p.ext_communities)
+}
+
+fn FamilyPath.unicast_other_attrs(p: FamilyPath) -> Option<Box<Vec<PathAttr>>> {
+    let kept: Vec<PathAttr> = attrs_without_targets(p.other_attrs)
+    if kept.is_empty() { .None } else { .Some(Box.new(kept)) }
+}
+
+fn FamilyPath.unicast_ext_communities(p: FamilyPath) -> Vec<ExtCommunity> {
+    let out: Vec<ExtCommunity> = []
+    for c in p.ext_communities { if !looks_like_route_target(c) { out.push(c) } }
+    out
+}
+
+/// A VPNv4 route as IPv4 unicast. Its route targets only have a meaning between PEs.
+pub fn FamilyPath.to_unicast_v4(p: FamilyPath) -> Path {
+    let (next_hop, hop6): (u32, Option<Box<Hop6>>) = v4_hop_from_wire(p.next_hop.view_of(), 0u32)
+    Path {
+        prefix: octets_to_v4_prefix(p.nlri.key.view_of()[9u64..p.nlri.key.len()], p.nlri.key[8u64]),
+        peer_ip: p.peer_ip, peer_bgp_id: p.peer_bgp_id, is_ibgp: p.is_ibgp, origin: p.origin, as_path: p.as_path.clone(),
+        next_hop, hop6, med: p.med, local_pref: p.local_pref, communities: p.communities.clone(), received_at_ms: p.received_at_ms,
+        from_rr_client: p.from_rr_client, originator_id: p.originator_id, cluster_list: p.cluster_list.clone(), stale: p.stale,
+        ext_communities: p.unicast_ext_communities(), large_communities: p.large_communities.clone(), is_local: p.is_local,
+        other_attrs: p.unicast_other_attrs(), nh_unusable: p.nh_unusable, least_preferred: p.least_preferred,
+    }
+}
+
+/// A VPNv6 route as IPv6 unicast.
+pub fn FamilyPath.to_unicast_v6(p: FamilyPath) -> Ipv6Path {
+    let next_hop: Ipv6Addr = if Hop6.from_wire(p.next_hop.view_of(), 0u32) is .Some(h) { h.main() } else { V6_UNSPECIFIED }
+    Ipv6Path {
+        prefix: octets_to_v6_prefix(p.nlri.key.view_of()[9u64..p.nlri.key.len()], p.nlri.key[8u64]),
+        peer_ip: p.peer_ip, peer_bgp_id: p.peer_bgp_id, is_ibgp: p.is_ibgp, origin: p.origin, as_path: p.as_path.clone(),
+        next_hop, med: p.med, local_pref: p.local_pref, communities: p.communities.clone(), received_at_ms: p.received_at_ms,
+        from_rr_client: p.from_rr_client, originator_id: p.originator_id, cluster_list: p.cluster_list.clone(), stale: p.stale,
+        ext_communities: p.unicast_ext_communities(), large_communities: p.large_communities.clone(), is_local: p.is_local,
+        other_attrs: p.unicast_other_attrs(), nh_unusable: p.nh_unusable, least_preferred: p.least_preferred,
+    }
+}
+
+/// A route of the VRF as this CE may have it: never one of its own site (RFC 4364 §8). The next hop is
+/// always our own address, because the one of the VPN route belongs to the provider's network.
+fn CustomerPeer.sendable(c: CustomerPeer, p: FamilyPath) -> Option<FamilyPath> {
+    if c.site_of_origin is .Some(soo) && p.ext_communities.contains(soo) { return .None }
+    let out: FamilyPath = p.clone()
+    out.next_hop = []
+    if c.as_override {
+        for i in 0u64..out.as_path.len() {
+            for j in 0u64..out.as_path[i].asns.len() {
+                if out.as_path[i].asns[j] == c.remote_as { out.as_path[i].asns[j] = c.local_as }
+            }
+        }
+    }
+    .Some(out)
+}

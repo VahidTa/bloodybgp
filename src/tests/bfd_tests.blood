@@ -576,7 +576,9 @@ test "bfd: gRPC settings and state" {
 }
 
 test "bfd: live, sockets report the TTL, the addresses, and the payload" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe } {
+        let buf: BfdBuffer = BfdBuffer.new()?
+        defer BfdBuffer.release(move buf)
         for v6 in [false, true] {
             let opened: Result<BfdListener, str> = open_bfd_listener(v6, true)
             let l: BfdListener = match move opened {
@@ -600,12 +602,11 @@ test "bfd: live, sockets report the TTL, the addresses, and the payload" {
             }
             let port: u16 = std.sys.Net.local_port(fd) catch { _ => 0u16 }
             let got: Vec<BfdDatagram> = []
-            let buf: Vec<u8> = []
             for ttl in [255u8, 254u8] {
                 let _ = try set_send_ttl(fd, v6, ttl)
                 let _ = try std.sys.Net.send_to(fd, bfd_socket_addr(me, 4784u16), [1u8, 2u8, ttl])
                 for _ in 0u64..1_000u64 {
-                    let r: Result<Option<BfdDatagram>, std.os.Errno> = try recv_bfd(l.fd, v6, true, mut buf)
+                    let r: Result<Option<BfdDatagram>, std.os.Errno> = try recv_bfd(l.fd, v6, true, buf)
                     if r is .Ok(.Some(d)) {
                         got.push(d)
                         break
@@ -617,6 +618,92 @@ test "bfd: live, sockets report the TTL, the addresses, and the payload" {
             assert port >= 49_152u16 && got.len() == 2u64
             assert got[0u64].ttl == 255u8 && got[1u64].ttl == 254u8
             assert got[0u64].src == me && got[0u64].dst == .Some(me) && got[0u64].ifindex != 0u32 && got[0u64].data == [1u8, 2u8, 255u8]
+        }
+    }
+}
+
+test "bfd: a link-local neighbor with its interface is an IPv6 neighbor" {
+    let link: RemotePeerAddr = .V6Link { ip: parse_ipv6("fe80::1")?, ifindex: 7u32 }
+    assert link.is_v6() && link.unscoped() == .V6(parse_ipv6("fe80::1")?) && !(RemotePeerAddr.V4(1u32)).is_v6()
+    // Its packets are found: the source address of a packet has no interface.
+    let t: BfdTable = BfdTable {}
+    let spec: BfdSpec = BfdSpec { key: 1u32, peer: link, timers: bt_timers(50u32, 50u32, 3u8) }
+    let _ = t.add(spec, .V6Link { ip: parse_ipv6("fe80::2")?, ifindex: 7u32 }, 7u32, 11u32, 1u64)
+    let d: BfdDatagram = BfdDatagram { src: .V6(parse_ipv6("fe80::1")?), dst: .Some(.V6(parse_ipv6("fe80::2")?)), ifindex: 7u32, ttl: 255u8, data: [] }
+    let p: BfdPacket = BfdPacket { state: .Down, multiplier: 3u8, my_discr: 5u32, your_discr: 0u32, min_tx_us: 1_000_000u32, min_rx_us: 1_000_000u32 }
+    assert t.select(d, p) == .Some(0u64)
+    d.ifindex = 8u32
+    assert t.select(d, p) is .None
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe } {
+        // On the loopback interface, so that the test needs no other one.
+        let me: BfdSpec = BfdSpec { key: 1u32, peer: .V6Link { ip: Ipv6Addr { hi: 0u64, lo: 1u64 }, ifindex: 0u32 }, timers: bt_timers(50u32, 50u32, 3u8) }
+        assert bfd_route_source(me) == .Ok(.V6(Ipv6Addr { hi: 0u64, lo: 1u64 }))
+        if !(std.os.target() is .Linux) {
+            let bound: BfdSpec = me.clone()
+            bound.interface = "lo0"
+            assert bfd_route_source(bound) is .Err(_)
+        }
+    }
+}
+
+fn cmsg_linux(len: u64, level: u64, kind: u64, data: [u8], mut out: Vec<u8>) {
+    push_le(len, 8u64, mut out)
+    push_le(level, 4u64, mut out)
+    push_le(kind, 4u64, mut out)
+    for b in data { out.push(b) }
+    while out.len() % 8u64 != 0u64 { out.push(0u8) }
+}
+
+test "control messages: the TTL is found by its level and type" {
+    let ttl: [u8] = [255u8, 0u8, 0u8, 0u8]
+    // Another message first: its data must not be taken for the TTL.
+    let all: Vec<u8> = []
+    cmsg_linux(28u64, 0u64, 8u64, [255u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], mut all)
+    assert ttl_reported(all.view_of(), 0, 2) == 0u8
+    cmsg_linux(20u64, 0u64, 2u64, [254u8, 0u8, 0u8, 0u8], mut all)
+    assert ttl_reported(all.view_of(), 0, 2) == 254u8 && ttl_reported(all.view_of(), 41, 52) == 0u8
+    let six: Vec<u8> = []
+    cmsg_linux(20u64, 41u64, 52u64, ttl, mut six)
+    assert ttl_reported(six.view_of(), 41, 52) == 255u8 && ttl_reported(six.view_of(), 0, 2) == 0u8
+    // Nothing, too short, longer than the list, and no int from 0 to 255.
+    assert ttl_reported([], 0, 2) == 0u8
+    for len in [0u64, 15u64, 17u64, 21u64 + 4u64, std.u64.MAX] {
+        let bad: Vec<u8> = []
+        cmsg_linux(len, 0u64, 2u64, ttl, mut bad)
+        assert ttl_reported(bad.view_of(), 0, 2) == 0u8
+    }
+    let big: Vec<u8> = []
+    cmsg_linux(20u64, 0u64, 2u64, [255u8, 1u8, 0u8, 0u8], mut big)
+    assert ttl_reported(big.view_of(), 0, 2) == 0u8
+    // macOS: a length of 4 bytes, and the TTL of IPv4 is one byte.
+    let mac: [u8] = [13u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 24u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8]
+    assert read_cmsgs(mac, false) == [Cmsg { level: 0, kind: 24, from: 12u64, to: 13u64 }]
+}
+
+/// Whether an accepted connection passes the check for `min_ttl` when the neighbor sends with `ttl`.
+fn handshake_passes(addr: str, ttl: u8, min_ttl: u8) -> bool needs { std.sys.Net, std.os.Libc, SockOptBytes } fails { std.sys.IoError } {
+    let any: std.sys.SocketAddr = parse_ip_socket_addr(addr, 0u16) catch { _ => fail std.sys.io_of(std.os.EINVAL, addr) }
+    let listener: std.os.Fd = std.sys.Net.listen(any, std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move listener)
+    let to: std.sys.SocketAddr = parse_ip_socket_addr(addr, std.sys.Net.local_port(listener)?) catch { _ => fail std.sys.io_of(std.os.EINVAL, addr) }
+    let client: std.os.Fd = match move dial_peer(to, PeerSocketPolicy { ttl })? {
+        .Connected { fd } => fd,
+        .InProgress { fd } => fd,
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let accepted: std.os.Fd = std.sys.Net.accept(listener)?
+    let ok: bool = handshake_ttl_ok(accepted, to is .V6 { .. }, min_ttl)
+    std.sys.Net.close_quiet(move accepted)
+    ok
+}
+
+test "TTL security: live, the TTL of the handshake decides" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, SockOptBytes } {
+        for addr in ["127.0.0.1", "::1"] {
+            assert handshake_passes(addr, 255u8, 255u8)?
+            assert !handshake_passes(addr, 64u8, 255u8)?
+            assert handshake_passes(addr, 64u8, 64u8)?
         }
     }
 }

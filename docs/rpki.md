@@ -71,7 +71,16 @@ The result is `valid`. If you use AS 65002, the result is `invalid`.
    bldctl policy assign 10.0.0.2 --import rpki-in
    ```
 
-When the ROAs change, BloodyBGP validates the routes again. It also asks the applicable peers to send their routes again.
+## Changes of the ROAs
+
+When the ROAs change, BloodyBGP validates the routes again. Then it applies the policies with an `rpki` condition again:
+
+- For an import policy, BloodyBGP uses the received routes that it keeps. Thus, a rejected route can become usable again.
+- For an export policy, BloodyBGP sends or withdraws the applicable routes.
+
+BloodyBGP does not ask the peers to send their routes again. RFC 9324 does not permit this method, because the ROAs change frequently and each request is a large load for the peer.
+
+BloodyBGP keeps the received routes only for peers with an `rpki` condition in the import policy, and for peers without Route Refresh. Refer to [Received routes](route-policies.md#received-routes).
 
 ## Monitor the validation
 

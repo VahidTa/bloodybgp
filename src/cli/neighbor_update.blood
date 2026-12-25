@@ -14,6 +14,8 @@ fn print_neighbor_update_usage() needs { std.sys.Stdio } {
     out_line("      --ttl-security MIN|--no-ttl-security  --max-prefix N")
     out_line("      --import p1,p2|--no-import  --export p1,p2|--no-export")
     out_line("      --default-import accept|reject  --default-export accept|reject")
+    out_line("    For a neighbor in a VRF:")
+    out_line("      --site-of-origin ASN:N|--no-site-of-origin  --as-override")
 }
 
 /// Options that take no value. Returns `false` for any other word.
@@ -50,6 +52,9 @@ fn neighbor_update_flag(a: str, mut r: UpdatePeerRequest) -> bool {
         "--no-bfd" => r.bfd = .Some(false),
         "--bfd-multihop" => r.bfd_multihop = .Some(true),
         "--no-bfd-multihop" => r.bfd_multihop = .Some(false),
+        "--as-override" => r.as_override = .Some(true),
+        "--no-as-override" => r.as_override = .Some(false),
+        "--no-site-of-origin" => r.site_of_origin = .Some(""),
         "--no-import" => r.import_policies = .Some([]),
         "--no-export" => r.export_policies = .Some([]),
         _ => return false,
@@ -108,6 +113,7 @@ fn neighbor_update_value(a: str, v: str, mut r: UpdatePeerRequest) -> Option<str
     }
     match a {
         "--peer-group" => r.peer_group = .Some(v.clone()),
+        "--site-of-origin" => r.site_of_origin = .Some(v.clone()),
         "--desc" => r.description = .Some(v.clone()),
         "--families" => r.families = .Some(split_csv(v)),
         "--llgr-families" => r.llgr_families = .Some(split_csv(v)),

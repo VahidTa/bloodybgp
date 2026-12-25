@@ -348,7 +348,7 @@ fn vt_policy() -> CompiledPolicyChain {
         default_action: .Accept,
         statements: [
             CompiledStatement {
-                conditions: [.PrefixSet { v4: [], v6: [Ipv6PrefixRule { prefix: vt_prefix(1u64), min_len: 48u8, max_len: 48u8 }], option: .Any }],
+                conditions: [.PrefixSet { set: CompiledPrefixSet.new([], [Ipv6PrefixRule { prefix: vt_prefix(1u64), min_len: 48u8, max_len: 48u8 }]), option: .Any }],
                 actions: PolicyActions {}, disposition: .Reject,
             },
             CompiledStatement {
@@ -508,7 +508,7 @@ fn vt_same_changes(c4: RouteChanges<Prefix>, c6: RouteChanges<Ipv6Prefix>) -> bo
 
 fn vt_policy4() -> CompiledPolicyChain {
     let c: CompiledPolicyChain = vt_policy()
-    c.statements[0u64].conditions = [.PrefixSet { v4: [PrefixRule { prefix: vt_prefix4(vt_prefix(1u64)), min_len: 24u8, max_len: 24u8 }], v6: [], option: .Any }]
+    c.statements[0u64].conditions = [.PrefixSet { set: CompiledPrefixSet.new([PrefixRule { prefix: vt_prefix4(vt_prefix(1u64)), min_len: 24u8, max_len: 24u8 }], []), option: .Any }]
     c
 }
 

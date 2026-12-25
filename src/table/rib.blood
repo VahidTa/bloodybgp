@@ -234,10 +234,12 @@ pub struct RibTable {
     transparent: bool = false,
     /// Peers that we sent the Long-Lived Graceful Restart capability to.
     llgr_peers: Set<u32>,
+    /// The same routes before import policy, for the peers that need it (see `received.blood`).
+    raw: ReceivedRoutes,
 }
 
 pub fn RibTable.new() -> RibTable {
-    RibTable { v4: UniTable.new(), v6: UniTable.new(), track: NextHopTracker.new(), llgr_peers: Set.new<u32>() }
+    RibTable { v4: UniTable.new(), v6: UniTable.new(), track: NextHopTracker.new(), llgr_peers: Set.new<u32>(), raw: ReceivedRoutes.new() }
 }
 
 pub fn RibTable.prefix_count(t: RibTable) -> u64 {
@@ -436,6 +438,7 @@ pub fn RibTable.withdraw_prefix(mut t: RibTable, prefix: Prefix, peer_ip: u32) -
 pub fn RibTable.withdraw_peer_changes(mut t: RibTable, peer_ip: u32) -> RouteChanges<Prefix> {
     let out: RouteChanges<Prefix> = RouteChanges { changed: [], withdrawn: [] }
     t.v4.withdraw_peer(peer_ip, false, mut out)
+    t.drop_received_v4(peer_ip, false)
     out
 }
 
@@ -452,6 +455,7 @@ pub fn RibTable.withdraw_peer(mut t: RibTable, peer_ip: u32) -> Vec<Prefix> {
 
 /// Mark all IPv4 paths from `peer_ip` as stale (RFC 4724 Graceful Restart).
 pub fn RibTable.mark_peer_stale(mut t: RibTable, peer_ip: u32) -> u64 {
+    let _ = t.raw.v4.mark_stale(peer_ip)
     t.v4.mark_stale(peer_ip)
 }
 
@@ -459,6 +463,7 @@ pub fn RibTable.mark_peer_stale(mut t: RibTable, peer_ip: u32) -> u64 {
 pub fn RibTable.sweep_stale_peer_changes(mut t: RibTable, peer_ip: u32) -> RouteChanges<Prefix> {
     let out: RouteChanges<Prefix> = RouteChanges { changed: [], withdrawn: [] }
     t.v4.withdraw_peer(peer_ip, true, mut out)
+    t.drop_received_v4(peer_ip, true)
     out
 }
 
@@ -479,7 +484,10 @@ fn RibTable.v4_delta(t: RibTable, move c: RouteChanges<Prefix>) -> UpdateDelta {
     for p in changed {
         if move t.best_path(p) is .Some(path) { advertised.push(move path) }
     }
-    UpdateDelta { advertised, withdrawn }
+    // An UPDATE may withdraw a prefix and announce it again; the announcement counts (RFC 4271 §4.3).
+    let gone: Vec<Prefix> = []
+    for p in withdrawn { if t.best_path(p) is .None { gone.push(p) } }
+    UpdateDelta { advertised, withdrawn: gone }
 }
 
 /// Return all usable IPv4 paths for `prefix` (best-first, for ADD-PATH).
@@ -604,6 +612,11 @@ pub fn RibTable.apply_update_changes(
     for wi in 0u64..upd.withdrawn.len() {
         let _ = t.v4.withdraw(upd.withdrawn[wi], peer_ip, path_id_at(upd.withdrawn_path_ids, wi), mut out)
     }
+    let keep: bool = t.raw.keeps(peer_ip)
+    if keep {
+        let unused: RouteChanges<Prefix> = RouteChanges { changed: [], withdrawn: [] }
+        for wi in 0u64..upd.withdrawn.len() { let _ = t.raw.v4.withdraw(upd.withdrawn[wi], peer_ip, path_id_at(upd.withdrawn_path_ids, wi), mut unused) }
+    }
     if upd.nlri.is_empty() { return out }
 
     let next_hop: u32 = peer_ip
@@ -623,6 +636,9 @@ pub fn RibTable.apply_update_changes(
     let base: UniRoute = UniRoute.new(peer_ip, 0u32, now_ms, from_rr_client)
     base.least_preferred = t.received_llgr_stale(peer_ip, attrs.communities)
     let path_origin: Option<u32> = as_path_origin(attrs.as_path, local_as)
+    if keep {
+        t.raw.v4.keep_batch(base, attrs.copy_of(), upd.nlri, upd.nlri_path_ids, refused, { p => if roas is .Some(table) { table.validate_v4(p, path_origin) } else { .NotFound } })
+    }
     let batch: RouteBatch = t.v4.start_batch(base, move attrs)
     for ni in 0u64..upd.nlri.len() {
         let pfx: Prefix = upd.nlri[ni]
@@ -869,6 +885,7 @@ pub fn RibTable.withdraw_v6_prefix(mut t: RibTable, prefix: Ipv6Prefix, peer_ip:
 pub fn RibTable.withdraw_v6_peer_changes(mut t: RibTable, peer_ip: u32) -> RouteChanges<Ipv6Prefix> {
     let out: RouteChanges<Ipv6Prefix> = RouteChanges { changed: [], withdrawn: [] }
     t.v6.withdraw_peer(peer_ip, false, mut out)
+    t.drop_received_v6(peer_ip, false)
     out
 }
 
@@ -885,6 +902,7 @@ pub fn RibTable.withdraw_v6_peer(mut t: RibTable, peer_ip: u32) -> Vec<Ipv6Prefi
 
 /// Mark all IPv6 paths from `peer_ip` as stale (RFC 4724 Graceful Restart).
 pub fn RibTable.mark_v6_peer_stale(mut t: RibTable, peer_ip: u32) -> u64 {
+    let _ = t.raw.v6.mark_stale(peer_ip)
     t.v6.mark_stale(peer_ip)
 }
 
@@ -892,6 +910,7 @@ pub fn RibTable.mark_v6_peer_stale(mut t: RibTable, peer_ip: u32) -> u64 {
 pub fn RibTable.sweep_v6_stale_peer_changes(mut t: RibTable, peer_ip: u32) -> RouteChanges<Ipv6Prefix> {
     let out: RouteChanges<Ipv6Prefix> = RouteChanges { changed: [], withdrawn: [] }
     t.v6.withdraw_peer(peer_ip, true, mut out)
+    t.drop_received_v6(peer_ip, true)
     out
 }
 
@@ -995,10 +1014,13 @@ pub fn RibTable.apply_v6_update_changes(
     let hop6: Option<Box<Hop6>> = .None
     let reach: u64 = 0u64
     let gone: u64 = 0u64
+    let keep: bool = t.raw.keeps(peer_ip)
+    let unused: RouteChanges<Ipv6Prefix> = RouteChanges { changed: [], withdrawn: [] }
     for attr in upd.attrs {
         if attr is .MpUnreachNlri { afi, safi, withdrawn: wd } && afi == AFI_IPV6 && safi == SAFI_UNICAST {
             for p in wd {
                 let _ = t.v6.withdraw(p, peer_ip, path_id_at(upd.mp_unreach_path_ids, gone), mut out)
+                if keep { let _ = t.raw.v6.withdraw(p, peer_ip, path_id_at(upd.mp_unreach_path_ids, gone), mut unused) }
                 gone += 1u64
             }
         } else if attr is .MpReachNlri { afi, safi, next_hop, nlri } && afi == AFI_IPV6 && safi == SAFI_UNICAST {
@@ -1018,6 +1040,13 @@ pub fn RibTable.apply_v6_update_changes(
     let base: UniRoute = UniRoute.new(peer_ip, 0u32, now_ms, from_rr_client)
     base.least_preferred = t.received_llgr_stale(peer_ip, attrs.communities)
     let path_origin: Option<u32> = as_path_origin(attrs.as_path, local_as)
+    if keep {
+        let all: Vec<Ipv6Prefix> = []
+        for attr in upd.attrs {
+            if attr is .MpReachNlri { afi, safi, nlri, .. } && afi == AFI_IPV6 && safi == SAFI_UNICAST { all.append_copy(nlri) }
+        }
+        t.raw.v6.keep_batch(base, attrs.copy_of(), all, upd.mp_reach_path_ids, refused, { p => if roas is .Some(table) { table.validate_v6(p, path_origin) } else { .NotFound } })
+    }
     let batch: RouteBatch = t.v6.start_batch(base, move attrs)
     let next: u64 = 0u64
     for attr in upd.attrs {

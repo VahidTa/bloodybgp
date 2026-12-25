@@ -60,8 +60,10 @@ fn grpc_do_delete_vrf(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
     if req.name.is_empty() {
         fail grpc.Status.invalid_argument("name is required")
     }
-    if !std.sync.Shared.with_mutex(store, { mut d => d.delete_vrf(req.name) }) {
-        fail grpc.Status.not_found("VRF ${req.name} not found")
+    match std.sync.Shared.with_mutex(store, { mut d => d.delete_unused_vrf(req.name) }) {
+        .Ok(true) => (),
+        .Ok(false) => fail grpc.Status.not_found("VRF ${req.name} not found"),
+        .Err((_, why)) => fail grpc.Status.failed_precondition(why),
     }
 }
 

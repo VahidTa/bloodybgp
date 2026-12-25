@@ -1,31 +1,26 @@
 /// `bloodybgp` daemon entrypoint: loads configuration, runs BGP-4 TCP speaker + HTTP/JSON control API.
 namespace bloodybgp
 
-fn env_u32(name: str, default_val: u32) -> u32 needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var(name) else { return default_val }
-    let parsed: u64 = try {
-        std.num.parse_u64(raw)?
-    } catch {
-        std.Malformed { .. } | std.Overflow => return default_val,
-    }
-    if parsed == 0u64 || parsed > std.u32.MAX.to_u64() {
-        default_val
-    } else {
-        parsed.to_u32()
+/// An environment variable; one that is set but empty counts as not set. A service manager or a chart
+/// often exports every name, and an empty one must not switch TLS off or open a listener.
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => .Some(v.clone()),
+        _ => .None,
     }
 }
 
-fn env_u16(name: str, default_val: u16) -> u16 needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var(name) else { return default_val }
-    let parsed: u64 = try {
-        std.num.parse_u64(raw)?
-    } catch {
-        std.Malformed { .. } | std.Overflow => return default_val,
-    }
-    if parsed == 0u64 || parsed > 65535u64 {
-        default_val
-    } else {
-        parsed.to_u16()
+/// A number from 1 to `max`. Anything else is an error: the default could be somebody else's AS or port.
+fn env_number(name: str, default_val: u64, max: u64) -> Result<u64, str> needs { std.sys.Env } {
+    let .Some(raw) = env_text(name) else { return .Ok(default_val) }
+    parse_env_number(name, raw, max)
+}
+
+fn parse_env_number(name: str, raw: str, max: u64) -> Result<u64, str> {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(n) if n >= 1u64 && n <= max => .Ok(n),
+        _ => .Err("$name must be a number from 1 to $max"),
     }
 }
 
@@ -36,7 +31,7 @@ fn host_in_url(addr: str) -> str {
 
 /// Port of the gRPC API: unlike the other ports, `0` is allowed and disables it.
 fn env_grpc_port(default_val: u16) -> Result<u16, str> needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var("BLOODYBGP_GRPC_PORT") else { return .Ok(default_val) }
+    let .Some(raw) = env_text("BLOODYBGP_GRPC_PORT") else { return .Ok(default_val) }
     let parsed: Option<u16> = try std.num.parse_u16(raw)
     match parsed {
         .Some(v) => .Ok(v),
@@ -44,25 +39,18 @@ fn env_grpc_port(default_val: u16) -> Result<u16, str> needs { std.sys.Env } {
     }
 }
 
-fn env_ipv4(name: str, default_ip: str) -> u32 needs { std.sys.Env } {
-    let raw: str = std.sys.Env.var(name) ?? default_ip
-    try {
-        parse_ipv4(raw)?
-    } catch {
-        std.Malformed { .. } => {
-            try {
-                parse_ipv4(default_ip)?
-            } catch {
-                std.Malformed { .. } => 0x01010101u32,
-            }
-        },
+fn env_ipv4(name: str, default_ip: str) -> Result<u32, str> needs { std.sys.Env } {
+    let raw: str = env_text(name) ?? default_ip
+    match (try parse_ipv4(raw)) {
+        .Ok(ip) => .Ok(ip),
+        .Err(_) => .Err("the router ID (global.router_id or $name) must be an IPv4 address: $raw"),
     }
 }
 
 /// `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; anything else is an error, because guessing could
 /// switch a protection off.
 fn env_flag(name: str) -> Result<Option<bool>, str> needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var(name) else { return .Ok(.None) }
+    let .Some(raw) = env_text(name) else { return .Ok(.None) }
     parse_env_flag(name, raw)
 }
 
@@ -76,17 +64,28 @@ fn parse_env_flag(name: str, raw: str) -> Result<Option<bool>, str> {
     if raw.is_empty() { .Ok(.None) } else { .Err("$name must be true or false") }
 }
 
-fn find_config_path() -> Option<str> needs { std.sys.Env } {
+/// AS number, router ID, BGP port and HTTP port: the environment wins over the configuration file.
+fn daemon_numbers(def_as: u32, def_rid: str, def_bgp: u16, def_http: u16) -> Result<(u32, u32, u16, u16), str> needs { std.sys.Env } {
+    let asn: u64 = match env_number("BLOODYBGP_AS", def_as.to_u64(), 4_294_967_295u64) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    let rid: u32 = match env_ipv4("BLOODYBGP_ROUTER_ID", def_rid) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    let bgp: u64 = match env_number("BLOODYBGP_PORT", def_bgp.to_u64(), 65_535u64) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    let web: u64 = match env_number("BLOODYBGP_HTTP_PORT", def_http.to_u64(), 65_535u64) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    .Ok((asn.to_u32(), rid, bgp.to_u16(), web.to_u16()))
+}
+
+/// The configuration file, if one was given.
+fn find_config_path() -> Result<Option<str>, str> needs { std.sys.Env } {
     let args: Vec<str> = std.os.args()
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if (a == "-c" || a == "--config") && i + 1u64 < args.len() {
-            return .Some(args[i + 1u64].clone())
+        if a == "-c" || a == "--config" {
+            if i + 1u64 == args.len() || args[i + 1u64].is_empty() { return .Err("$a needs the path of the configuration file") }
+            return .Ok(.Some(args[i + 1u64].clone()))
         }
         i += 1u64
     }
-    std.sys.Env.var("BLOODYBGP_CONFIG")
+    .Ok(env_text("BLOODYBGP_CONFIG"))
 }
 
 /// `-r` / `--graceful-restart`, the same option as in GoBGP and RustyBGP.
@@ -98,8 +97,14 @@ fn graceful_restart_arg() -> bool needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
-        let cfg_path_opt: Option<str> = find_config_path()
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe, std.tasks.PoolTasks } {
+        let cfg_path_opt: Option<str> = match find_config_path() {
+            .Ok(p) => p,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodybgp: $msg")
+                return 1u8
+            },
+        }
         let loaded_cfg: Option<DaemonConfig> = .None
         if cfg_path_opt is .Some(path) {
             let raw: str = try {
@@ -140,11 +145,15 @@ pub fn main() -> u8 {
             .None => "127.0.0.1",
         }
 
-        let local_as: u32 = env_u32("BLOODYBGP_AS", def_as)
-        let router_id: u32 = env_ipv4("BLOODYBGP_ROUTER_ID", def_rid)
-        let listen_addr: str = std.sys.Env.var("BLOODYBGP_LISTEN") ?? def_listen
-        let bgp_port: u16 = env_u16("BLOODYBGP_PORT", def_bgp_port)
-        let http_port: u16 = env_u16("BLOODYBGP_HTTP_PORT", def_http_port)
+        let numbers: Result<(u32, u32, u16, u16), str> = daemon_numbers(def_as, def_rid, def_bgp_port, def_http_port)
+        let (local_as, router_id, bgp_port, http_port): (u32, u32, u16, u16) = match numbers {
+            .Ok(n) => n,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodybgp: $msg")
+                return 1u8
+            },
+        }
+        let listen_addr: str = env_text("BLOODYBGP_LISTEN") ?? def_listen
 
         let bgp_bind: std.sys.SocketAddr = try {
             parse_ip_socket_addr(listen_addr, bgp_port)?
@@ -160,9 +169,9 @@ pub fn main() -> u8 {
             .Some(c) => c.global.clone(),
             .None => GlobalConfigDto { local_as, router_id: format_ipv4(router_id) },
         }
-        let http_addr_set: str = std.sys.Env.var("BLOODYBGP_HTTP_LISTEN") ?? file_cfg.http_listen_addr
+        let http_addr_set: str = env_text("BLOODYBGP_HTTP_LISTEN") ?? file_cfg.http_listen_addr
         let http_addr: str = if http_addr_set.is_empty() { listen_addr.clone() } else { http_addr_set.clone() }
-        let grpc_addr: str = std.sys.Env.var("BLOODYBGP_GRPC_LISTEN") ?? file_cfg.grpc_listen_addr
+        let grpc_addr: str = env_text("BLOODYBGP_GRPC_LISTEN") ?? file_cfg.grpc_listen_addr
         let grpc_port: u16 = match env_grpc_port(file_cfg.grpc_port) {
             .Ok(v) => v,
             .Err(msg) => {
@@ -201,8 +210,8 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("bloodybgp: $msg")
             return 1u8
         }
-        let tls_cert: str = std.sys.Env.var("BLOODYBGP_GRPC_TLS_CERT") ?? file_cfg.grpc_tls_cert
-        let tls_key: str = std.sys.Env.var("BLOODYBGP_GRPC_TLS_KEY") ?? file_cfg.grpc_tls_key
+        let tls_cert: str = env_text("BLOODYBGP_GRPC_TLS_CERT") ?? file_cfg.grpc_tls_cert
+        let tls_key: str = env_text("BLOODYBGP_GRPC_TLS_KEY") ?? file_cfg.grpc_tls_key
 
         let cfg: LocalConfig = LocalConfig {
             local_as,
@@ -222,7 +231,7 @@ pub fn main() -> u8 {
             grpc_tls_cert: tls_cert.clone(),
             grpc_tls_key: tls_key.clone(),
             token_set: auth.is_required(),
-            token_file: std.sys.Env.var("BLOODYBGP_API_TOKEN_FILE") ?? file_cfg.api_token_file,
+            token_file: env_text("BLOODYBGP_API_TOKEN_FILE") ?? file_cfg.api_token_file,
         }
         match env_flag("BLOODYBGP_EBGP_REQUIRES_POLICY") {
             .Ok(v) => {
@@ -275,6 +284,9 @@ pub fn main() -> u8 {
             .Err(err) => {
                 release_daemon_store(move store)
                 std.sys.Stdio.eprintln("bloodybgp: failed to bind BGP $listen_addr:$bgp_port: ${std.text.show(err)}")
+                if err.kind is .Denied && bgp_port < 1024u16 {
+                    std.sys.Stdio.eprintln("bloodybgp: port $bgp_port needs administrator permissions: start the daemon with sudo, or use a different port, for example BLOODYBGP_PORT=1790")
+                }
                 return 1u8
             },
         }
@@ -306,10 +318,15 @@ pub fn main() -> u8 {
         let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
             std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
         }
-        let sig_watcher_opt: Option<std.sys.SignalWatcher> = match sig_res {
-            .Ok(w) => .Some(move w),
-            .Err(_) => .None,
+        let signals: std.sys.SignalWatcher = match move sig_res {
+            .Ok(w) => move w,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodybgp: cannot watch for signals: ${std.text.show(e)}")
+                return 1u8
+            },
         }
+        // Closed last: a second signal must not end the daemon while it takes its routes out of the kernel.
+        defer { let _ = try std.sys.Signals.close(move signals) }
 
         std.sys.Stdio.eprintln("bloodybgp AS$local_as (router-id ${format_ipv4(router_id)})")
         std.sys.Stdio.eprintln("  BGP-4 TCP:   ${host_in_url(listen_addr)}:$bgp_port")
@@ -340,36 +357,17 @@ pub fn main() -> u8 {
                 run_grpc_server(store.share(), grpc_listen, auth)
             }
             provide { AuthApiApp(auth, move api_store) } {
-                let served: u8 = match move sig_watcher_opt {
-                    .Some(sw) => {
-                        let res: u8 = try {
-                            http.serve_on_signals(http_listener, sw, http.ServeOptions {}, { _ => http.TickAction.Continue })?
-                            0u8
-                        } catch {
-                            std.sys.IoError { .. } => {
-                                std.sys.Stdio.eprintln("bloodybgp: HTTP server error")
-                                1u8
-                            },
-                            err => {
-                                std.sys.Stdio.eprintln("bloodybgp: route error: ${std.text.show(err)}")
-                                1u8
-                            },
-                        }
-                        let _ = try std.sys.Signals.close(move sw)
-                        res
+                let served: u8 = try {
+                    http.serve_on_signals(http_listener, signals, http.ServeOptions {}, { _ => http.TickAction.Continue })?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("bloodybgp: HTTP server error")
+                        1u8
                     },
-                    .None => try {
-                        http.serve_on(http_listener, http.ServeOptions {}, { _ => http.TickAction.Continue })?
-                        0u8
-                    } catch {
-                        std.sys.IoError { .. } => {
-                            std.sys.Stdio.eprintln("bloodybgp: HTTP server error")
-                            1u8
-                        },
-                        err => {
-                            std.sys.Stdio.eprintln("bloodybgp: route error: ${std.text.show(err)}")
-                            1u8
-                        },
+                    err => {
+                        std.sys.Stdio.eprintln("bloodybgp: route error: ${std.text.show(err)}")
+                        1u8
                     },
                 }
                 exit_code = served

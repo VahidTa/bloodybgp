@@ -11,6 +11,7 @@ namespace bloodybgp
 struct PeerEntry {
     peer_ip: str = "",
     interface: str = "",
+    vrf: str = "",
     admin_down: bool = false,
     auth_password_set: bool = false,
     @std.Json(flatten)
@@ -22,6 +23,7 @@ impl std.Json for AddPeerRequest {
         PeerEntry.to_json(PeerEntry {
             peer_ip: r.peer_ip.clone(),
             interface: r.interface.clone(),
+            vrf: r.vrf.clone(),
             admin_down: r.admin_down,
             auth_password_set: r.auth_password_set,
             settings: if r.own is .Some(own) { own.clone() } else { settings_of(r, .None) },
@@ -37,6 +39,7 @@ impl std.Json for AddPeerRequest {
         let r: AddPeerRequest = AddPeerRequest {
             peer_ip: e.peer_ip.clone(),
             interface: e.interface.clone(),
+            vrf: e.vrf.clone(),
             admin_down: e.admin_down,
             auth_password_set: e.auth_password_set,
             own: .Some(e.settings.clone()),
@@ -111,7 +114,7 @@ fn settings_of(r: AddPeerRequest, plain: Option<AddPeerRequest>) -> UpdatePeerRe
         multihop_ttl: named(all, r.multihop_ttl, base.multihop_ttl),
         ttl_security: named(all, r.ttl_security, base.ttl_security),
         peer_group: named(all, r.peer_group, base.peer_group),
-        extended_next_hop: named(all, r.extended_next_hop, base.extended_next_hop),
+        extended_next_hop: r.extended_next_hop,
         route_server_client: named(all, r.route_server_client, base.route_server_client),
         gr_notification: named(all, r.gr_notification, base.gr_notification),
         llgr_enabled: named(all, r.llgr_enabled, base.llgr_enabled),
@@ -122,6 +125,8 @@ fn settings_of(r: AddPeerRequest, plain: Option<AddPeerRequest>) -> UpdatePeerRe
         bfd_min_rx_ms: named(all, r.bfd_min_rx_ms, base.bfd_min_rx_ms),
         bfd_multiplier: named(all, r.bfd_multiplier, base.bfd_multiplier),
         bfd_multihop: named(all, r.bfd_multihop, base.bfd_multihop),
+        site_of_origin: named(all, r.site_of_origin, base.site_of_origin),
+        as_override: named(all, r.as_override, base.as_override),
     }
 }
 
@@ -168,6 +173,8 @@ fn merge_settings(own: UpdatePeerRequest, group: UpdatePeerRequest) -> UpdatePee
         bfd_min_rx_ms: first_of(own.bfd_min_rx_ms, group.bfd_min_rx_ms),
         bfd_multiplier: first_of(own.bfd_multiplier, group.bfd_multiplier),
         bfd_multihop: first_of(own.bfd_multihop, group.bfd_multihop),
+        site_of_origin: first_of(own.site_of_origin, group.site_of_origin),
+        as_override: first_of(own.as_override, group.as_override),
     }
 }
 
@@ -191,13 +198,13 @@ fn find_group(groups: Vec<PeerGroup>, name: str) -> Option<UpdatePeerRequest> {
 }
 
 /// The configuration of a neighbor from the defaults, its group and its `own` settings, or an error
-/// code and message. Only the address, `interface` and `admin_down` of `at` are used. Policy names are
+/// code and message. Only the address, `interface`, `vrf` and `admin_down` of `at` are used. Policy names are
 /// not looked up here.
 ///
 /// A `dynamic` neighbor waits for the other side to connect, and may have no AS number: it is then 0,
 /// and the OPEN message supplies it.
 fn member_config(groups: Vec<PeerGroup>, at: AddPeerRequest, own: UpdatePeerRequest, dynamic: bool) -> Result<PeerConfig, (str, str)> {
-    let r: AddPeerRequest = AddPeerRequest { peer_ip: at.peer_ip.clone(), interface: at.interface.clone(), admin_down: at.admin_down }
+    let r: AddPeerRequest = AddPeerRequest { peer_ip: at.peer_ip.clone(), interface: at.interface.clone(), admin_down: at.admin_down, vrf: at.vrf.clone() }
     let name: str = own.peer_group ?? ""
     if !name.is_empty() {
         let .Some(group) = find_group(groups, name) else {

@@ -79,7 +79,7 @@ sudo install -m 755 bloodybgp bldctl /usr/local/bin/
 1. Start the daemon:
 
    ```sh
-   ./bloodybgp --config examples/bloodybgp.json
+   sudo ./bloodybgp --config examples/bloodybgp.json
    ```
 
 2. In a second terminal, make sure that the daemon operates:
@@ -96,11 +96,27 @@ If you do not give a configuration file, the daemon uses the default values. It 
 
 | Service | Default address |
 |---|---|
-| BGP | `127.0.0.1:1790` |
+| BGP | `127.0.0.1:179` |
 | HTTP API | `127.0.0.1:8080` |
 | gRPC API | `127.0.0.1:50051` |
 
-The standard BGP port is 179. BloodyBGP uses port 1790 because port 179 usually needs administrator permissions.
+## Permission for port 179
+
+Port 179 is the standard port for BGP. The operating system usually lets only an administrator use it. Use one of these methods:
+
+- Start the daemon with `sudo`.
+- On Linux, give the program the necessary capability. Do this again after each build:
+
+  ```sh
+  sudo setcap cap_net_bind_service+ep ./bloodybgp
+  ```
+
+  If you also use [system routes](system-routes.md), give the two capabilities together: `cap_net_bind_service,cap_net_admin+ep`.
+- For a test, use a port above 1023. The other router must use the same port:
+
+  ```sh
+  BLOODYBGP_PORT=1790 ./bloodybgp
+  ```
 
 ## Update BloodyBGP
 

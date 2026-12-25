@@ -153,6 +153,8 @@ pub struct PeerSocketPolicy {
     pub ttl: u8 = 0u8,
     /// Lowest TTL accepted from the neighbor (RFC 5082), 0 for no check.
     pub min_ttl: u8 = 0u8,
+    /// Connect through this device, that of the neighbor's VRF.
+    pub device: str = "",
 }
 
 /// Socket settings for a neighbor: 255 with TTL security, the multihop TTL or 1 for other external
@@ -238,14 +240,24 @@ fn apply_socket_policy(fd: std.os.Fd, addr: std.sys.SocketAddr, pol: PeerSocketP
 fn handshake_ttl_ok(fd: std.os.Fd, v6: bool, min_ttl: u8) -> bool needs { std.os.Libc, SockOptBytes } {
     // Linux keeps the TTL of the handshake and returns it as a control message: IP_RECVTTL and
     // IP_PKTOPTIONS, or IPV6_RECVHOPLIMIT and IPV6_2292PKTOPTIONS.
-    let (level, ask, read): (i32, i32, i32) = if v6 { (IPPROTO_IPV6, 51, 6) } else { (IPPROTO_IP, 12, 9) }
+    let (level, ask, read, kind): (i32, i32, i32, i32) = if v6 { (IPPROTO_IPV6, 51, 6, 52) } else { (IPPROTO_IP, 12, 9, 2) }
     if (try set_int_opt(fd, level, ask, 1u8)) is .Err(_) { return false }
     let got: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
     let len: std.os.SockLen = std.os.SockLen { len: 128u32 }
     let res: Result<i32, std.os.Errno> = try std.os.Libc.getsockopt(fd.borrow().raw_fd(), level, read, mut got, mut len)
     let _ = try set_int_opt(fd, level, ask, 0u8)
-    // struct cmsghdr (length 8 bytes, level 4, type 4), then the TTL as an int.
-    res is .Ok(_) && len.len >= 20u32 && got.load_u32_le(16u64) >= min_ttl.to_u32()
+    if res is .Err(_) { return false }
+    ttl_reported(got.bytes[0u64..std.num.min(len.len.to_u64(), 128u64)], level, kind) >= min_ttl
+}
+
+/// The TTL in a control message of this level and type on Linux: an int. `0` if there is none.
+fn ttl_reported(control: [u8], level: i32, kind: i32) -> u8 {
+    for m in read_cmsgs(control, true) {
+        if m.level != level || m.kind != kind { continue }
+        let ttl: u64 = if m.to - m.from >= 4u64 { read_le(control[m.from..m.from + 4u64]) } else { 0u64 }
+        return if ttl <= 255u64 { ttl.to_u8() } else { 0u8 }
+    }
+    0u8
 }
 
 /// Send handshake replies with TTL 255 while a neighbor uses TTL security, which may check them too
@@ -274,6 +286,7 @@ fn dial_peer(addr: std.sys.SocketAddr, pol: PeerSocketPolicy) -> std.os.TcpConne
     // 0: connected, 1: in progress, otherwise failed with `errno`.
     let (state, errno): (u8, i32) = try {
         std.os.fcntl_nonblocking(raw, true)?
+        bfd_bind_device(fd, pol.device)?
         apply_socket_policy(fd, addr, pol)?
         let _ = std.os.Libc.connect(raw, sa, sa_len)?
         (0u8, 0)

@@ -27,7 +27,8 @@
 | `src/metrics` | Prometheus metrics |
 | `src/grpc` | The gRPC API |
 | `src/tests` | Tests |
-| `src/bench`, `bench` | [Benchmarks](https://github.com/VahidTa/bloodybgp/blob/main/bench/README.md) |
+| `src/bench` | The benchmark programs of BloodyBGP |
+| `docs/benchmarks` | [Benchmarks](https://github.com/VahidTa/bloodybgp/blob/main/docs/benchmarks/README.md): the programs for RustyBGP and GoBGP |
 | `tools/bldctl` | The start function of `bldctl` |
 
 ## Design
@@ -38,11 +39,12 @@ The state machine and the route tables do not use the network. Thus, tests can e
 
 ## Rules for a change
 
-1. Obey the applicable RFC. If the RFC permits more than one solution, use the behavior of GoBGP and RustyBGP.
-2. Write a test that fails before the change.
-3. Run `blood check` and `blood test`.
-4. If the change is in the codec, the route tables, or the policies, run the benchmarks before and after it.
-5. Update this documentation if the behavior changes.
+1. Write all code in Blood. Files in a different language are permitted only in `docs`.
+2. Obey the applicable RFC. If the RFC permits more than one solution, use the behavior of GoBGP and RustyBGP.
+3. Write a test that fails before the change.
+4. Run `blood check` and `blood test`.
+5. If the change is in the codec, the route tables, or the policies, run the benchmarks before and after it.
+6. Update this documentation if the behavior changes.
 
 ## Build this documentation
 

@@ -239,10 +239,12 @@ fn DaemonState.is_rs_client(d: DaemonState, peer_ip: u32) -> bool {
 
 /// Adj-RIB-In of a peer, from the table its routes are in.
 fn DaemonState.received_v4(d: DaemonState, peer_ip: u32) -> Vec<Path> {
+    if d.vrf_of_peer(peer_ip) is .Some(_) { return d.customer_adj_in_v4(peer_ip) }
     if d.is_rs_client(peer_ip) { d.rs_rib.adj_rib_in_v4(peer_ip) } else { d.rib.adj_rib_in_v4(peer_ip) }
 }
 
 fn DaemonState.received_v6(d: DaemonState, peer_ip: u32) -> Vec<Ipv6Path> {
+    if d.vrf_of_peer(peer_ip) is .Some(_) { return d.customer_adj_in_v6(peer_ip) }
     if d.is_rs_client(peer_ip) { d.rs_rib.adj_rib_in_v6(peer_ip) } else { d.rib.adj_rib_in_v6(peer_ip) }
 }
 

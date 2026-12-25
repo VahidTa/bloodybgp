@@ -3,7 +3,7 @@
     "local_as": 65001,
     "router_id": "1.1.1.1",
     "listen_addr": "127.0.0.1",
-    "bgp_port": 1790,
+    "bgp_port": 179,
     "http_port": 8080
   },
   "prefix_sets": [
@@ -45,7 +45,7 @@
     {
       "peer_ip": "10.0.0.2",
       "remote_as": 65002,
-      "peer_port": 1790,
+      "peer_port": 179,
       "hold_time": 90,
       "passive": true,
       "rr_client": false,

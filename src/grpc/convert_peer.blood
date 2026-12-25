@@ -101,12 +101,10 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
 
     // conf
     grpc_check_auth_password(conf.auth_password)?
-    if !conf.vrf.is_empty() { fail grpc_unsupported("conf.vrf") }
     if !(conf.remove_private is .Unspecified) { fail grpc_unsupported("conf.remove_private") }
     if conf.route_flap_damping { fail grpc_unsupported("conf.route_flap_damping") }
     if conf.send_community != 0u32 { fail grpc_unsupported("conf.send_community") }
     if conf.allow_own_asn != 0u32 { fail grpc_unsupported("conf.allow_own_asn") }
-    if conf.replace_peer_asn { fail grpc_unsupported("conf.replace_peer_asn") }
     if conf.send_software_version { fail grpc_unsupported("conf.send_software_version") }
     if conf.allow_aspath_loop_local { fail grpc_unsupported("conf.allow_aspath_loop_local") }
     if conf.local_asn != 0u32 && conf.local_asn != local_as {
@@ -137,9 +135,14 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
         ip6 = .Some(v6)
     } else {
         ip4 = grpc_ip4(conf.neighbor_address, "conf.neighbor_address")?
-        if ip4 == 0u32 || ip4 == router_id {
+        if ip4 == 0u32 || (ip4 == router_id && conf.vrf.is_empty()) {
             fail grpc.Status.invalid_argument("conf.neighbor_address cannot be 0.0.0.0 or this router's id")
         }
+    }
+    let vrf_ip: u32 = 0u32
+    if !conf.vrf.is_empty() && !unnumbered {
+        if ip6 is .None { vrf_ip = ip4 }
+        ip4 = vrf_peer_key(match ip6 { .Some(v6) => format_ipv6(v6), .None => format_ipv4(ip4) }, conf.vrf)
     }
 
     // sections that are not supported at all
@@ -195,8 +198,7 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
 
     // transport
     let passive: bool = false
-    // The standard port, as clients of this API expect, not the 1790 of the HTTP API and `bldctl`.
-    let port: u16 = 179u16
+    let port: u16 = BGP_DEFAULT_PORT
     if peer.transport is .Some(t) {
         if t.unknown.len() != 0u64 {
             fail grpc.Status.invalid_argument("transport has a field unknown to this API version")
@@ -336,6 +338,11 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
     }
     cfg.remote_as = conf.peer_asn
     cfg.interface = conf.neighbor_interface.clone()
+    if !conf.vrf.is_empty() {
+        cfg.vrf = conf.vrf.clone()
+        cfg.vrf_ip = vrf_ip
+    }
+    cfg.as_override = conf.replace_peer_asn
     cfg.peer_port = port
     cfg.hold_time = hold
     cfg.passive = passive
@@ -372,7 +379,7 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
     }
     cfg.peer_group = conf.peer_group.clone()
     // The AS number of a member may come from its group: `member_config` is checked after that.
-    if cfg.remote_as != 0u32 && route_server_error(cfg, local_as) is .Some((_, why)) { fail grpc.Status.invalid_argument(why) }
+    if (cfg.remote_as != 0u32 || cfg.peer_group.is_empty()) && route_server_error(cfg, local_as) is .Some((_, why)) { fail grpc.Status.invalid_argument(why) }
     if unnumbered_settings_error(cfg) is .Some((_, why)) { fail grpc.Status.invalid_argument(why) }
     GrpcPeerSpec { cfg, retry_ms }
 }
@@ -692,7 +699,7 @@ pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
             afi_safis.push(grpc_afi_safi_to_api(r, .Other(f), r.fsm.state is .Established))
         }
     }
-    let addr: str = peer_address_text(r.cfg, r.link)
+    let addr: str = if r.cfg.vrf.is_empty() { peer_address_text(r.cfg, r.link) } else { r.cfg.ip_text() }
     // The AS that a neighbor with any AS came with belongs in the state only.
     let state_as: u32 = if r.cfg.remote_as != 0u32 { r.cfg.remote_as } else { r.fsm.remote_as }
     let kind: api.PeerType = if state_as == 0u32 { .Unspecified } else if state_as == r.local_as { .Internal } else { .External }
@@ -702,6 +709,8 @@ pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
             description: r.cfg.description.clone(),
             local_asn: r.local_as,
             neighbor_address: addr.clone(),
+            vrf: r.cfg.vrf.clone(),
+            replace_peer_asn: r.cfg.as_override,
             peer_asn: r.cfg.remote_as,
             peer_group: r.cfg.peer_group.clone(),
             r#type: if r.cfg.remote_as == 0u32 { .Unspecified } else { kind },

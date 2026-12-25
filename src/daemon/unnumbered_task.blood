@@ -37,13 +37,17 @@ fn send_echo(ifindex: u32, to: Ipv6Addr) needs { std.os.Libc, std.sys.Net } {
     }
 }
 
-fn NlRequests.link_snapshot(mut q: NlRequests) -> KernelSnapshot needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
-    let s: KernelSnapshot = KernelSnapshot {}
-    // A listing that changed on the way is followed by an event, and then read again.
-    let _ = q.dump(RTM_GETLINK, AF_UNSPEC, mut s)?
-    let _ = q.dump(RTM_GETADDR, AF_INET6, mut s)?
-    let _ = q.dump(RTM_GETNEIGH, AF_INET6, mut s)?
-    s
+/// The tables, or `None` if they changed all the time while they were read. An interface can be missing
+/// in such a listing, and its session would be reset for nothing.
+fn NlRequests.link_snapshot(mut q: NlRequests) -> Option<KernelSnapshot> needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    for _ in 0u64..5u64 {
+        let s: KernelSnapshot = KernelSnapshot {}
+        let whole: bool = q.dump(RTM_GETLINK, AF_UNSPEC, mut s)?
+        whole = q.dump(RTM_GETADDR, AF_INET6, mut s)? && whole
+        whole = q.dump(RTM_GETNEIGH, AF_INET6, mut s)? && whole
+        if whole { return .Some(s) }
+    }
+    .None
 }
 
 /// Follow the tables while there are unnumbered neighbors.
@@ -53,10 +57,22 @@ fn run_link_session(
     events: std.os.Fd,
     mut q: NlRequests,
 ) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks } fails { std.os.Errno } {
-    let tables: KernelSnapshot = q.link_snapshot()?
+    let tables: KernelSnapshot = KernelSnapshot {}
+    let (known, read_again): (bool, bool) = (false, true)
     let next_probe_ms: u64 = 0u64
     while !cancel.token().is_cancelled() && std.sync.Shared.with_mutex(store, { d => d.has_unnumbered() }) {
-        if !read_netlink(events)?.is_empty() { tables = q.link_snapshot()? }
+        if !read_netlink(events)?.is_empty() || read_again {
+            read_again = true
+            if q.link_snapshot()? is .Some(s) {
+                tables = s.clone()
+                known = true
+                read_again = false
+            }
+        }
+        if !known {
+            if (try std.tasks.sleep(std.time.millis(LINK_ROUND_MS))) is .Err(_) { return }
+            continue
+        }
         let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
         let probes: Vec<LinkProbe> = std.sync.Shared.with_mutex(store, { mut d => d.unnumbered_update(tables, now_ms) })
         if !probes.is_empty() && now_ms >= next_probe_ms {

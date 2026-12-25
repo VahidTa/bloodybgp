@@ -156,11 +156,12 @@ fn DaemonState.incoming_index(d: DaemonState, a: RemotePeerAddr) -> Option<u64> 
 }
 
 /// Address and socket settings for an accepted connection, or `None` if nobody expects it.
-fn DaemonState.incoming_socket(d: DaemonState, a: RemotePeerAddr) -> Option<(std.sys.SocketAddr, PeerSocketPolicy)> {
-    if d.incoming_index(a) is .Some(i) {
+fn DaemonState.incoming_socket(d: DaemonState, table: u32, a: RemotePeerAddr) -> Option<(std.sys.SocketAddr, PeerSocketPolicy)> {
+    if (if table == 0u32 { d.incoming_index(a) } else { d.find_peer_in(table, a) }) is .Some(i) {
         let .Some(addr) = d.peers[i].transport_addr() else { return .None }
         return .Some((addr, d.peers[i].config.socket_policy(d.local.local_as)))
     }
+    if table != 0u32 { return .None }
     let .Some(p) = longest_prefix(d.dynamic.prefixes, a) else { return .None }
     match dynamic_member_config(d.peer_groups, a, p.peer_group) {
         .Ok(c) => .Some((c.socket_addr(), c.socket_policy(d.local.local_as))),
@@ -192,7 +193,7 @@ fn DaemonState.incoming_neighbor(mut d: DaemonState, a: RemotePeerAddr) -> Optio
         .Ok(c) => c.clone(),
         .Err(_) => return .None,
     }
-    if route_server_error(cfg, d.local.local_as) is .Some((_, why)) {
+    if d.neighbor_error(cfg) is .Some((_, why)) {
         d.log("dynamic neighbor ${addr_text(a)} refused: $why")
         return .None
     }

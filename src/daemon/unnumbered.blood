@@ -39,9 +39,10 @@ pub fn PeerConfig.is_unnumbered(c: PeerConfig) -> bool {
     !c.interface.is_empty()
 }
 
-/// IPv4 routes need an IPv6 next hop on a link without IPv4 addresses, so it is always on there.
+/// Our own next hop SHOULD have the IP version of the session (RFC 8950 §5), so the capability is on
+/// for an IPv6 session unless switched off. A link without IPv4 addresses always needs it.
 pub fn PeerConfig.wants_ext_next_hop(c: PeerConfig) -> bool {
-    c.extended_next_hop || c.is_unnumbered()
+    c.is_unnumbered() || (c.extended_next_hop ?? (c.peer_ip_v6 is .Some(_)))
 }
 
 /// Preferred internal key: from the name, because the address can change while routes are stored.
@@ -158,14 +159,15 @@ pub fn DaemonState.unnumbered_update(mut d: DaemonState, s: KernelSnapshot, now_
     for i in 0u64..d.peers.len() {
         if !d.peers[i].config.is_unnumbered() || d.peers[i].config.admin_down { continue }
         let found: LinkSearch = search_link(s, d.peers[i].config.interface)
-        if d.peers[i].connected && d.peers[i].link is .Some(at) {
-            // Its TCP connection belongs to an interface that does not exist any more.
+        if d.peers[i].connected {
+            // Without the interface, or when it has another name now, the TCP connection is not one with
+            // the configured neighbor any more.
             let exists: bool = false
-            for l in s.links { exists = exists || l.index == at.ifindex }
-            if exists {
-                if found is .Found(l) && l.addr == at.addr { d.peers[i].link = .Some(l) }
-                continue
+            if d.peers[i].link is .Some(at) {
+                for l in s.links { exists = exists || (l.index == at.ifindex && l.name == d.peers[i].config.interface) }
+                if exists && found is .Found(l) && l.addr == at.addr && l.ifindex == at.ifindex { d.peers[i].link = .Some(l) }
             }
+            if exists { continue }
             let _ = d.reset_peer(d.peers[i].config.peer_ip, now_ms)
         }
         match found {
@@ -177,6 +179,8 @@ pub fn DaemonState.unnumbered_update(mut d: DaemonState, s: KernelSnapshot, now_
                     continue
                 }
                 d.peers[i].link = .Some(l)
+                // A connection attempt under way goes to the old address.
+                d.peers[i].dialing = false
                 d.peers[i].next_connect_ms = 0u64
                 d.peers[i].fsm.last_error = ""
                 d.md5_revision += 1u64
@@ -197,6 +201,8 @@ pub fn DaemonState.unnumbered_update(mut d: DaemonState, s: KernelSnapshot, now_
 
 fn DaemonState.lose_link(mut d: DaemonState, i: u64, why: str) {
     if d.peers[i].link is .Some(_) { d.md5_revision += 1u64 }
+    // A connection attempt under way has nobody to belong to when it succeeds.
+    d.peers[i].dialing = false
     d.peers[i].link = .None
     d.peers[i].fsm.last_error = why.clone()
 }

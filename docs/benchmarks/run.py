@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Build and run the benchmarks of the README: BloodyBGP, RustyBGP and GoBGP, in turns.
 
-    bench/run.py fetch            get RustyBGP and GoBGP into bench/work
-    bench/run.py build            build all programs (options: --go, --go4, --blood, --only blood)
-    bench/run.py run [ROUNDS]     run them, 9 rounds if not given, and print the medians
+    docs/benchmarks/run.py fetch            get RustyBGP and GoBGP into .blood/bench
+    docs/benchmarks/run.py build            build all programs (options: --go, --go4, --blood, --only blood)
+    docs/benchmarks/run.py run [ROUNDS]     run them, 9 rounds if not given, and print the medians
 """
 import argparse, os, re, shutil, statistics, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-WORK = os.path.join(HERE, "work")
+ROOT = os.path.dirname(os.path.dirname(HERE))
+WORK = os.path.join(ROOT, ".blood", "bench")
 BIN = os.path.join(WORK, "bin")
 RUSTYBGP = ("https://github.com/osrg/rustybgp", "34925722b46ebc0a052fde81a356849410cc7ed8")
 GOBGP = "https://github.com/osrg/gobgp"
@@ -88,7 +88,7 @@ def run(rounds):
     for title, columns in SETS.items():
         columns = [c for c in columns if os.path.exists(os.path.join(BIN, c[1][0]))]
         if not columns:
-            sys.exit("no programs: run `bench/run.py build` first")
+            sys.exit("no programs: run `docs/benchmarks/run.py build` first")
         order, med = measure(columns, rounds)
         print(f"\n{title}, nanoseconds per operation, median of {rounds} runs\n")
         print("| Workload | " + " | ".join(c for c, _ in columns) + " |")

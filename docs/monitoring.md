@@ -98,6 +98,8 @@ The option `--policy` selects the routes that the collector receives:
 
 If a collector is not available, BloodyBGP tries to connect again after 1 second. The wait increases to a maximum of 32 seconds. The other collectors continue to receive data.
 
-When a collector connects, it first receives the current IPv4 and IPv6 unicast routes. BloodyBGP does not keep rejected routes. Thus, if a peer has an import policy, this first group contains only routes after the policy.
+When a collector connects, it first receives the current routes of all address families of each peer. After the routes of a family, it receives End-of-RIB. If a peer has an import policy, this first group contains only routes after the policy.
+
+A peer in a [VRF](vrf.md#connect-a-customer-router) has the peer type 1 and the RD of the VRF. Thus, the collector can tell two peers with the same address apart.
 
 BloodyBGP does not send BMP statistics messages.

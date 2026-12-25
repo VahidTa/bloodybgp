@@ -100,7 +100,7 @@ test "graceful shutdown queues Cease/2 NOTIFICATION and BMP Termination" {
 }
 
 test "live simultaneous-connect collision resolves cleanly and exchanges routes" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe, std.tasks.PoolTasks } {
         let la: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move la)
         let lb: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -184,7 +184,7 @@ test "live simultaneous-connect collision resolves cleanly and exchanges routes"
 }
 
 test "live IPv6 TCP neighbor peering over [::1] exchanges IPv6 unicast routes" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe, std.tasks.PoolTasks } {
         let bind_v6: std.sys.SocketAddr = std.sys.SocketAddr.V6 {
             ip: std.sys.Ipv6Addr.LOCALHOST,
             port: 0u16,

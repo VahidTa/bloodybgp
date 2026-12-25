@@ -1,0 +1,79 @@
+/// For which peers the unicast routes are kept as they came (see `received.blood`), and what uses them:
+/// a change of the ROAs, and a change of the import policy.
+namespace bloodybgp
+
+fn DaemonState.import_uses_rpki(d: DaemonState, idx: u64) -> bool {
+    d.outline_policy(idx, false) is .Some(chain) && chain.uses_rpki()
+}
+
+/// Not in a VRF: the state of its routes is always "not found", so the ROAs change nothing.
+fn DaemonState.wants_received(d: DaemonState, idx: u64) -> bool {
+    if !d.peers[idx].config.vrf.is_empty() { return false }
+    !d.peers[idx].fsm.supports_route_refresh || d.import_uses_rpki(idx)
+}
+
+fn DaemonState.has_all_received(d: DaemonState, idx: u64) -> bool {
+    let ip: u32 = d.peers[idx].config.peer_ip
+    if d.peers[idx].config.route_server_client { d.rs_rib.has_all_received(ip) } else { d.rib.has_all_received(ip) }
+}
+
+fn DaemonState.received_count(d: DaemonState, peer_ip: u32) -> u64 {
+    d.rib.received_count(peer_ip) + d.rs_rib.received_count(peer_ip)
+}
+
+/// Decide it for a session that has just started, before its first route.
+fn DaemonState.received_session_up(mut d: DaemonState, idx: u64) {
+    let ip: u32 = d.peers[idx].config.peer_ip
+    let rs: bool = d.peers[idx].config.route_server_client
+    let on: bool = d.wants_received(idx)
+    d.rib.keep_received(ip, on && !rs, true)
+    d.rs_rib.keep_received(ip, on && rs, true)
+}
+
+/// Run the import policy of a peer over the routes that are kept for it.
+fn DaemonState.reapply_received(mut d: DaemonState, idx: u64, only_changed: bool) {
+    let ip: u32 = d.peers[idx].config.peer_ip
+    let own_as: u32 = d.local.local_as
+    let imp: Option<CompiledPolicyChain> = d.lend_policy(idx, false)
+    let roas: Option<RoaTable> = if d.roas.is_empty() { .None } else { .Some(std.mem.replace<RoaTable>(mut d.roas, RoaTable.new())) }
+    let rs: bool = d.peers[idx].config.route_server_client
+    let v4: RouteChanges<Prefix> = if rs { d.rs_rib.reapply_v4(ip, own_as, imp, roas, only_changed) } else { d.rib.reapply_v4(ip, own_as, imp, roas, only_changed) }
+    let v6: RouteChanges<Ipv6Prefix> = if rs { d.rs_rib.reapply_v6(ip, own_as, imp, roas, only_changed) } else { d.rib.reapply_v6(ip, own_as, imp, roas, only_changed) }
+    if move roas is .Some(table) { d.roas = table }
+    d.return_policy(idx, false, move imp)
+    if rs {
+        d.rs_broadcast_v4(v4, ip)
+        d.rs_broadcast_v6(v6, ip)
+    } else {
+        d.broadcast_v4_changes(v4)
+        d.broadcast_v6_changes(v6)
+    }
+    d.unicast_changed()
+}
+
+/// The import policy of a peer is another one: use the kept routes if they are complete, and ask the
+/// peer for them otherwise.
+fn DaemonState.import_policy_changed(mut d: DaemonState, idx: u64) {
+    let ip: u32 = d.peers[idx].config.peer_ip
+    let rs: bool = d.peers[idx].config.route_server_client
+    let complete: bool = d.has_all_received(idx)
+    let on: bool = d.wants_received(idx)
+    if complete { d.reapply_received(idx, false) }
+    d.rib.keep_received(ip, on && !rs, complete)
+    d.rs_rib.keep_received(ip, on && rs, complete)
+    if !complete { d.ask_unicast_again(idx) }
+    d.request_family_refresh(ip)
+}
+
+fn DaemonState.ask_unicast_again(mut d: DaemonState, idx: u64) {
+    if !d.peers[idx].fsm.supports_route_refresh { return }
+    let ip: u32 = d.peers[idx].config.peer_ip
+    if d.peers[idx].fsm.supports_ipv4 { let _ = d.request_route_refresh(ip, AFI_IPV4, SAFI_UNICAST) }
+    if d.peers[idx].fsm.supports_ipv6 { let _ = d.request_route_refresh(ip, AFI_IPV6, SAFI_UNICAST) }
+}
+
+/// Ask a peer for all its routes, as the operator wants it.
+fn DaemonState.ask_for_routes(mut d: DaemonState, idx: u64) {
+    d.ask_unicast_again(idx)
+    d.request_family_refresh(d.peers[idx].config.peer_ip)
+}

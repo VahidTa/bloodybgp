@@ -168,6 +168,7 @@ fn words_or_none(words: Vec<str>) -> str {
 fn print_peer_detail(p: PeerSummary) needs { std.sys.Stdio } {
     out_line("BGP neighbor is ${p.peer_ip}:${p.peer_port}, remote AS ${p.remote_as}")
     if !p.interface.is_empty() { out_line("  Interface:        ${p.interface}") }
+    if !p.vrf.is_empty() { out_line("  VRF:              ${p.vrf} (site_of_origin=${if p.site_of_origin.is_empty() { "none" } else { p.site_of_origin }}, as_override=${p.as_override})") }
     out_line("  Remote Router ID: ${p.remote_bgp_id}")
     out_line("  State:            ${p.state} (admin_down=${p.admin_down}, iBGP=${p.is_ibgp}, rr_client=${p.rr_client})")
     out_line("  Hold time:        configured=${p.hold_time}s negotiated=${p.negotiated_hold_time}s")
@@ -232,6 +233,7 @@ fn print_usage() needs { std.sys.Stdio } {
     out_line("  neighbor <ip>")
     out_line("  neighbor add <ip> as <asn>|--peer-group <name> [options]")
     out_line("  neighbor add interface <name> [as <asn>] [options]")
+    out_line("  neighbor add <ip> --vrf <name> as <asn> [options]    (then use <ip>@<name>)")
     print_neighbor_update_usage()
     out_line("  neighbor del <ip>")
     out_line("  neighbor <ip> softreset|reset|disable|enable")
@@ -483,8 +485,28 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
             return 2u8
         }
         let peer_ip: str = args[1u64].clone()
+        // `10.0.0.2@red` is the same as `10.0.0.2 --vrf red`.
+        let vrf: str = ""
+        let parts: Vec<str> = peer_ip.split("@")
+        if parts.len() == 2u64 {
+            peer_ip = parts[0u64].clone()
+            vrf = parts[1u64].clone()
+        }
+        let options: Vec<str> = args[2u64..].to_vec()
+        for i in 0u64..options.len() {
+            if options[i] != "--vrf" { continue }
+            if i + 1u64 == options.len() {
+                err_line("unknown argument, or its value is missing: --vrf")
+                return 2u8
+            }
+            vrf = options[i + 1u64].clone()
+            let rest: Vec<str> = options[0u64..i].to_vec()
+            for o in options[i + 2u64..options.len()] { rest.push(o.clone()) }
+            options = rest
+            break
+        }
         let by_interface: bool = !peer_ip.contains(":") && (try parse_ipv4(peer_ip)) is .Err(_)
-        let .Some(change) = parse_neighbor_options(args[2u64..].to_vec()) else { return 2u8 }
+        let .Some(change) = parse_neighbor_options(options) else { return 2u8 }
         let peer_group: str = change.peer_group ?? ""
         if change.remote_as is .None && peer_group.is_empty() && !by_interface {
             err_line("missing remote AS: as <asn>")
@@ -495,7 +517,7 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
         let wants_gr: bool = change.gr_restart_time is .Some(_) || change.gr_notification == .Some(true) || change.llgr_enabled == .Some(true)
         if change.gr_enabled is .None && wants_gr { change.gr_enabled = .Some(true) }
         // Only the given settings, so that a peer group can supply the others.
-        let payload: AddPeerRequest = AddPeerRequest { peer_ip: peer_ip.clone(), own: .Some(change.clone()) }
+        let payload: AddPeerRequest = AddPeerRequest { peer_ip: peer_ip.clone(), vrf: vrf.clone(), own: .Some(change.clone()) }
         if by_interface {
             payload.peer_ip = ""
             payload.interface = peer_ip.clone()
@@ -514,7 +536,7 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
             out_line(body)
         } else {
             let from: str = if change.remote_as is .Some(n) { "AS $n" } else if peer_group.is_empty() { "any AS" } else { "peer group $peer_group" }
-            out_line("added neighbor $peer_ip ($from)")
+            out_line("added neighbor $peer_ip${if vrf.is_empty() { "" } else { "@$vrf" }} ($from)")
         }
         0u8
     } else if args[0u64] == "update" {

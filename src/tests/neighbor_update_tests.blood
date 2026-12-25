@@ -63,7 +63,7 @@ test "neighbor update: settings of the OPEN message or the socket reset the sess
     assert d.peers[0u64].config.auth == PeerSecret.new("")
 }
 
-test "neighbor update: a new import policy asks for the routes again, or tells that it cannot" {
+test "neighbor update: a new import policy asks for the routes again, or uses the ones that were kept" {
     let d: DaemonState = upd_daemon(true)?
     d.peers[0u64].outbox.clear()
     assert upd_apply(mut d, UpdatePeerRequest { default_import_accept: .Some(false) }) == .Ok((false, false))
@@ -73,7 +73,17 @@ test "neighbor update: a new import policy asks for the routes again, or tells t
         if m is .RouteRefresh(_) { refreshes += 1u64 }
     }
     assert refreshes >= 1u64
+    // This one cannot send them again (RFC 4271 §3).
     let old: DaemonState = upd_daemon(false)?
+    let pfx: Prefix = parse_prefix("203.0.113.0/24")?
+    let _ = old.on_peer_message(old.peers[0u64].config.peer_ip, regr_upd(pfx, [65002u32], 5u32), 50u64)
+    for accept in [false, true, false, true] {
+        old.peers[0u64].outbox.clear()
+        assert upd_apply(mut old, UpdatePeerRequest { default_import_accept: .Some(accept) }) == .Ok((false, false))
+        assert old.peers[0u64].outbox.is_empty() && old.rib.best_path(pfx) is .Some(_) == accept
+    }
+    // Routes of other families are not kept.
+    old.peers[0u64].fsm.neg_families = family_bit(FAM_EVPN)
     assert upd_apply(mut old, UpdatePeerRequest { default_import_accept: .Some(false) }) == .Ok((false, true))
 }
 

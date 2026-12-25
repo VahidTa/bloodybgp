@@ -122,6 +122,8 @@ fn v4_path_as_sent(
     if w.least_preferred { attach_llgr_stale(mut w.communities) }
     // RFC 8950 §4: only a peer that sent the capability gets an IPv6 next hop.
     if !own.ext_v4 && !(w.hop6 is .None) { return false }
+    // We have no IPv4 address for this session, and policy gave none.
+    if w.next_hop == 0u32 && w.hop6 is .None { return false }
     if !peer_is_ibgp {
         prepend_own_as(mut w.as_path, local_as)
         drop_non_transitive(mut w.ext_communities)

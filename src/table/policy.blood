@@ -58,7 +58,7 @@ pub fn parse_match_option(s: str) -> MatchOption fails { std.Malformed } {
 }
 
 /// IPv4 prefix match rule with inclusive `[min_len, max_len]` mask length range (`ge`/`le`).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub struct PrefixRule {
     pub prefix: Prefix,
     pub min_len: u8,
@@ -79,7 +79,7 @@ pub fn PrefixRule.matches(r: PrefixRule, p: Prefix) -> bool {
 }
 
 /// IPv6 prefix match rule with inclusive `[min_len, max_len]` mask length range (`ge`/`le`).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub struct Ipv6PrefixRule {
     pub prefix: Ipv6Prefix,
     pub min_len: u8,
@@ -296,7 +296,7 @@ pub struct PolicyAssignment {
 /// Pre-resolved condition used by [[CompiledPolicyChain]] for allocation-free matching.
 @derive(Eq, Show)
 pub enum CompiledCondition {
-    PrefixSet { v4: Vec<PrefixRule>, v6: Vec<Ipv6PrefixRule>, option: MatchOption },
+    PrefixSet { set: CompiledPrefixSet, option: MatchOption },
     Neighbor(u32),
     AsPath(AsPathMatch),
     Community { values: Vec<u32>, option: MatchOption },
@@ -376,34 +376,6 @@ fn match_communities(route_comms: Vec<u32>, target_comms: Vec<u32>, option: Matc
             }
             true
         },
-    }
-}
-
-fn match_prefix_v4_rules(rules: Vec<PrefixRule>, p: Prefix, option: MatchOption) -> bool {
-    let hit: bool = false
-    for r in rules {
-        if r.matches(p) {
-            hit = true
-            break
-        }
-    }
-    match option {
-        .Invert => !hit,
-        .Any | .All => hit,
-    }
-}
-
-fn match_prefix_v6_rules(rules: Vec<Ipv6PrefixRule>, p: Ipv6Prefix, option: MatchOption) -> bool {
-    let hit: bool = false
-    for r in rules {
-        if r.matches(p) {
-            hit = true
-            break
-        }
-    }
-    match option {
-        .Invert => !hit,
-        .Any | .All => hit,
     }
 }
 
@@ -594,7 +566,7 @@ fn apply_large_community_actions(mut comms: Vec<LargeCommunity>, actions: Vec<La
 fn statement_matches_v4(stmt: CompiledStatement, path: Path, match_peer_ip: u32) -> bool {
     for cond in stmt.conditions {
         let ok: bool = match cond {
-            .PrefixSet { v4, option, .. } => match_prefix_v4_rules(v4, path.prefix, option),
+            .PrefixSet { set, option } => set.v4.contains(path.prefix) != (option is .Invert),
             .Neighbor(ip) => match_peer_ip == ip,
             .AsPath(m) => matches_as_path(m, path.as_path),
             .Community { values, option } => match_communities(path.communities, values, option),
@@ -616,7 +588,7 @@ fn statement_matches_v4(stmt: CompiledStatement, path: Path, match_peer_ip: u32)
 fn statement_matches_v6(stmt: CompiledStatement, path: Ipv6Path, match_peer_ip: u32) -> bool {
     for cond in stmt.conditions {
         let ok: bool = match cond {
-            .PrefixSet { v6, option, .. } => match_prefix_v6_rules(v6, path.prefix, option),
+            .PrefixSet { set, option } => set.v6.contains(path.prefix) != (option is .Invert),
             .Neighbor(ip) => match_peer_ip == ip,
             .AsPath(m) => matches_as_path(m, path.as_path),
             .Community { values, option } => match_communities(path.communities, values, option),
@@ -674,6 +646,11 @@ pub fn CompiledPolicyChain.eval_v4(
                 path.next_hop = nh
                 path.hop6 = .None
                 nh_override = .Some(nh)
+            } else if stmt.actions.next_hop_v6 is .Some(nh6) && nh6 != V6_UNSPECIFIED && !nh6.is_link_local() {
+                // Only peers with the capability get such a route (RFC 8950 §4, `v4_path_as_sent`).
+                let (ip, h): (u32, Option<Box<Hop6>>) = v4_hop_from_wire(nh6.to_bytes().view_of(), 0u32)
+                path.next_hop = ip
+                path.hop6 = h
             }
             if !(stmt.disposition is .Pass) {
                 return (stmt.disposition, nh_override)
@@ -736,8 +713,10 @@ pub fn CompiledPolicyChain.eval_v6(
 pub struct PolicyEngine {
     pub prefix_sets: Vec<PrefixSet>,
     pub policies: Vec<RoutePolicy>,
-    /// Changes with every edit, so that compiled chains know when they are out of date.
+    /// Changes with every edit, so that compiled chains know when to look if they are out of date.
     pub revision: u64 = 0u64,
+    /// For each prefix set, the revision that gave it its contents.
+    set_versions: Vec<u64> = [],
 }
 
 pub fn PolicyEngine.new() -> PolicyEngine {
@@ -747,42 +726,60 @@ pub fn PolicyEngine.new() -> PolicyEngine {
     }
 }
 
-pub fn PolicyEngine.get_prefix_set(e: PolicyEngine, name: str) -> Option<PrefixSet> {
+fn PolicyEngine.prefix_set_index(e: PolicyEngine, name: str) -> Option<u64> {
     for i in 0u64..e.prefix_sets.len() {
-        if e.prefix_sets[i].name == name {
-            return .Some(e.prefix_sets[i].clone())
-        }
+        if e.prefix_sets[i].name == name { return .Some(i) }
     }
     .None
 }
 
-pub fn PolicyEngine.upsert_prefix_set(mut e: PolicyEngine, move set: PrefixSet) {
-    let name: str = set.name.clone()
-    e.revision += 1u64
-    for i in 0u64..e.prefix_sets.len() {
-        if e.prefix_sets[i].name == name {
-            e.prefix_sets[i] = move set
-            return
-        }
+pub fn PolicyEngine.has_prefix_set(e: PolicyEngine, name: str) -> bool {
+    e.prefix_set_index(name) is .Some(_)
+}
+
+pub fn PolicyEngine.get_prefix_set(e: PolicyEngine, name: str) -> Option<PrefixSet> {
+    match e.prefix_set_index(name) {
+        .Some(i) => .Some(e.prefix_sets[i].clone()),
+        .None => .None,
     }
-    e.prefix_sets.push(move set)
+}
+
+pub fn PolicyEngine.upsert_prefix_set(mut e: PolicyEngine, move set: PrefixSet) {
+    let at: Option<u64> = e.prefix_set_index(set.name)
+    if at is .Some(i) && e.prefix_sets[i] == set { return }
+    e.revision += 1u64
+    match at {
+        .Some(i) => {
+            e.prefix_sets[i] = move set
+            e.set_versions[i] = e.revision
+        },
+        .None => {
+            e.prefix_sets.push(move set)
+            e.set_versions.push(e.revision)
+        },
+    }
 }
 
 pub fn PolicyEngine.remove_prefix_set(mut e: PolicyEngine, name: str) -> bool {
-    let found: bool = false
-    let kept: Vec<PrefixSet> = Vec.with_capacity<PrefixSet>(e.prefix_sets.len())
-    for ps in e.prefix_sets {
-        if ps.name == name {
-            found = true
-        } else {
-            kept.push(ps.clone())
+    let .Some(at) = e.prefix_set_index(name) else { return false }
+    let _ = try e.prefix_sets.remove(at)
+    let _ = try e.set_versions.remove(at)
+    e.revision += 1u64
+    true
+}
+
+/// Continue the revisions of `old`, which this engine replaces. A prefix set with the same contents as
+/// before keeps its version, so that the policies that use it stay compiled.
+fn PolicyEngine.succeed(mut e: PolicyEngine, old: PolicyEngine) {
+    e.revision = std.num.max(old.revision, e.revision) + 1u64
+    let known: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..old.prefix_sets.len() { known.insert(old.prefix_sets[i].name.clone(), i) }
+    for i in 0u64..e.prefix_sets.len() {
+        e.set_versions[i] = match known.lookup(e.prefix_sets[i].name) {
+            .Some(was) if old.prefix_sets[was] == e.prefix_sets[i] => old.set_versions[was],
+            _ => e.revision,
         }
     }
-    if found {
-        e.prefix_sets = kept
-        e.revision += 1u64
-    }
-    found
 }
 
 pub fn PolicyEngine.get_policy(e: PolicyEngine, name: str) -> Option<RoutePolicy> {
@@ -807,7 +804,7 @@ pub fn PolicyEngine.upsert_policy(mut e: PolicyEngine, move policy: RoutePolicy)
     for stmt in policy.statements {
         for cond in stmt.conditions {
             if cond is .PrefixSet { name, .. } {
-                if e.get_prefix_set(name) is .None {
+                if !e.has_prefix_set(name) {
                     fail std.Malformed { at: 0u64 }
                 }
             }
@@ -843,6 +840,16 @@ pub fn PolicyEngine.remove_policy(mut e: PolicyEngine, name: str) -> bool {
 
 /// Compile a [[PolicyAssignment]] into a flat [[CompiledPolicyChain]] with all prefix sets resolved.
 pub fn PolicyEngine.compile(e: PolicyEngine, assignment: PolicyAssignment) -> CompiledPolicyChain fails { std.Malformed } {
+    e.resolve(assignment, true)?
+}
+
+/// Like [[PolicyEngine.compile]], but with names and versions in place of the contents of prefix sets.
+/// Not for use on routes: it is small, and equal to another one if both decide the same.
+fn PolicyEngine.outline(e: PolicyEngine, assignment: PolicyAssignment) -> CompiledPolicyChain fails { std.Malformed } {
+    e.resolve(assignment, false)?
+}
+
+fn PolicyEngine.resolve(e: PolicyEngine, assignment: PolicyAssignment, contents: bool) -> CompiledPolicyChain fails { std.Malformed } {
     let compiled_stmts: Vec<CompiledStatement> = []
     for pname in assignment.policy_names {
         let .Some(pol) = e.get_policy(pname) else {
@@ -853,10 +860,13 @@ pub fn PolicyEngine.compile(e: PolicyEngine, assignment: PolicyAssignment) -> Co
             for cond in stmt.conditions {
                 match cond {
                     .PrefixSet { name, option } => {
-                        let .Some(ps) = e.get_prefix_set(name) else {
+                        let .Some(at) = e.prefix_set_index(name) else {
                             fail std.Malformed { at: 0u64 }
                         }
-                        cconds.push(.PrefixSet { v4: ps.v4, v6: ps.v6, option })
+                        let set: CompiledPrefixSet = if contents { CompiledPrefixSet.new(e.prefix_sets[at].v4, e.prefix_sets[at].v6) } else { CompiledPrefixSet {} }
+                        set.name = name.clone()
+                        set.version = e.set_versions[at]
+                        cconds.push(.PrefixSet { set, option })
                     },
                     .Neighbor(ip) => cconds.push(.Neighbor(ip)),
                     .AsPath(m) => cconds.push(.AsPath(m)),

@@ -1,0 +1,32 @@
+/// Control messages (`struct cmsghdr`) that the kernel gives with a packet or a socket option.
+namespace bloodybgp
+
+/// One control message: its data is at `from..to` of the list.
+@derive(Copy, Eq, Show)
+struct Cmsg {
+    level: i32,
+    kind: i32,
+    from: u64,
+    to: u64,
+}
+
+/// All control messages of a list, up to the first malformed one. The header is the length, the level
+/// and the type. The length has 8 bytes on Linux with 64 bits, which is also the alignment, and 4 on macOS.
+fn read_cmsgs(all: [u8], linux: bool) -> Vec<Cmsg> {
+    let size: u64 = if linux { 8u64 } else { 4u64 }
+    let head: u64 = size + 8u64
+    let out: Vec<Cmsg> = []
+    let at: u64 = 0u64
+    while at + head <= all.len() {
+        let len: u64 = read_le(all[at..at + size])
+        if len < head || len > all.len() - at { break }
+        out.push(Cmsg {
+            level: read_le(all[at + size..at + size + 4u64]).to_i32(),
+            kind: read_le(all[at + size + 4u64..at + head]).to_i32(),
+            from: at + head,
+            to: at + len,
+        })
+        at += (len + size - 1u64) / size * size
+    }
+    out
+}

@@ -1,0 +1,222 @@
+/// Compiled prefix sets give the same answers as a look at each rule, and are shared and reused.
+namespace bloodybgp
+
+struct PiRand { s: u64 }
+
+@overflow(wrap)
+fn PiRand.below(mut r: PiRand, n: u64) -> u64 {
+    r.s = r.s * 6364136223846793005u64 + 1442695040888963407u64
+    (r.s >> 33u64) % n
+}
+
+/// An address with few different bits, so that prefixes often contain each other. `at` is where the
+/// changing part ends.
+fn PiRand.v4(mut r: PiRand, len: u8) -> Prefix {
+    let addr: u32 = (r.below(4u64).to_u32() << 30u32) | (r.below(4u64).to_u32() << 22u32) | (r.below(4u64).to_u32() << 8u32) | r.below(4u64).to_u32()
+    Prefix { addr: mask_ipv4(addr, len), len }
+}
+
+fn PiRand.v6(mut r: PiRand, len: u8) -> Ipv6Prefix {
+    let hi: u64 = (r.below(4u64) << 62u64) | (r.below(4u64) << 30u64) | r.below(4u64)
+    let lo: u64 = (r.below(4u64) << 62u64) | (r.below(4u64) << 20u64) | r.below(4u64)
+    Ipv6Prefix { addr: mask_ipv6(Ipv6Addr { hi, lo }, len), len }
+}
+
+/// A length, with those at the ends more often.
+fn PiRand.len(mut r: PiRand, max: u8) -> u8 {
+    match r.below(8u64) {
+        0u64 => 0u8,
+        1u64 => max,
+        2u64 => max / 2u8,
+        3u64 => max / 2u8 + 1u8,
+        _ => r.below(max.to_u64() + 1u64).to_u8(),
+    }
+}
+
+/// A length from `lo` to `hi`, often one of the two.
+fn PiRand.between(mut r: PiRand, lo: u8, hi: u8) -> u8 {
+    match r.below(4u64) {
+        0u64 => lo,
+        1u64 => hi,
+        _ => lo + r.below((hi - lo).to_u64() + 1u64).to_u8(),
+    }
+}
+
+test "a compiled prefix set matches exactly what its rules match, for random sets" {
+    let r: PiRand = PiRand { s: 7u64 }
+    let hits: u64 = 0u64
+    let asked: u64 = 0u64
+    for round in 0u64..400u64 {
+        let set: PrefixSet = PrefixSet { name: "s", v4: [], v6: [] }
+        for _ in 0u64..r.below(1u64 + round / 4u64) {
+            let l4: u8 = r.len(32u8)
+            let min4: u8 = r.between(l4, 32u8)
+            set.v4.push(PrefixRule.new(r.v4(l4), min4, r.between(min4, 32u8))?)
+            let l6: u8 = r.len(128u8)
+            let min6: u8 = r.between(l6, 128u8)
+            set.v6.push(Ipv6PrefixRule.new(r.v6(l6), min6, r.between(min6, 128u8))?)
+        }
+        let c: CompiledPrefixSet = CompiledPrefixSet.new(set.v4, set.v6)
+        for _ in 0u64..200u64 {
+            let p4: Prefix = r.v4(r.len(32u8))
+            let p6: Ipv6Prefix = r.v6(r.len(128u8))
+            assert c.v4.contains(p4) == set.matches_v4(p4)
+            assert c.v6.contains(p6) == set.matches_v6(p6)
+            asked += 2u64
+            if c.v4.contains(p4) { hits += 1u64 }
+            if c.v6.contains(p6) { hits += 1u64 }
+        }
+        // Each rule on its own, at both ends of its range.
+        for q in set.v4 {
+            assert c.v4.contains(Prefix { addr: q.prefix.addr, len: q.min_len }) && c.v4.contains(Prefix { addr: q.prefix.addr, len: q.max_len })
+        }
+        for q in set.v6 {
+            assert c.v6.contains(Ipv6Prefix { addr: q.prefix.addr, len: q.min_len }) && c.v6.contains(Ipv6Prefix { addr: q.prefix.addr, len: q.max_len })
+        }
+    }
+    // Both answers must be common, or the comparison shows little.
+    assert hits > asked / 10u64 && hits < asked * 9u64 / 10u64
+}
+
+test "compiled prefix sets: default route, lengths at the ends, rules within rules" {
+    let any: PrefixRule = PrefixRule.new(parse_prefix("0.0.0.0/0")?, 0u8, 32u8)?
+    let only_default: PrefixRule = PrefixRule.new(parse_prefix("0.0.0.0/0")?, 0u8, 0u8)?
+    let hosts: PrefixRule = PrefixRule.new(parse_prefix("0.0.0.0/0")?, 32u8, 32u8)?
+    let inner: PrefixRule = PrefixRule.new(parse_prefix("10.1.0.0/16")?, 24u8, 24u8)?
+    let all: PrefixIndex<Prefix> = CompiledPrefixSet.new([inner, any], []).v4
+    assert all.keys.len() == 1u64
+    for s in ["0.0.0.0/0", "10.1.2.0/24", "255.255.255.255/32"] { assert all.contains(parse_prefix(s)?) }
+    let d: PrefixIndex<Prefix> = CompiledPrefixSet.new([only_default], []).v4
+    assert d.contains(parse_prefix("0.0.0.0/0")?) && !d.contains(parse_prefix("0.0.0.0/1")?) && !d.contains(parse_prefix("10.0.0.0/8")?)
+    // The inner rule does not hide the outer one, and does not reach outside its block.
+    let both: PrefixIndex<Prefix> = CompiledPrefixSet.new([hosts, inner], []).v4
+    assert both.contains(parse_prefix("10.1.2.3/32")?) && both.contains(parse_prefix("10.1.2.0/24")?)
+    assert !both.contains(parse_prefix("10.2.2.0/24")?) && both.contains(parse_prefix("10.2.2.1/32")?)
+    let none: CompiledPrefixSet = CompiledPrefixSet.new([], [])
+    assert !none.v4.contains(parse_prefix("0.0.0.0/0")?) && !none.v6.contains(parse_ipv6_prefix("2001:db8::/32")?)
+    let six: PrefixIndex<Ipv6Prefix> = CompiledPrefixSet.new([], [Ipv6PrefixRule.new(parse_ipv6_prefix("2001:db8::/32")?, 64u8, 65u8)?]).v6
+    for (s, want) in [("2001:db8::/63", false), ("2001:db8::/64", true), ("2001:db8:0:0:8000::/65", true), ("2001:db8::/66", false), ("2001:db9::/64", false)] {
+        assert six.contains(parse_ipv6_prefix(s)?) == want
+    }
+}
+
+fn pi_set(name: str, p: str) -> PrefixSet fails { std.Malformed } {
+    PrefixSet { name: name.clone(), v4: [PrefixRule.new(parse_prefix(p)?, 8u8, 32u8)?], v6: [] }
+}
+
+fn pi_policy(name: str, set: str) -> RoutePolicy {
+    RoutePolicy { name: name.clone(), statements: [PolicyStatement {
+        name: "s", conditions: [.PrefixSet { name: set.clone(), option: .Any }], actions: PolicyActions {}, disposition: .Accept,
+    }] }
+}
+
+/// Lend and return the policy of neighbor `idx`; whether it accepts `p`.
+fn pi_accepts(mut d: DaemonState, idx: u64, export: bool, p: str) -> bool fails { std.Malformed } {
+    let chain: Option<CompiledPolicyChain> = d.lend_policy(idx, export)
+    let path: Path = mk_test_path(p)?
+    let ok: bool = match chain {
+        .Some(c) => c.eval_v4(mut path, 1u32).0 is .Accept,
+        .None => true,
+    }
+    d.return_policy(idx, export, move chain)
+    ok
+}
+
+fn mk_test_path(p: str) -> Path fails { std.Malformed } {
+    Path {
+        prefix: parse_prefix(p)?, peer_ip: 1u32, peer_bgp_id: 1u32, is_ibgp: false, origin: .Igp, as_path: [], next_hop: 1u32,
+        med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64,
+    }
+}
+
+test "neighbors with the same policies share one compiled policy, and an edit concerns only its users" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    d.policy.upsert_prefix_set(pi_set("a", "10.0.0.0/8")?)
+    d.policy.upsert_prefix_set(pi_set("b", "20.0.0.0/8")?)
+    d.policy.upsert_policy(pi_policy("pa", "a"))?
+    d.policy.upsert_policy(pi_policy("pb", "b"))?
+    for n in 2u32..8u32 {
+        let c: PeerConfig = fam_peer_cfg(rs_ip(n), 65000u32 + n)
+        c.export_policies = [if n < 5u32 { "pa" } else { "pb" }]
+        c.default_export_accept = false
+        assert d.add_peer(c)
+    }
+    for _ in 0u64..3u64 {
+        for i in 0u64..6u64 {
+            assert pi_accepts(mut d, i, true, "10.1.0.0/16")? == (i < 3u64)
+            assert pi_accepts(mut d, i, true, "20.1.0.0/16")? == (i >= 3u64)
+        }
+    }
+    assert d.policy_compilations == 2u64 && d.policies[1u64].len() == 2u64 && d.policies[0u64].is_empty()
+
+    // The same contents again: nothing to do. Other contents: only for the users of that set.
+    let revision: u64 = d.policy.revision
+    d.policy.upsert_prefix_set(pi_set("a", "10.0.0.0/8")?)
+    assert d.policy.revision == revision
+    d.policy.upsert_prefix_set(pi_set("b", "30.0.0.0/8")?)
+    for i in 0u64..6u64 {
+        assert pi_accepts(mut d, i, true, "10.1.0.0/16")? == (i < 3u64)
+        assert pi_accepts(mut d, i, true, "30.1.0.0/16")? == (i >= 3u64)
+        assert !pi_accepts(mut d, i, true, "20.1.0.0/16")?
+    }
+    assert d.policy_compilations == 3u64
+
+    // A new engine, as after a reload, with one of the two sets changed.
+    let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    let e: PolicyEngine = PolicyEngine.new()
+    e.upsert_prefix_set(pi_set("b", "30.0.0.0/8")?)
+    e.upsert_prefix_set(pi_set("a", "40.0.0.0/8")?)
+    e.upsert_policy(pi_policy("pa", "a"))?
+    e.upsert_policy(pi_policy("pb", "b"))?
+    d.set_policy_engine(move e)
+    for i in 0u64..6u64 {
+        assert (d.outline_policy(i, true) != before[i].export_chain) == (i < 3u64)
+        assert pi_accepts(mut d, i, true, "40.1.0.0/16")? == (i < 3u64)
+        assert pi_accepts(mut d, i, true, "30.1.0.0/16")? == (i >= 3u64)
+    }
+    assert d.policy_compilations == 4u64
+
+    // A removed set that comes back with other contents is a new one.
+    let _ = d.policy.remove_policy("pa")
+    assert d.policy.remove_prefix_set("a") && !d.policy.remove_prefix_set("a")
+    assert !pi_accepts(mut d, 0u64, true, "40.1.0.0/16")?
+    d.policy.upsert_prefix_set(pi_set("a", "50.0.0.0/8")?)
+    d.policy.upsert_policy(pi_policy("pa", "a"))?
+    assert pi_accepts(mut d, 0u64, true, "50.1.0.0/16")? && !pi_accepts(mut d, 0u64, true, "40.1.0.0/16")?
+    assert pi_accepts(mut d, 4u64, true, "30.1.0.0/16")?
+}
+
+test "entries of compiled policies are reused when no neighbor needs them" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_peer(fam_peer_cfg(rs_ip(2u32), 65002u32)) && d.add_peer(fam_peer_cfg(rs_ip(3u32), 65003u32))
+    for n in 0u64..20u64 {
+        d.policy.upsert_prefix_set(pi_set("s$n", "10.0.0.0/8")?)
+        d.policy.upsert_policy(pi_policy("p$n", "s$n"))?
+        for i in 0u64..2u64 {
+            d.peers[i].config.default_import_accept = false
+            d.peers[i].config.import_policies = ["p$n"]
+            assert pi_accepts(mut d, i, false, "10.0.0.0/8")? && !pi_accepts(mut d, i, false, "11.0.0.0/8")?
+        }
+    }
+    assert d.policies[0u64].len() <= 2u64
+}
+
+fn pi_api_set(prefixes: Vec<str>) -> api.DefinedSet {
+    let out: api.DefinedSet = api.DefinedSet { defined_type: .Prefix, name: "s" }
+    for p in prefixes { out.prefixes.push(api.Prefix { ip_prefix: p.clone(), mask_length_min: 0u32, mask_length_max: 0u32 }) }
+    out
+}
+
+test "gRPC: entries go into a prefix set once, keep their order, and only known ones can go" {
+    let t: GrpcPolicyTxn = GrpcPolicyTxn { cat: ApiPolicyCatalog {}, eng: PolicyEngine.new() }
+    t.add_set(pi_api_set(["10.0.0.0/8", "2001:db8::/32"]), false)?
+    t.add_set(pi_api_set(["20.0.0.0/8", "10.0.0.0/8", "20.0.0.0/8", "2001:db8::/32", "2001:db9::/32"]), false)?
+    let .Some(s) = t.eng.get_prefix_set("s") else { fail std.NotFound {} }
+    assert s.v4.map({ r => r.prefix.to_cidr() }) == ["10.0.0.0/8", "20.0.0.0/8"]
+    assert s.v6.map({ r => r.prefix.to_cidr() }) == ["2001:db8::/32", "2001:db9::/32"]
+    assert (try t.delete_set(pi_api_set(["10.0.0.0/8", "30.0.0.0/8"]), false)) is .Err(_)
+    assert t.eng.get_prefix_set("s") == .Some(s.clone())
+    t.delete_set(pi_api_set(["10.0.0.0/8", "2001:db9::/32"]), false)?
+    let .Some(left) = t.eng.get_prefix_set("s") else { fail std.NotFound {} }
+    assert left.v4.map({ r => r.prefix.to_cidr() }) == ["20.0.0.0/8"] && left.v6.map({ r => r.prefix.to_cidr() }) == ["2001:db8::/32"]
+}

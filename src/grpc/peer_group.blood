@@ -76,7 +76,7 @@ fn DaemonState.grpc_add_member(mut d: DaemonState, p: Option<api.Peer>, spec: Gr
     let own: UpdatePeerRequest = d.grpc_own_settings(p, spec.cfg)?
     let cfg: PeerConfig = grpc_config(member_config(d.peer_groups, peer_config_to_request(spec.cfg), own, false))?
     d.grpc_check_policies(cfg)?
-    grpc_check_settings(route_server_error(cfg, d.local.local_as))?
+    grpc_check_settings(d.neighbor_error(cfg))?
     let addr: str = cfg.addr_str()
     if !d.add_peer_with_retry(move cfg, spec.retry_ms) {
         fail grpc.Status.already_exists("neighbor $addr already exists")
@@ -172,7 +172,7 @@ pub fn grpc_peer_group_to_api(g: PeerGroup) -> api.PeerGroup {
     let asn: u32 = s.remote_as ?? 0u32
     let description: str = (s.description ?? "").clone()
     let out: api.PeerGroup = api.PeerGroup {
-        conf: .Some(api.PeerGroupConf { peer_group_name: g.name.clone(), description: description.clone(), peer_asn: asn }),
+        conf: .Some(api.PeerGroupConf { peer_group_name: g.name.clone(), description: description.clone(), peer_asn: asn, replace_peer_asn: s.as_override ?? false }),
         info: .Some(api.PeerGroupState { peer_group_name: g.name.clone(), description, peer_asn: asn }),
     }
     let import_policy: Option<api.PolicyAssignment> = grpc_group_policy(s.import_policies, s.default_import_accept, .Import)
@@ -217,7 +217,10 @@ pub fn grpc_peer_group_to_api(g: PeerGroup) -> api.PeerGroup {
             })
         }
         for name in s.families ?? [] {
-            let f: GrpcFamily = .Other(family_from_name(name))
+            let number: u8 = family_from_name(name)
+            // The unicast families are there already.
+            if number == FAM_NONE { continue }
+            let f: GrpcFamily = .Other(number)
             out.afi_safis.push(api.AfiSafi {
                 config: .Some(api.AfiSafiConfig { family: .Some(grpc_family_to_api(f)), enabled: true }),
                 long_lived_graceful_restart: grpc_group_long_lived(s, long_lived & f.gr_bit()),
@@ -275,6 +278,7 @@ fn grpc_inexpressible(s: UpdatePeerRequest) -> UpdatePeerRequest {
     out.description = .None
     out.import_policies = .None
     out.export_policies = .None
+    out.as_override = .None
     out.default_import_accept = .None
     out.default_export_accept = .None
     out.gr_enabled = .None

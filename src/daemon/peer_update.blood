@@ -87,6 +87,10 @@ pub struct UpdatePeerRequest {
     pub bfd_multiplier: Option<u8> = .None,
     @std.Json(omit_empty)
     pub bfd_multihop: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub site_of_origin: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub as_override: Option<bool> = .None,
 }
 
 /// Answer to `PATCH /peers/{ip}`.
@@ -170,7 +174,7 @@ pub fn DaemonState.merge_peer_update(d: DaemonState, base: PeerConfig, r: Update
     c.multihop_ttl = r.multihop_ttl ?? c.multihop_ttl
     c.ttl_security = r.ttl_security ?? c.ttl_security
     if r.peer_group is .Some(v) { c.peer_group = v.clone() }
-    c.extended_next_hop = r.extended_next_hop ?? c.extended_next_hop
+    c.extended_next_hop = first_of(r.extended_next_hop, c.extended_next_hop)
     c.route_server_client = r.route_server_client ?? c.route_server_client
     c.gr_notification = r.gr_notification ?? c.gr_notification
     c.llgr_enabled = r.llgr_enabled ?? c.llgr_enabled
@@ -186,6 +190,13 @@ pub fn DaemonState.merge_peer_update(d: DaemonState, base: PeerConfig, r: Update
     c.bfd_min_rx_ms = r.bfd_min_rx_ms ?? c.bfd_min_rx_ms
     c.bfd_multiplier = r.bfd_multiplier ?? c.bfd_multiplier
     c.bfd_multihop = r.bfd_multihop ?? c.bfd_multihop
+    if r.site_of_origin is .Some(text) {
+        match site_from_text(text) {
+            .Ok(s) => c.site_of_origin = s,
+            .Err(why) => return .Err(why.clone()),
+        }
+    }
+    c.as_override = r.as_override ?? c.as_override
     if r.families is .Some(names) {
         match (try parse_families(names)) {
             .Ok(m) => c.families = m,
@@ -206,7 +217,7 @@ pub fn DaemonState.merge_peer_update(d: DaemonState, base: PeerConfig, r: Update
     if peer_settings_error(c, password) is .Some(why) {
         return .Err(why.clone())
     }
-    if route_server_error(c, d.local.local_as) is .Some(why) {
+    if d.neighbor_error(c) is .Some(why) {
         return .Err(why.clone())
     }
     for list in [c.import_policies.clone(), c.export_policies.clone()] {
@@ -232,9 +243,10 @@ pub fn DaemonState.update_peer(mut d: DaemonState, i: u64, new: PeerConfig, soft
         || old.gr_enabled != new.gr_enabled || old.gr_restart_time != new.gr_restart_time
         || old.add_path_send != new.add_path_send || old.add_path_recv != new.add_path_recv
         || old.add_path_max_paths != new.add_path_max_paths || old.families != new.families
-        || old.extended_next_hop != new.extended_next_hop || old.route_server_client != new.route_server_client
+        || old.wants_ext_next_hop() != new.wants_ext_next_hop() || old.route_server_client != new.route_server_client
         || old.gr_notification != new.gr_notification || old.llgr_enabled != new.llgr_enabled
         || old.llgr_stale_time != new.llgr_stale_time || old.llgr_families != new.llgr_families
+        || old.site_of_origin != new.site_of_origin || old.as_override != new.as_override
     let restart: bool = socket || negotiated || old.remote_as != new.remote_as
     if old.route_server_client != new.route_server_client {
         // Its routes go to another table, also the ones kept for a restart.
@@ -260,7 +272,10 @@ pub fn DaemonState.update_peer(mut d: DaemonState, i: u64, new: PeerConfig, soft
     }
     d.set_peer_family_options(i, new.prefix_sid, new.next_hop)
     if import_changed || export_changed { d.drop_routes_without_policy() }
-    d.reapply_peer_policy(i, import_changed || soft_in, export_changed)
+    let asked: bool = import_changed && !d.has_all_received(i)
+    d.reapply_peer_policy(i, import_changed, export_changed)
     let up: bool = d.peers[i].fsm.state is .Established
-    (running && restart, import_changed && up && !d.peers[i].fsm.supports_route_refresh)
+    if soft_in && up && !asked { d.ask_for_routes(i) }
+    // Unicast routes are kept for a peer without Route Refresh, those of other families and VRFs are not.
+    (running && restart, import_changed && up && !d.peers[i].fsm.supports_route_refresh && (d.peers[i].fsm.neg_families != 0u16 || !new.vrf.is_empty()))
 }

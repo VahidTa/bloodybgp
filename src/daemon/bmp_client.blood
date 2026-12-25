@@ -93,6 +93,10 @@ fn open_bmp_link(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, ip: u32, p
 /// Move frames into the send buffer: first the tables of the sessions announced by Peer Up, one
 /// session at a time, then the changes made since. Returns why the link must end, if it must.
 fn fill_bmp_link(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut l: BmpLink) -> Option<str> {
+    if sent_is_large(l.tx_off, l.tx.len()) {
+        l.tx.consume(l.tx_off)
+        l.tx_off = 0u64
+    }
     while l.tx.len() - l.tx_off < BMP_TX_TARGET {
         if l.snapshot is .Some(tables) {
             if tables.frame(l.snapshot_at) is .Some(f) {

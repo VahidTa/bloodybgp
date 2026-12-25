@@ -1,0 +1,157 @@
+/// Routes that are kept as they came (RFC 9324, RFC 4271 section 3).
+namespace bloodybgp
+
+/// 10.0.0.2 (AS 65002) with a policy that rejects invalid routes and prefers valid ones, and 10.0.0.3.
+fn rcv_daemon() -> (DaemonState, u32, u32) fails { std.Malformed, std.NotFound } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let (a, b): (u32, u32) = (parse_ipv4("10.0.0.2")?, parse_ipv4("10.0.0.3")?)
+    d.policy.upsert_policy(RoutePolicy {
+        name: "rov",
+        statements: [
+            PolicyStatement { name: "bad", conditions: [.Rpki(.Invalid)], actions: PolicyActions {}, disposition: .Reject },
+            PolicyStatement { name: "good", conditions: [.Rpki(.Valid)], actions: PolicyActions { local_pref: .Some(200u32) }, disposition: .Accept },
+        ],
+    }) catch { _ => fail std.NotFound {} }
+    mk_established_peer(mut d, a, 65002u32, false, 10u64)
+    mk_established_peer(mut d, b, 65003u32, false, 10u64)
+    assert d.set_peer_policy(a, ["rov"], [], true, true) is .Ok(true)
+    let _ = d.drain_peer_outbox(a)
+    let _ = d.drain_peer_outbox(b)
+    (d, a, b)
+}
+
+fn rcv_roa(prefix: str, asn: u32) -> RoaDto { RoaDto { prefix: prefix.clone(), asn } }
+
+/// No attributes are left over, and none is missing.
+fn rcv_refs_ok<P, A>(t: UniTable<P, A>) -> bool {
+    let refs: u64 = 0u64
+    let used: u64 = 0u64
+    for a in t.attrs {
+        refs += a.refs.to_u64()
+        if a.refs != 0u32 { used += 1u64 }
+    }
+    refs == t.live && used + t.free_attrs.len() == t.attrs.len()
+}
+
+fn rcv_tables_ok(t: RibTable) -> bool {
+    rcv_refs_ok(t.v4) && rcv_refs_ok(t.v6) && rcv_refs_ok(t.raw.v4) && rcv_refs_ok(t.raw.v6)
+}
+
+fn rcv_no_refresh(mut d: DaemonState, ip: u32) -> bool {
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(ip)
+    for m in out { if m is .RouteRefresh(_) { return false } }
+    true
+}
+
+test "RFC 9324 section 4: a rejected route comes back when the ROAs change, without a route refresh" {
+    let (d, a, b): (DaemonState, u32, u32) = rcv_daemon()?
+    let p4: Prefix = parse_prefix("203.0.113.0/24")?
+    let p6: Ipv6Prefix = parse_ipv6_prefix("2001:db8:1::/48")?
+    let other: Prefix = parse_prefix("198.51.100.0/24")?
+    assert d.add_static_roa(rcv_roa("203.0.113.0/24", 64999u32)) is .Ok(_) && d.add_static_roa(rcv_roa("2001:db8:1::/48", 64999u32)) is .Ok(_)
+    let two: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(a)], nlri: [p4, other] }
+    let _ = d.on_peer_message(a, .Update(two), 20u64)
+    let _ = d.on_peer_message(a, regr_v6_upd(p6, [65002u32], parse_ipv6("2001:db8::2")?), 20u64)
+    assert d.rib.best_path(p4) is .None && d.rib.best_v6_path(p6) is .None && d.rib.best_path(other) is .Some(_)
+    let _ = d.drain_peer_outbox(b)
+
+    // A ROA for the real origin makes them valid.
+    assert d.add_static_roa(rcv_roa("203.0.113.0/24", 65002u32)) is .Ok(_) && d.add_static_roa(rcv_roa("2001:db8:1::/48", 65002u32)) is .Ok(_)
+    assert d.rib.best_path(p4) is .Some(r4) && r4.local_pref == 200u32 && r4.rpki_state is .Valid && r4.received_at_ms == 20u64
+    assert d.rib.best_v6_path(p6) is .Some(r6) && r6.local_pref == 200u32
+    assert d.rib.best_path(other) is .Some(o) && o.local_pref == 100u32
+    let (sent, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    assert sent.len() == 2u64 && sent[0u64] is .Update(u) && u.nlri == [p4]
+
+    // Without it they are invalid again, and without any ROA not found.
+    assert d.remove_static_roa(rcv_roa("203.0.113.0/24", 65002u32)) is .Ok(true) && d.remove_static_roa(rcv_roa("2001:db8:1::/48", 65002u32)) is .Ok(true)
+    assert d.rib.best_path(p4) is .None && d.rib.best_v6_path(p6) is .None
+    let (gone, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    assert outbox_has_v4_withdraw(gone, p4)
+    assert d.remove_static_roa(rcv_roa("203.0.113.0/24", 64999u32)) is .Ok(true)
+    assert d.rib.best_path(p4) is .Some(n) && n.local_pref == 100u32 && n.rpki_state is .NotFound
+    assert rcv_no_refresh(mut d, a) && rcv_tables_ok(d.rib)
+
+    // What the peer withdraws, or announces with our AS in the path, does not come back.
+    let _ = d.on_peer_message(a, .Update(UpdateMessage { withdrawn: [p4], attrs: [], nlri: [] }), 30u64)
+    let _ = d.on_peer_message(a, regr_upd(other, [65002u32, 65001u32], a), 30u64)
+    assert d.rib.received_count(a) == 1u64
+    assert d.add_static_roa(rcv_roa("0.0.0.0/0", 65002u32)) is .Ok(_)
+    assert d.rib.path_count() == 0u64 && rcv_tables_ok(d.rib)
+}
+
+test "routes are kept only while the import policy looks at the RPKI state" {
+    let (d, a, b): (DaemonState, u32, u32) = rcv_daemon()?
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 20u64)
+    let _ = d.on_peer_message(b, regr_upd(parse_prefix("198.51.100.0/24")?, [65003u32], b), 20u64)
+    assert d.rib.received_count(a) == 1u64 && d.rib.received_count(b) == 0u64
+    // The policy came during the session, so older routes may be missing: ask once.
+    assert !d.rib.has_all_received(a)
+    assert d.set_peer_policy(a, [], [], true, true) is .Ok(true)
+    assert !rcv_no_refresh(mut d, a) && d.rib.received_count(a) == 0u64 && d.rib.path_count() == 2u64
+    assert d.set_peer_policy(a, ["rov"], [], true, true) is .Ok(true)
+    assert !rcv_no_refresh(mut d, a)
+    // From the next session on they are all here, so another policy needs no refresh.
+    assert d.reset_peer(a, 30u64)
+    assert d.rib.received_count(a) == 0u64
+    let _ = d.on_peer_connected(a, 31u64)
+    let _ = d.on_peer_message(a, .Open(OpenMessage.new(65002u32, 90u16, a)), 32u64)
+    let _ = d.on_peer_message(a, .Keepalive, 33u64)
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 34u64)
+    let _ = d.drain_peer_outbox(a)
+    assert d.set_peer_policy(a, ["rov"], [], false, true) is .Ok(true)
+    assert rcv_no_refresh(mut d, a) && d.rib.path_count() == 1u64
+    assert d.set_peer_policy(a, ["rov"], [], true, true) is .Ok(true)
+    assert rcv_no_refresh(mut d, a) && d.rib.path_count() == 2u64
+    assert d.remove_peer(a) && d.rib.received_count(a) == 0u64 && rcv_tables_ok(d.rib)
+}
+
+test "RFC 9324 section 5: rejected routes that are kept count for max_prefixes" {
+    let (d, a, _): (DaemonState, u32, u32) = rcv_daemon()?
+    d.peers[0u64].config.max_prefixes = 2u64
+    assert d.add_static_roa(rcv_roa("0.0.0.0/0", 64999u32)) is .Ok(_)
+    for i in 1u32..=3u32 {
+        assert d.peers[0u64].fsm.state is .Established
+        let _ = d.on_peer_message(a, regr_upd(Prefix { addr: i << 24u32, len: 8u8 }, [65002u32], a), 20u64)
+        assert d.rib.path_count() == 0u64
+    }
+    assert !(d.peers[0u64].fsm.state is .Established)
+}
+
+test "kept routes: any sequence of updates and ROA changes ends like a fresh start" {
+    for seed in 1u64..=12u64 {
+        let r: V6Rand = V6Rand { s: seed }
+        let (d, a, _): (DaemonState, u32, u32) = rcv_daemon()?
+        let now: Map<u64, UpdateMessage> = Map.new()
+        for step in 0u64..160u64 {
+            let p: Prefix = Prefix { addr: (10u32 << 24u32) | (r.below(12u64).to_u32() << 16u32), len: 16u8 }
+            let roa: RoaDto = rcv_roa(p.to_cidr(), 65002u32 + r.below(2u64).to_u32())
+            match r.below(5u64) {
+                0u64 => { let _ = d.add_static_roa(roa) },
+                1u64 => { let _ = d.remove_static_roa(roa) },
+                2u64 => {
+                    let _ = d.on_peer_message(a, .Update(UpdateMessage { withdrawn: [p], attrs: [], nlri: [] }), step)
+                    let _ = now.remove(p.to_key())
+                },
+                _ => {
+                    let u: UpdateMessage = UpdateMessage {
+                        withdrawn: [], nlri: [p],
+                        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32, 65002u32 + r.below(3u64).to_u32()] }]), .NextHop(a), .Med(r.below(3u64).to_u32())],
+                    }
+                    let _ = d.on_peer_message(a, .Update(u.clone()), 7u64)
+                    now.insert(p.to_key(), u)
+                },
+            }
+            assert rcv_tables_ok(d.rib)
+        }
+        assert rcv_no_refresh(mut d, a)
+        let (fresh, fa, _): (DaemonState, u32, u32) = rcv_daemon()?
+        fresh.roas = d.roas.clone()
+        for u in now.values() { let _ = fresh.on_peer_message(fa, .Update(u.clone()), 7u64) }
+        for i in 0u32..12u32 {
+            let p: Prefix = Prefix { addr: (10u32 << 24u32) | (i << 16u32), len: 16u8 }
+            assert d.rib.best_path(p) == fresh.rib.best_path(p)
+        }
+        assert d.rib.received_count(a) == now.len()
+    }
+}

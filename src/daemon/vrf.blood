@@ -23,6 +23,8 @@ pub struct VrfTables {
     routes: Vec<VrfRoutes>,
     /// Where the search for a free label starts, so that a released label rests as long as possible.
     next_label: u32,
+    /// Label of the VRF and customer prefix whose route changed, until `send_vrf_changes` takes them.
+    changed: Vec<(u32, Vec<u8>)> = [],
 }
 
 pub fn VrfTables.new() -> VrfTables {
@@ -216,6 +218,7 @@ fn DaemonState.vrf_choose_in(mut d: DaemonState, at: u64, customer: Vec<u8>, can
     } else if changed {
         let _ = d.vrf_tables.routes[at].best.remove(customer)
     }
+    if changed { d.vrf_tables.changed.push((d.vrfs[at].label, customer.clone())) }
     let id: u32 = d.vrfs[at].id
     if changed && id != 0u32 {
         d.fib_vrf_prefix_changed(id, customer[0u64] == FAM_VPNV6, customer.view_of()[2u64..customer.len()].to_vec(), customer[1u64])
@@ -249,6 +252,7 @@ fn DaemonState.vrf_sync(mut d: DaemonState, keys: Vec<Vec<u8>>) {
         }
         d.vrf_choose(customer, touches)
     }
+    d.send_vrf_changes()
 }
 
 fn vrf_note_work(key: Vec<u8>, peer_ip: Option<u32>, mut work: Map<Vec<u8>, Vec<VrfTouch>>, mut order: Vec<Vec<u8>>) {
@@ -340,6 +344,7 @@ pub fn DaemonState.add_vrf(mut d: DaemonState, move v: Vrf) -> Result<Vrf, VrfEr
     for customer in d.vrf_tables.rds.keys() {
         d.vrf_choose_in(at, customer, d.vrf_candidates(customer), [])
     }
+    d.send_vrf_changes()
     .Ok(v)
 }
 
@@ -353,6 +358,7 @@ fn DaemonState.set_vrf_import(mut d: DaemonState, name: str, import_rt: Vec<ExtC
     for customer in d.vrf_tables.rds.keys() {
         d.vrf_choose_in(at, customer, d.vrf_candidates(customer), [])
     }
+    d.send_vrf_changes()
 }
 
 /// The one scan of the VPN table, when the first VRF appears.
@@ -376,9 +382,14 @@ fn DaemonState.vrf_build_index(mut d: DaemonState) {
 }
 
 /// Remove a VRF and withdraw the routes that entered BGP through it. Its label is free again.
-/// Returns `false` if there is no such VRF.
+/// Neighbors in it lose their session. Returns `false` if there is no such VRF.
 pub fn DaemonState.delete_vrf(mut d: DaemonState, name: str) -> bool {
     let .Some(at) = d.vrf_index(name) else { return false }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].config.vrf != name { continue }
+        d.forget_peer(i, d.last_tick_ms)
+    }
+    d.md5_revision += 1u64
     let gone: Vec<Vec<u8>> = d.vrf_customer_keys(at)
     let v: Vrf = d.vrfs[at].clone()
     let _ = try d.vrfs.remove(at)

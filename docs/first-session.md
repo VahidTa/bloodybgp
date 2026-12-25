@@ -30,7 +30,7 @@ You must first [install BloodyBGP](installation.md).
 
 Router A has AS number 65001. It waits for a connection because `passive` is `true`. Router B has AS number 65002. It starts the connection because `passive` is `false`.
 
-Each router must have different ports because the two routers are on the same computer.
+Each router must have different ports because the two routers are on the same computer. The usual BGP port is 179, but it needs administrator permissions. Thus, this example uses ports 1790 and 1791.
 
 ## Start the routers
 

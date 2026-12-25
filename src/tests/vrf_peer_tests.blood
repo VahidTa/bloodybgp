@@ -1,0 +1,305 @@
+/// Customer routers (CEs) as neighbors in a VRF: RFC 4364 §4.3.1 (route targets), §7 and §8 (Site of
+/// Origin, routes for the customer), and two customers with the same addresses.
+namespace bloodybgp
+
+const VP_CE: str = "192.168.1.2"
+
+fn vp_config(vrf: str, asn: u32) -> PeerConfig fails { std.Malformed } {
+    PeerConfig {
+        peer_ip: vrf_peer_key(VP_CE, vrf), vrf_ip: parse_ipv4(VP_CE)?, vrf: vrf.clone(), peer_port: 179u16, remote_as: asn,
+        hold_time: 90u16, passive: true, description: "", gr_enabled: true, gr_restart_time: 60u16,
+    }
+}
+
+fn vp_key(d: DaemonState, vrf: str) -> u32 {
+    if d.find_peer_named("$VP_CE@$vrf") is .Some(i) { d.peers[i].config.peer_ip } else { 0u32 }
+}
+
+fn vp_up(mut d: DaemonState, vrf: str, asn: u32, now: u64) -> Vec<str> fails { std.Malformed } {
+    let key: u32 = vp_key(d, vrf)
+    let own: RemotePeerAddr = .V4(parse_ipv4("192.168.1.1")?)
+    let _ = d.on_peer_connected(key, now)
+    d.set_session_endpoints(key, .Some((own, 179u16)), .Some((.V4(parse_ipv4(VP_CE)?), 40000u16)))
+    d.set_session_v4(key, SessionV4 { interface: parse_ipv4("192.168.1.1")? })
+    let open: OpenMessage = OpenMessage.new_with_caps(asn, 90u16, parse_ipv4(VP_CE)?, .Some(60u16), false, false)
+    open.set_gr_forwarding(GR_UNICAST)
+    let _ = d.on_peer_message(key, .Open(open), now)
+    let ups: Vec<UpdateMessage> = core_updates(mut d, key)
+    for m in d.on_peer_message(key, .Keepalive, now) { if m is .Update(u) { ups.push(u.clone()) } }
+    for u in core_updates(mut d, key) { ups.push(u.clone()) }
+    vp_text(ups)
+}
+
+/// The PE of [[tv_daemon]] with VRF red (table 100) and blue (table 200), each with a CE 192.168.1.2.
+fn vp_daemon() -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = tv_daemon()?
+    let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], ["65001:1"])?
+    let _ = tv_add(mut d, "blue", 200u32, "65001:2", ["65001:2"], ["65001:2"])?
+    assert d.add_peer(vp_config("red", 65010u32)?) && d.add_peer(vp_config("blue", 65020u32)?)
+    let _ = vp_up(mut d, "red", 65010u32, 10u64)?
+    let _ = vp_up(mut d, "blue", 65020u32, 10u64)?
+    for p in ["10.0.0.2", "10.0.0.3"] { let _ = d.drain_peer_outbox(parse_ipv4(p)?) }
+    d
+}
+
+fn vp_reach(prefix: str, path: Vec<u32>, ecs: Vec<u64>) -> UpdateMessage fails { std.Malformed } {
+    let attrs: Vec<PathAttr> = [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: path.clone() }]), .NextHop(parse_ipv4(VP_CE)?)]
+    if !ecs.is_empty() { attrs.push(.ExtCommunities(ecs.map({ raw => ExtCommunity { raw } }))) }
+    UpdateMessage { withdrawn: [], attrs, nlri: [parse_prefix(prefix)?] }
+}
+
+fn vp_sent(mut d: DaemonState, vrf: str) -> Vec<str> {
+    let key: u32 = vp_key(d, vrf)
+    vp_text(core_updates(mut d, key))
+}
+
+/// What a CE was sent: `+prefix via next-hop path` and `-prefix`.
+fn vp_text(ups: Vec<UpdateMessage>) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in ups {
+        for p in u.withdrawn { out.push("-${p.to_cidr()}") }
+        let hop: str = ""
+        for a in u.attrs { if a is .NextHop(ip) { hop = format_ipv4(ip) } }
+        for p in u.nlri { out.push("+${p.to_cidr()} via $hop ${std.text.show(core_path(u))}") }
+    }
+    out.sort()
+    out
+}
+
+fn vp_ext(d: DaemonState, rd: str, prefix: str, ip: u32) -> Vec<str> fails { std.Malformed } {
+    match d.fam_rib.path_of_peer(fam_vpn_nlri(rd, prefix, 0u32)?.table_key(), ip) {
+        .Some(p) => p.ext_communities.map({ c => std.enc.hex_str(be_octets(c.raw).view_of()) }),
+        .None => [],
+    }
+}
+
+fn be_octets(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..8u64 { out.push(((v >> (56u64 - 8u64 * i)) & 0xffu64).to_u8()) }
+    out
+}
+
+test "VRF neighbor: its routes become VPN routes with the targets of the VRF, not with its own" {
+    let d: DaemonState = vp_daemon()?
+    let red: u32 = vp_key(d, "red")
+    // A target of blue, and a color community that has nothing to do with VPNs.
+    let _ = d.on_peer_message(red, .Update(vp_reach("10.1.0.0/16", [65010u32], [0x0002_fde9_0000_0002u64, 0x030b_0000_0000_0007u64])?), 20u64)
+    assert vp_ext(d, "65001:1", "10.1.0.0/16", red)? == ["030b000000000007", "0002fde900000001"]
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65001:1:10.1.0.0/16 16"
+    assert tv_best(d, 200u32, "10.1.0.0/16")? == ""
+    // It is not in the global table, and it does not go back to the CE that sent it.
+    assert d.rib.prefix_count() == 0u64
+    assert vp_sent(mut d, "red") == [] && vp_sent(mut d, "blue") == []
+
+    // The other PE gets it with our label and our own next hop (RFC 4364 §4.3.2).
+    let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(parse_ipv4("10.0.0.3")?)
+    assert out.len() == 1u64
+    let .Update(u) = out[0u64] else { assert false; return }
+    let (hop, reach): (Vec<u8>, Vec<FamilyNlri>) = fam_reach_of(u)
+    assert hop == [1u8, 1u8, 1u8, 1u8] && reach[0u64].to_text() == "65001:1:10.1.0.0/16" && vpn_nlri_label(reach[0u64]) == .Some(16u32)
+
+    let _ = d.on_peer_message(red, .Update(UpdateMessage { withdrawn: [parse_prefix("10.1.0.0/16")?], attrs: [], nlri: [] }), 21u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == ""
+    assert fam_sent(mut d, parse_ipv4("10.0.0.3")?).1 == ["65001:1:10.1.0.0/16"]
+}
+
+test "VRF neighbor: two customers with the same address and the same prefix stay apart" {
+    let d: DaemonState = vp_daemon()?
+    let (red, blue): (u32, u32) = (vp_key(d, "red"), vp_key(d, "blue"))
+    assert red != blue && red != 0u32 && blue != 0u32
+    let _ = d.on_peer_message(red, .Update(vp_reach("10.1.0.0/16", [65010u32], [])?), 20u64)
+    let _ = d.on_peer_message(blue, .Update(vp_reach("10.1.0.0/16", [65020u32], [])?), 21u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "65001:1:10.1.0.0/16 16" && tv_best(d, 200u32, "10.1.0.0/16")? == "65001:2:10.1.0.0/16 17"
+    // The socket says in which table the address is.
+    let at: RemotePeerAddr = .V4(parse_ipv4(VP_CE)?)
+    assert d.find_peer_in(0u32, at) is .None
+    assert d.find_peer_in(100u32, at) == d.find_peer_index(red) && d.find_peer_in(200u32, at) == d.find_peer_index(blue)
+    // A name without a VRF is not enough when two neighbors have the address.
+    assert d.find_peer_index_str(VP_CE) is .None && d.find_peer_index_str("$VP_CE@blue") == d.find_peer_index(blue)
+    assert d.remove_peer(red)
+    assert d.find_peer_index_str(VP_CE) == d.find_peer_index(blue)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? == "" && tv_best(d, 200u32, "10.1.0.0/16")? != ""
+}
+
+test "VRF neighbor: it gets the routes of its VRF as plain routes" {
+    let d: DaemonState = vp_daemon()?
+    let pe: u32 = parse_ipv4("10.0.0.2")?
+    let _ = d.on_peer_message(pe, .Update(tv_reach("65001:9", "10.2.0.0/16", 77u32, ["65001:1"], 100u32)?), 20u64)
+    // Our own address and AS; blue does not import the target.
+    assert vp_sent(mut d, "red") == ["+10.2.0.0/16 via 192.168.1.1 [65001]"]
+    assert vp_sent(mut d, "blue") == []
+    // No route target gets out (they mean something only between PEs).
+    let _ = d.on_peer_message(pe, .Update(tv_reach("65001:9", "10.3.0.0/16", 78u32, ["65001:1"], 100u32)?), 21u64)
+    for u in core_updates(mut d, vp_key(d, "red")) { for a in u.attrs { assert !(a is .ExtCommunities(_)) } }
+    let _ = d.on_peer_message(pe, .Update(tv_unreach("65001:9", "10.2.0.0/16")?), 22u64)
+    assert vp_sent(mut d, "red") == ["-10.2.0.0/16"]
+    // A new session gets the whole table.
+    let red: u32 = vp_key(d, "red")
+    d.on_peer_disconnected(red, 30u64)
+    let _ = d.drain_peer_outbox(red)
+    // End-of-RIB carries no prefix.
+    assert vp_up(mut d, "red", 65010u32, 40u64)? == ["+10.3.0.0/16 via 192.168.1.1 [65001]"]
+}
+
+test "VRF neighbor: a site does not get its own routes back (RFC 4364 section 8)" {
+    let d: DaemonState = tv_daemon()?
+    let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], ["65001:1"])?
+    let c: PeerConfig = vp_config("red", 65010u32)?
+    c.site_of_origin = .Some(parse_site_of_origin("65001:7")?)
+    assert d.add_peer(c)
+    let _ = vp_up(mut d, "red", 65010u32, 10u64)?
+    let red: u32 = vp_key(d, "red")
+    // The CE cannot choose the site: its value is replaced.
+    let _ = d.on_peer_message(red, .Update(vp_reach("10.1.0.0/16", [65010u32], [0x0003_fde9_0000_0063u64])?), 20u64)
+    assert vp_ext(d, "65001:1", "10.1.0.0/16", red)? == ["0003fde900000007", "0002fde900000001"]
+    // The same site on another PE, and a different site.
+    let pe: u32 = parse_ipv4("10.0.0.2")?
+    for (prefix, site) in [("10.2.0.0/16", 7u64), ("10.3.0.0/16", 8u64)] {
+        let u: UpdateMessage = tv_reach("65001:9", prefix, 77u32, ["65001:1"], 100u32)?
+        for i in 0u64..u.attrs.len() {
+            if u.attrs[i] is .ExtCommunities(list) {
+                let more: Vec<ExtCommunity> = list.clone()
+                more.push(ExtCommunity { raw: 0x0003_fde9_0000_0000u64 | site })
+                u.attrs[i] = .ExtCommunities(more)
+            }
+        }
+        let _ = d.on_peer_message(pe, .Update(u), 21u64)
+    }
+    assert vp_sent(mut d, "red") == ["+10.3.0.0/16 via 192.168.1.1 [65001]"]
+}
+
+test "VRF neighbor: as_override lets two sites share an AS number" {
+    for on in [false, true] {
+        let d: DaemonState = tv_daemon()?
+        let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], ["65001:1"])?
+        let c: PeerConfig = vp_config("red", 65010u32)?
+        c.as_override = on
+        assert d.add_peer(c)
+        let _ = vp_up(mut d, "red", 65010u32, 10u64)?
+        let u: UpdateMessage = tv_reach("65001:9", "10.2.0.0/16", 77u32, ["65001:1"], 100u32)?
+        for i in 0u64..u.attrs.len() { if u.attrs[i] is .AsPath(_) { u.attrs[i] = .AsPath([AsPathSegment { is_set: false, asns: [65010u32, 65099u32] }]) } }
+        let _ = d.on_peer_message(parse_ipv4("10.0.0.2")?, .Update(u), 20u64)
+        assert vp_sent(mut d, "red") == [if on { "+10.2.0.0/16 via 192.168.1.1 [65001, 65001, 65099]" } else { "+10.2.0.0/16 via 192.168.1.1 [65001, 65010, 65099]" }]
+    }
+}
+
+test "VRF neighbor: Graceful Restart keeps its routes until End-of-RIB" {
+    let d: DaemonState = vp_daemon()?
+    let red: u32 = vp_key(d, "red")
+    for p in ["10.1.0.0/16", "10.4.0.0/16"] { let _ = d.on_peer_message(red, .Update(vp_reach(p, [65010u32], [])?), 20u64) }
+    d.on_peer_disconnected(red, 1_000u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? != "" && tv_best(d, 100u32, "10.4.0.0/16")? != ""
+    let _ = vp_up(mut d, "red", 65010u32, 2_000u64)?
+    let _ = d.on_peer_message(red, .Update(vp_reach("10.1.0.0/16", [65010u32], [])?), 2_001u64)
+    let _ = d.on_peer_message(red, .Update(UpdateMessage.eor_v4()), 2_002u64)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? != "" && tv_best(d, 100u32, "10.4.0.0/16")? == ""
+}
+
+test "VRF neighbor: settings that cannot work are refused, and a VRF in use stays" {
+    let d: DaemonState = vp_daemon()?
+    let base: PeerConfig = vp_config("red", 65010u32)?
+    assert d.neighbor_error(base) is .None
+    let bad: Vec<PeerConfig> = []
+    for i in 0u64..7u64 {
+        let c: PeerConfig = base.clone()
+        if i == 0u64 { c.remote_as = 65001u32 }
+        if i == 1u64 { c.rr_client = true }
+        if i == 2u64 { c.route_server_client = true }
+        if i == 3u64 { c.families = family_bit(FAM_EVPN) }
+        if i == 4u64 { c.add_path_send = true }
+        if i == 5u64 { c.bfd = true }
+        if i == 6u64 { c.vrf = "green" }
+        bad.push(c)
+    }
+    for c in bad { assert d.neighbor_error(c) is .Some(_) }
+    let plain: PeerConfig = fam_peer_cfg(parse_ipv4("10.0.0.9")?, 65009u32)
+    plain.as_override = true
+    assert d.neighbor_error(plain) is .Some((code, _)) && code == "needs_vrf"
+    assert d.delete_unused_vrf("red") is .Err((why, _)) && why == "vrf_in_use"
+    assert d.remove_peer(vp_key(d, "red")) && d.delete_unused_vrf("red") == .Ok(true)
+}
+
+test "VRF neighbor: the configuration survives export and reload" {
+    let d: DaemonState = vp_daemon()?
+    let text: str = std.json.encode<DaemonConfig>(export_daemon_config(d))
+    let cfg: DaemonConfig = std.json.decode<DaemonConfig>(text)?
+    let count: u64 = 0u64
+    for p in cfg.peers { if p.vrf == "red" || p.vrf == "blue" { count += 1u64 } }
+    assert count == 2u64
+    let fresh: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut fresh, cfg, 1u64) is .Ok(_)
+    assert vp_key(fresh, "red") != 0u32 && vp_key(fresh, "blue") != 0u32
+    // The session stays when nothing changed.
+    let _ = d.on_peer_message(vp_key(d, "red"), .Update(vp_reach("10.1.0.0/16", [65010u32], [])?), 20u64)
+    assert apply_daemon_config(mut d, cfg, 30u64) is .Ok(_)
+    assert tv_best(d, 100u32, "10.1.0.0/16")? != ""
+    // A VRF that a neighbor still needs cannot go.
+    cfg.vrfs = []
+    assert apply_daemon_config(mut d, cfg, 31u64) is .Err(_)
+    assert d.vrfs.len() == 2u64
+}
+
+test "VRF neighbor: BMP reports it as an RD Instance Peer (RFC 7854 section 4.2)" {
+    let d: DaemonState = vp_daemon()?
+    let meta: BmpPeerMeta = d.bmp_meta(d.find_peer_index(vp_key(d, "red")) ?? 0u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bmp_route_monitoring(meta, false, UpdateMessage.eor_v4(), WireOpts { four_byte_as: true }, 0u64, mut buf)
+    let hex: str = std.enc.hex_str(buf.view_of())
+    // Common header (6 octets), type 1, flags 0, route distinguisher, then the address of the CE.
+    assert hex[12u64..32u64] == "01000000fde900000001"
+    assert hex[32u64..64u64] == "000000000000000000000000c0a80102"
+}
+
+test "VRF neighbor: IPv6 routes, both ways" {
+    let d: DaemonState = vp_daemon()?
+    let red: u32 = vp_key(d, "red")
+    let _ = d.on_peer_message(red, .Update(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65010u32] }]),
+        .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: parse_ipv6("2001:db8:ce::2")?.to_bytes(), nlri: [parse_ipv6_prefix("2001:db8:1::/48")?] },
+    ] }), 20u64)
+    assert tv_best(d, 100u32, "2001:db8:1::/48")? == "65001:1:2001:db8:1::/48 16"
+    assert d.rib.v6_prefix_count() == 0u64
+    let _ = d.on_peer_message(parse_ipv4("10.0.0.2")?, .Update(tv_reach("65001:9", "2001:db8:2::/48", 77u32, ["65001:1"], 100u32)?), 21u64)
+    let got: Vec<str> = []
+    for u in core_updates(mut d, red) {
+        for a in u.attrs { if a is .MpReachNlri { nlri, .. } { for p in nlri { got.push(p.to_cidr()) } } }
+    }
+    assert got == ["2001:db8:2::/48"]
+}
+
+test "VRF neighbor: its next hop is looked up in the table of the VRF, and needs no label" {
+    let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
+    let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], ["65001:1"])?
+    assert d.add_peer(vp_config("red", 65010u32)?)
+    let _ = vp_up(mut d, "red", 65010u32, 10u64)?
+    let _ = d.on_peer_message(vp_key(d, "red"), .Update(vp_reach("10.1.0.0/16", [65010u32], [])?), 20u64)
+    // No way to 192.168.1.2 in table 100; one in the main table does not count.
+    let link: KernelRoute = ft_route("192.168.1.0/24", RTPROT_KERNEL, 0u32, .None, 3u32)?
+    d.fib.resync = false
+    d.fib_events([.RouteAdded(link.clone())])
+    assert !ft_vpn_step(mut d).contains("set 100 10.1.0.0/16 via 192.168.1.2 []")
+    d.fib.resync = false
+    link.table = 100u32
+    d.fib_events([.RouteAdded(link)])
+    assert ft_vpn_step(mut d).contains("set 100 10.1.0.0/16 via 192.168.1.2 []")
+}
+
+test "VRF neighbor: over HTTP" {
+    let d: DaemonState = tv_daemon()?
+    let _ = tv_add(mut d, "red", 0u32, "65001:1", ["65001:1"], ["65001:1"])?
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
+        let head: str = "Content-Type: application/json\r\n"
+        let added: http.Response = http.call(http.Method.Post, "/peers", head, r#"{"peer_ip":"192.168.1.2","vrf":"red","remote_as":65010,"site_of_origin":"65001:7"}"#)
+        assert added.status == 201u16
+        let p: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(added.body.as_bytes())?)?
+        assert p.vrf == "red" && p.site_of_origin == "65001:7"
+        assert http.call(http.Method.Post, "/peers", head, r#"{"peer_ip":"192.168.1.2","vrf":"red","remote_as":65010}"#).status == 409u16
+        assert http.call(http.Method.Post, "/peers", head, r#"{"peer_ip":"192.168.1.3","vrf":"none","remote_as":65010}"#).status == 400u16
+        assert http.call(http.Method.Post, "/peers", head, r#"{"peer_ip":"192.168.1.3","vrf":"red","remote_as":65001}"#).status == 400u16
+        assert http.call(http.Method.Get, "/peers/192.168.1.2@red").status == 200u16
+        assert http.call(http.Method.Delete, "/vrfs/red").status == 409u16
+        assert http.call(http.Method.Delete, "/peers/192.168.1.2@red").status == 204u16
+        assert http.call(http.Method.Delete, "/vrfs/red").status == 204u16
+    }
+}

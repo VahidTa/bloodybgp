@@ -7,8 +7,8 @@ A route server does not forward traffic. The routers send the traffic directly t
 ## Add clients
 
 ```sh
-bldctl neighbor add 192.0.2.11 as 65011 --port 179 --route-server-client
-bldctl neighbor add 192.0.2.12 as 65012 --port 179 --route-server-client
+bldctl neighbor add 192.0.2.11 as 65011 --route-server-client
+bldctl neighbor add 192.0.2.12 as 65012 --route-server-client
 ```
 
 In the configuration file, use a [peer group](peer-groups.md) for the settings that are the same:

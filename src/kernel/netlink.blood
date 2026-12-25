@@ -12,6 +12,8 @@ pub struct IpKey {
     pub lo: u64,
     /// Interface of a link-local address, if it is known: two links can have the same address.
     pub scope: u32 = 0u32,
+    /// Routing table of the VRF that the address belongs to, or 0: VRFs can use the same addresses.
+    pub table: u32 = 0u32,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -538,6 +540,10 @@ fn decode_link(b: [u8]) -> Option<KernelLink> {
     .Some(l)
 }
 
+/// `IFA_F_TENTATIVE` and `IFA_F_DADFAILED`: another host may have this address (RFC 4862 §5.4). The
+/// kernel sends the address again when it can be used.
+const IFA_F_UNUSABLE: u8 = 0x48u8
+
 fn decode_addr(b: [u8]) -> Option<KernelAddr> {
     if b.len() < 8u64 || (b[0u64] != AF_INET && b[0u64] != AF_INET6) { return .None }
     let own: Option<IpKey> = .None
@@ -576,7 +582,9 @@ pub fn decode_netlink(b: [u8]) -> Vec<KernelEvent> {
         // The kernel marks one message of a listing, not always the last, when it is inconsistent.
         if typ == NLMSG_OVERRUN || (flags & NLM_F_DUMP_INTR) != 0u16 { out.push(.Lost) }
         if typ == NLMSG_DONE {
-            out.push(.Done { seq })
+            // A listing that failed on the way ends with an error in place of 0.
+            let raw: u64 = if body.len() >= 4u64 { read_le(body[0u64..4u64]) } else { 0u64 }
+            out.push(if raw > 0x7fff_ffffu64 { .Ack { seq, errno: (0x1_0000_0000u64 - raw).to_i32() } } else { .Done { seq } })
         } else if typ == NLMSG_ERROR && body.len() >= 4u64 {
             // Negative errno in two's complement.
             let raw: u64 = read_le(body[0u64..4u64])
@@ -591,7 +599,7 @@ pub fn decode_netlink(b: [u8]) -> Vec<KernelEvent> {
                 out.push(if typ == RTM_NEWLINK { .LinkAdded(l.clone()) } else { .LinkRemoved(l.index) })
             }
         } else if typ == RTM_NEWADDR || typ == RTM_DELADDR {
-            if decode_addr(body) is .Some(a) {
+            if decode_addr(body) is .Some(a) && !(typ == RTM_NEWADDR && (body[2u64] & IFA_F_UNUSABLE) != 0u8) {
                 out.push(if typ == RTM_NEWADDR { .AddrAdded(a) } else { .AddrRemoved(a) })
             }
         } else if typ == RTM_NEWNEIGH || typ == RTM_DELNEIGH {

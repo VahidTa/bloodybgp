@@ -46,9 +46,10 @@ pub fn Hop6.octets(h: Hop6) -> Vec<u8> {
 }
 
 /// What decides whether the next hop can be reached: the link-local address and its interface, or
-/// the global address.
+/// the global address. Without its interface the link-local address says nothing, so the global one
+/// counts if there is one.
 pub fn Hop6.key(h: Hop6) -> IpKey {
-    if h.link == V6_UNSPECIFIED { return IpKey.v6(h.global) }
+    if h.link == V6_UNSPECIFIED || (h.ifindex == 0u32 && h.global != V6_UNSPECIFIED) { return IpKey.v6(h.global) }
     let k: IpKey = IpKey.v6(h.link)
     k.scope = h.ifindex
     k
@@ -90,6 +91,7 @@ pub fn v4_hop_from_text(s: str) -> (u32, Option<Box<Hop6>>) fails { std.Malforme
 /// Our own next hops on a session, and what the peer accepts.
 @derive(Copy, Eq, Show)
 pub struct OwnHops {
+    /// 0 if there is none.
     pub v4: u32 = 0u32,
     pub v6: Option<Ipv6Addr> = .None,
     /// Set on an unnumbered session.

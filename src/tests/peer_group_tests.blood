@@ -59,11 +59,12 @@ test "peer group: every setting is carried, and every one survives JSON" {
         auth_password: .Some("pw"), multihop_ttl: .Some(3u8), ttl_security: .Some(4u8), peer_group: .Some("g"), extended_next_hop: .Some(true),
         route_server_client: .Some(true), gr_notification: .Some(true), llgr_enabled: .Some(true), llgr_stale_time: .Some(8u32), llgr_families: .Some(["ipv6"]),
         bfd: .Some(true), bfd_min_tx_ms: .Some(11u32), bfd_min_rx_ms: .Some(12u32), bfd_multiplier: .Some(13u8), bfd_multihop: .Some(true),
+        site_of_origin: .Some("65000:7"), as_override: .Some(true),
     }
     assert merge_settings(all, UpdatePeerRequest {}) == all
     assert merge_settings(UpdatePeerRequest {}, all) == all
     assert merge_settings(UpdatePeerRequest { hold_time: .Some(0u16) }, all).hold_time == .Some(0u16)
-    let r: AddPeerRequest = AddPeerRequest { peer_ip: "10.0.0.2", interface: "eth0", admin_down: true }
+    let r: AddPeerRequest = AddPeerRequest { peer_ip: "10.0.0.2", interface: "eth0", vrf: "red", admin_down: true }
     overlay_peer_request(all, mut r)
     // Written out by hand, a request says the same as one that was read.
     assert r.own_settings() == all

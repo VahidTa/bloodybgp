@@ -170,6 +170,8 @@ fn e2e() needs { std.sys.Stdio } {
         }), true, mut b)
         frames.push(move b)
     }
+    // The checks for an external peer, as in the two other programs.
+    let opts: bloodybgp.WireOpts = bloodybgp.WireOpts { four_byte_as: true, external: true }
     let v: Vec<u64> = []
     let pn: u64 = 0u64
     let bad: u64 = 0u64
@@ -178,7 +180,7 @@ fn e2e() needs { std.sys.Stdio } {
         let t0: u64 = std.perf.now_ns()
         for p in 0x0A000002u32..=0x0A000003u32 {
             for f in frames {
-                match (try bloodybgp.decode_message(f.view_of(), true)) {
+                match (try bloodybgp.decode_message_with_opts(f.view_of(), opts)) {
                     .Ok((.Update(u), _)) => { let _ = t.apply_update(65001u32, p, p, false, 1u64, u) },
                     _ => bad += 1u64,
                 }
@@ -196,13 +198,13 @@ fn chain() -> bloodybgp.CompiledPolicyChain {
         default_action: .Accept,
         statements: [
             bloodybgp.CompiledStatement {
-                conditions: [.PrefixSet { v4: [bloodybgp.PrefixRule { prefix: bloodybgp.Prefix { addr: 0x0A000000u32, len: 12u8 }, min_len: 24u8, max_len: 24u8 }], v6: [], option: .Any }],
+                conditions: [.PrefixSet { set: bloodybgp.CompiledPrefixSet.new([bloodybgp.PrefixRule { prefix: bloodybgp.Prefix { addr: 0x0A000000u32, len: 12u8 }, min_len: 24u8, max_len: 24u8 }], []), option: .Any }],
                 actions: bloodybgp.PolicyActions {},
                 disposition: .Reject,
             },
             bloodybgp.CompiledStatement {
                 conditions: [
-                    .PrefixSet { v4: [bloodybgp.PrefixRule { prefix: bloodybgp.Prefix { addr: 0x0A000000u32, len: 8u8 }, min_len: 24u8, max_len: 24u8 }], v6: [], option: .Any },
+                    .PrefixSet { set: bloodybgp.CompiledPrefixSet.new([bloodybgp.PrefixRule { prefix: bloodybgp.Prefix { addr: 0x0A000000u32, len: 8u8 }, min_len: 24u8, max_len: 24u8 }], []), option: .Any },
                     .Community { values: [0xFDEA0064u32], option: .Any },
                 ],
                 actions: bloodybgp.PolicyActions {
@@ -215,6 +217,44 @@ fn chain() -> bloodybgp.CompiledPolicyChain {
     }
 }
 
+/// Routes through a filter that accepts `size` prefixes and their more specific routes up to `/24`, as
+/// for a customer at an internet exchange. Half of the routes are in the set.
+fn filter(name: str, size: u64) needs { std.sys.Stdio } {
+    let set: bloodybgp.PrefixSet = bloodybgp.PrefixSet { name: "customer", v4: [], v6: [] }
+    for i in 0u64..size {
+        set.v4.push(bloodybgp.PrefixRule { prefix: bloodybgp.Prefix { addr: 0x10000000u32 + (i * 2u64).to_u32() * 1024u32, len: 22u8 }, min_len: 22u8, max_len: 24u8 })
+    }
+    let e: bloodybgp.PolicyEngine = bloodybgp.PolicyEngine.new()
+    e.upsert_prefix_set(move set)
+    let pol: bloodybgp.RoutePolicy = bloodybgp.RoutePolicy { name: "in", statements: [bloodybgp.PolicyStatement {
+        name: "s", conditions: [.PrefixSet { name: "customer", option: .Any }], actions: bloodybgp.PolicyActions {}, disposition: .Accept,
+    }] }
+    if (try e.upsert_policy(move pol)) is .Err(_) { return }
+    let .Ok(c) = (try e.compile(bloodybgp.PolicyAssignment { default_action: .Reject, policy_names: ["in"] })) else { return }
+    let n: u64 = 20_000u64
+    let src: Vec<bloodybgp.Path> = []
+    for i in 0u64..n {
+        src.push(bloodybgp.Path {
+            prefix: bloodybgp.Prefix { addr: 0x10000000u32 + ((i * 7919u64) % (size * 2u64)).to_u32() * 1024u32, len: 24u8 },
+            peer_ip: 0x0A000002u32, peer_bgp_id: 0x0A000002u32, is_ibgp: false, origin: .Igp,
+            as_path: asns(), next_hop: 0x0A000002u32, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64,
+        })
+    }
+    let v: Vec<u64> = []
+    for k in 0u64..16u64 {
+        let ok: u64 = 0u64
+        let t0: u64 = std.perf.now_ns()
+        for i in 0u64..n {
+            let (disp, _): (bloodybgp.PolicyDisposition, Option<u32>) = c.eval_v4(mut src[i], 0x0A000002u32)
+            if disp is .Accept { ok += 1u64 }
+        }
+        let t1: u64 = std.perf.now_ns()
+        if ok != n / 2u64 { std.sys.Stdio.eprintln("WRONG $ok") }
+        if k > 0u64 { v.push(t1 - t0) }
+    }
+    report(name, n, mut v)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         wire("ipv4", "ffffffffffffffffffffffffffffffff005b02000000354001010040020e02030000fdeafa56ea630000fe4c4003040a00000280040400000032400504000000c8c00808fdea0064fdea00c8180a0100180a0101180a0102100a02")
@@ -222,6 +262,8 @@ pub fn main() -> u8 {
         rib4("ipv4 rib", .None)
         rib6()
         rib4("ipv4 policy", .Some(chain()))
+        filter("ipv4 policy, 100 prefixes", 100u64)
+        filter("ipv4 policy, 10,000 prefixes", 10_000u64)
         e2e()
         0u8
     }

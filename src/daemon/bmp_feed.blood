@@ -9,7 +9,8 @@ fn DaemonState.bmp_time(d: DaemonState, mono_ms: u64) -> u64 {
 
 fn DaemonState.bmp_meta(d: DaemonState, idx: u64) -> BmpPeerMeta {
     BmpPeerMeta {
-        peer_ip: d.peers[idx].config.peer_ip,
+        peer_ip: d.peers[idx].config.v4_address(),
+        rd: if d.vrf_of(idx) is .Some(at) { .Some(d.vrfs[at].rd.raw) } else { .None },
         peer_as: d.peers[idx].peer_as(),
         peer_bgp_id: d.peers[idx].fsm.remote_bgp_id,
         peer_ip_v6: match d.peers[idx].link {
@@ -51,6 +52,21 @@ fn stored_v6_update(p: Ipv6Path) -> UpdateMessage {
     UpdateMessage { withdrawn: [], attrs, nlri: [], mp_reach_path_ids: [p.path_id] }
 }
 
+/// A stored route of a family other than IPv4 and IPv6 unicast.
+fn stored_family_update(p: FamilyPath) -> UpdateMessage {
+    let attrs: Vec<PathAttr> = [
+        .MpReachFamily { family: p.nlri.family, next_hop: p.next_hop.clone(), nlri: [p.nlri.clone()] },
+        .Origin(p.origin), .AsPath(p.as_path.clone()),
+    ]
+    push_stored_attrs(mut attrs, p.med, p.local_pref, p.is_ibgp, p.communities, p.ext_communities, p.large_communities, p.originator_id, p.cluster_list, .None)
+    for a in p.other_attrs { attrs.push(a.clone()) }
+    UpdateMessage { withdrawn: [], attrs, nlri: [] }
+}
+
+fn DaemonState.stored_family(d: DaemonState, key: Vec<u8>, ip: u32) -> Option<FamilyPath> {
+    if d.is_rs_client(ip) { d.rs_fam.path_of_peer(key, ip) } else { d.fam_rib.path_of_peer(key, ip) }
+}
+
 fn push_stored_attrs(
     mut attrs: Vec<PathAttr>, med: Option<u32>, local_pref: u32, is_ibgp: bool, communities: Vec<u32>,
     ext: Vec<ExtCommunity>, large: Vec<LargeCommunity>, originator: Option<u32>, clusters: Vec<u32>, other: Option<Box<Vec<PathAttr>>>,
@@ -66,15 +82,26 @@ fn push_stored_attrs(
 }
 
 fn DaemonState.stored_v4(d: DaemonState, p: Prefix, ip: u32, pid: u32) -> Option<Path> {
+    if d.vrf_of_peer(ip) is .Some(at) { return d.customer_v4(at, ip, p) }
     if d.is_rs_client(ip) { d.rs_rib.stored_v4_path(p, ip, pid) } else { d.rib.stored_v4_path(p, ip, pid) }
 }
 
 fn DaemonState.stored_v6(d: DaemonState, p: Ipv6Prefix, ip: u32, pid: u32) -> Option<Ipv6Path> {
+    if d.vrf_of_peer(ip) is .Some(at) { return d.customer_v6(at, ip, p) }
     if d.is_rs_client(ip) { d.rs_rib.stored_v6_path(p, ip, pid) } else { d.rib.stored_v6_path(p, ip, pid) }
+}
+
+/// The peer has sent all its routes of a family. It has no routes in it, so both views say the same.
+fn DaemonState.bmp_note_eor(mut d: DaemonState, idx: u64, eor: UpdateMessage, now_ms: u64) {
+    for post in [false, true] { d.enqueue_bmp_for(d.bmp_monitor_frame(idx, post, eor, now_ms), .Some(post)) }
 }
 
 /// Mirror one received UPDATE, already applied to the RIB, to every station.
 fn DaemonState.bmp_note_update(mut d: DaemonState, idx: u64, received: UpdateMessage, now_ms: u64) {
+    if received.eor_family_of() != FAM_NONE {
+        d.bmp_note_eor(idx, received, now_ms)
+        return
+    }
     d.enqueue_bmp_for(d.bmp_monitor_frame(idx, false, received, now_ms), .Some(false))
     let post_wanted: bool = false
     for c in d.bmp_collectors { post_wanted = post_wanted || bmp_wants(c.policy, true) }
@@ -126,6 +153,25 @@ fn DaemonState.bmp_note_update(mut d: DaemonState, idx: u64, received: UpdateMes
     if !gone6.is_empty() {
         gone.attrs.push(.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: gone6 })
     }
+    for a in received.attrs {
+        let list: Vec<FamilyNlri> = match a {
+            .MpReachFamily { nlri, .. } => nlri.clone(),
+            .MpUnreachFamily { withdrawn, .. } => withdrawn.clone(),
+            _ => continue,
+        }
+        let lost: Vec<FamilyNlri> = []
+        for n in list {
+            if (d.peers[idx].fsm.neg_families & family_bit(n.family)) == 0u16 { continue }
+            match d.stored_family(n.table_key(), ip) {
+                .Some(path) => posts.push(stored_family_update(path)),
+                .None => lost.push(n.for_withdraw()),
+            }
+        }
+        if !lost.is_empty() {
+            let f: u8 = lost[0u64].family
+            posts.push(UpdateMessage { withdrawn: [], attrs: [.MpUnreachFamily { family: f, withdrawn: lost }], nlri: [] })
+        }
+    }
     if !gone.withdrawn.is_empty() || !gone.attrs.is_empty() {
         d.enqueue_bmp_for(d.bmp_monitor_frame(idx, true, gone, now_ms), .Some(true))
     }
@@ -160,19 +206,30 @@ pub struct BmpPeerSnapshot {
     has_v6: bool,
     v4: Vec<Path>,
     v6: Vec<Ipv6Path>,
+    /// The other families, one after the other: their routes, then `None` for the end of each.
+    rest: Vec<(u8, Option<FamilyPath>)>,
     offset_ms: u64,
     now_ms: u64,
 }
 
-/// Copy the unicast routes of peer `idx` for [[BmpPeerSnapshot.frame]], in the views `policy` asks for.
+/// Copy the routes of peer `idx` for [[BmpPeerSnapshot.frame]], in the views `policy` asks for.
 pub fn DaemonState.bmp_snapshot(d: DaemonState, idx: u64, now_ms: u64, policy: str) -> BmpPeerSnapshot {
     let ip: u32 = d.peers[idx].config.peer_ip
     let has_v4: bool = d.peers[idx].fsm.supports_ipv4
     let has_v6: bool = d.peers[idx].fsm.supports_ipv6
+    let rest: Vec<(u8, Option<FamilyPath>)> = []
+    for f in 1u8..16u8 {
+        if (d.peers[idx].fsm.neg_families & family_bit(f)) == 0u16 { continue }
+        for k in if d.is_rs_client(ip) { d.rs_fam.peer_keys(ip, family_bit(f), false) } else { d.fam_rib.peer_keys(ip, family_bit(f), false) } {
+            if d.stored_family(k, ip) is .Some(p) { rest.push((f, .Some(p.clone()))) }
+        }
+        rest.push((f, .None))
+    }
     BmpPeerSnapshot {
+        rest,
         meta: d.bmp_meta(idx),
         opts: d.bmp_opts(idx),
-        pre_policy: bmp_wants(policy, false) && d.compile_peer_import(idx) is .None,
+        pre_policy: bmp_wants(policy, false) && d.assigned_policy(idx, false) is .None,
         post_policy: bmp_wants(policy, true),
         has_v4,
         has_v6,
@@ -187,7 +244,8 @@ pub fn DaemonState.bmp_snapshot(d: DaemonState, idx: u64, now_ms: u64, policy: s
 /// then the post-policy view, each family closed by End-of-RIB (RFC 7854 §5).
 pub fn BmpPeerSnapshot.frame(s: BmpPeerSnapshot, n: u64) -> Option<Vec<u8>> {
     let v4_n: u64 = if s.has_v4 { s.v4.len() + 1u64 } else { 0u64 }
-    let view_n: u64 = v4_n + (if s.has_v6 { s.v6.len() + 1u64 } else { 0u64 })
+    let v6_n: u64 = v4_n + (if s.has_v6 { s.v6.len() + 1u64 } else { 0u64 })
+    let view_n: u64 = v6_n + s.rest.len()
     let views: u64 = (if s.pre_policy { 1u64 } else { 0u64 }) + (if s.post_policy { 1u64 } else { 0u64 })
     if n >= view_n * views {
         return .None
@@ -196,6 +254,11 @@ pub fn BmpPeerSnapshot.frame(s: BmpPeerSnapshot, n: u64) -> Option<Vec<u8>> {
     let k: u64 = n % view_n
     let (upd, at_ms): (UpdateMessage, u64) = if k < v4_n {
         if k < s.v4.len() { (stored_v4_update(s.v4[k]), s.v4[k].received_at_ms) } else { (UpdateMessage.eor_v4(), s.now_ms) }
+    } else if k >= v6_n {
+        match s.rest[k - v6_n] {
+            (_, .Some(p)) => (stored_family_update(p), p.received_at_ms),
+            (f, .None) => (UpdateMessage { withdrawn: [], attrs: [.MpUnreachFamily { family: f, withdrawn: [] }], nlri: [] }, s.now_ms),
+        }
     } else {
         let j: u64 = k - v4_n
         if j < s.v6.len() { (stored_v6_update(s.v6[j]), s.v6[j].received_at_ms) } else { (UpdateMessage.eor_v6(), s.now_ms) }

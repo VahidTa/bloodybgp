@@ -339,7 +339,7 @@ test "Adj-RIB-Out withdraws stale route when export policy rejects new best path
 }
 
 test "strict IP-based peer auth rejects unconfigured incoming TCP session claiming known AS" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe, std.tasks.PoolTasks } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?
@@ -496,7 +496,7 @@ test "non-blocking flush_conn_tx handles partial writes and WouldBlock without d
 }
 
 test "Poll reactor transfers 1,000 IPv4 routes over live loopback TCP without dropping" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe, std.tasks.PoolTasks } {
         let listener_a: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener_a)
         let listener_b: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?

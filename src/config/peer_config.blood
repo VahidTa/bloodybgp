@@ -4,17 +4,21 @@ namespace bloodybgp
 /// A checked [[PeerConfig]] from a neighbor of the HTTP API or the configuration file, or an error
 /// code and message. Policy names are not looked up here.
 pub fn peer_config_from_request(r: AddPeerRequest) -> Result<PeerConfig, (str, str)> {
+    let vrf_ip: u32 = 0u32
     let (peer_ip, peer_ip_v6): (u32, Option<Ipv6Addr>) = if !r.interface.is_empty() {
         if !r.peer_ip.is_empty() { return .Err(("invalid_interface", "a neighbor has either peer_ip or interface")) }
         (unnumbered_peer_key(r.interface), .None)
     } else if r.peer_ip.contains(":") {
         match (try parse_ipv6(r.peer_ip)) {
-            .Ok(v6) => (v6_peer_key(v6), .Some(v6)),
+            .Ok(v6) => (if r.vrf.is_empty() { v6_peer_key(v6) } else { vrf_peer_key(format_ipv6(v6), r.vrf) }, .Some(v6)),
             .Err(_) => return .Err(("invalid_ip", "invalid IPv6 peer_ip")),
         }
     } else {
         match (try parse_ipv4(r.peer_ip)) {
-            .Ok(v4) => (v4, .None),
+            .Ok(v4) => {
+                if !r.vrf.is_empty() { vrf_ip = v4 }
+                (if r.vrf.is_empty() { v4 } else { vrf_peer_key(format_ipv4(v4), r.vrf) }, .None)
+            },
             .Err(_) => return .Err(("invalid_ip", "invalid IPv4 peer_ip")),
         }
     }
@@ -29,6 +33,10 @@ pub fn peer_config_from_request(r: AddPeerRequest) -> Result<PeerConfig, (str, s
     let next_hop: NextHopMode = match (try parse_next_hop_mode(r.next_hop)) {
         .Ok(m) => m,
         .Err(_) => return .Err(("invalid_next_hop", "next_hop must be unchanged or self")),
+    }
+    let site_of_origin: Option<ExtCommunity> = match site_from_text(r.site_of_origin) {
+        .Ok(s) => s,
+        .Err(why) => return .Err(why.clone()),
     }
     let c: PeerConfig = PeerConfig {
         peer_ip,
@@ -71,6 +79,10 @@ pub fn peer_config_from_request(r: AddPeerRequest) -> Result<PeerConfig, (str, s
         bfd_min_rx_ms: r.bfd_min_rx_ms,
         bfd_multiplier: r.bfd_multiplier,
         bfd_multihop: r.bfd_multihop,
+        vrf: r.vrf.clone(),
+        vrf_ip,
+        site_of_origin,
+        as_override: r.as_override,
     }
     match peer_settings_error(c, r.auth_password) {
         .Some(why) => .Err(why.clone()),
@@ -81,7 +93,7 @@ pub fn peer_config_from_request(r: AddPeerRequest) -> Result<PeerConfig, (str, s
 /// The neighbor as an exported configuration shows it. The password is left out.
 pub fn peer_config_to_request(c: PeerConfig) -> AddPeerRequest {
     AddPeerRequest {
-        peer_ip: if c.is_unnumbered() { "" } else { c.addr_str() },
+        peer_ip: if c.is_unnumbered() { "" } else { c.ip_text() },
         remote_as: c.remote_as,
         peer_port: c.peer_port,
         hold_time: c.hold_time,
@@ -120,6 +132,9 @@ pub fn peer_config_to_request(c: PeerConfig) -> AddPeerRequest {
         bfd_min_rx_ms: c.bfd_min_rx_ms,
         bfd_multiplier: c.bfd_multiplier,
         bfd_multihop: c.bfd_multihop,
+        vrf: c.vrf.clone(),
+        site_of_origin: c.site_text(),
+        as_override: c.as_override,
     }
 }
 
@@ -150,7 +165,7 @@ pub fn overlay_peer_request(u: UpdatePeerRequest, mut r: AddPeerRequest) {
     r.multihop_ttl = u.multihop_ttl ?? r.multihop_ttl
     r.ttl_security = u.ttl_security ?? r.ttl_security
     if u.peer_group is .Some(v) { r.peer_group = v.clone() }
-    r.extended_next_hop = u.extended_next_hop ?? r.extended_next_hop
+    r.extended_next_hop = first_of(u.extended_next_hop, r.extended_next_hop)
     r.route_server_client = u.route_server_client ?? r.route_server_client
     r.gr_notification = u.gr_notification ?? r.gr_notification
     r.llgr_enabled = u.llgr_enabled ?? r.llgr_enabled
@@ -161,4 +176,19 @@ pub fn overlay_peer_request(u: UpdatePeerRequest, mut r: AddPeerRequest) {
     r.bfd_min_rx_ms = u.bfd_min_rx_ms ?? r.bfd_min_rx_ms
     r.bfd_multiplier = u.bfd_multiplier ?? r.bfd_multiplier
     r.bfd_multihop = u.bfd_multihop ?? r.bfd_multihop
+    if u.site_of_origin is .Some(v) { r.site_of_origin = v.clone() }
+    r.as_override = u.as_override ?? r.as_override
+}
+
+/// Site of Origin as the settings have it, empty for none.
+fn PeerConfig.site_text(c: PeerConfig) -> str {
+    if c.site_of_origin is .Some(s) { format_site_of_origin(s) } else { "" }
+}
+
+fn site_from_text(s: str) -> Result<Option<ExtCommunity>, (str, str)> {
+    if s.is_empty() { return .Ok(.None) }
+    match (try parse_site_of_origin(s)) {
+        .Ok(c) => .Ok(.Some(c)),
+        .Err(_) => .Err(("invalid_site_of_origin", "site_of_origin must be ASN:N or A.B.C.D:N")),
+    }
 }

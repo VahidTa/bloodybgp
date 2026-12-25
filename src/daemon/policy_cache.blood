@@ -1,11 +1,18 @@
 /// Compiled import and export policies of the neighbors, kept until something they are made of changes.
-/// To compile one copies whole prefix sets, which is far too slow for every UPDATE.
+/// To compile one takes as long as its prefix sets are large, which is far too slow for every UPDATE.
 namespace bloodybgp
 
-/// A compiled chain and what it was made of. A neighbor has two: import, then export.
-pub struct PolicyCache {
+/// "No entry yet" in [[PeerSession.policy_at]].
+const NO_POLICY: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// A compiled chain, for all neighbors with this assignment in one direction. So a large prefix set
+/// that many neighbors use is there once.
+pub struct SharedPolicy {
+    assignment: PolicyAssignment,
+    /// The revision at which `outline` was last compared, and what the chain was made of.
     revision: u64 = 0u64,
-    assignment: PolicyAssignment = PolicyAssignment {},
+    outline: Option<CompiledPolicyChain> = .None,
+    /// `None` while it is lent.
     chain: Option<CompiledPolicyChain> = .None,
 }
 
@@ -51,32 +58,85 @@ fn DaemonState.compile_peer_export(d: DaemonState, idx: u64) -> Option<CompiledP
     }
 }
 
+/// The policy of a neighbor without the contents of prefix sets: enough to compare it, or to look at
+/// its other conditions.
+fn DaemonState.outline_policy(d: DaemonState, idx: u64, export: bool) -> Option<CompiledPolicyChain> {
+    match d.assigned_policy(idx, export) {
+        .Some(a) => .Some(d.outline_or_reject(a)),
+        .None => .None,
+    }
+}
+
+fn DaemonState.outline_or_reject(d: DaemonState, a: PolicyAssignment) -> CompiledPolicyChain {
+    match (try d.policy.outline(a)) {
+        .Ok(c) => move c,
+        .Err(_) => CompiledPolicyChain { default_action: .Reject, statements: [] },
+    }
+}
+
+/// The entry of [[DaemonState.policies]] for `want`, made if there is none. Entries that no neighbor
+/// uses any more go at the same time.
+fn DaemonState.policy_entry(mut d: DaemonState, idx: u64, dir: u64, want: PolicyAssignment) -> u64 {
+    let known: u64 = d.peers[idx].policy_at[dir]
+    if known < d.policies[dir].len() && d.policies[dir][known].assignment == want { return known }
+    let at: u64 = NO_POLICY
+    for i in 0u64..d.policies[dir].len() {
+        if d.policies[dir][i].assignment == want { at = i }
+    }
+    if at == NO_POLICY {
+        d.peers[idx].policy_at[dir] = NO_POLICY
+        let used: Vec<bool> = []
+        for _ in 0u64..d.policies[dir].len() { used.push(false) }
+        for p in d.peers {
+            if p.policy_at[dir] < used.len() { used[p.policy_at[dir]] = true }
+        }
+        for i in 0u64..used.len() {
+            if used[i] { continue }
+            d.policies[dir][i] = SharedPolicy { assignment: PolicyAssignment {} }
+            at = i
+        }
+        if at == NO_POLICY {
+            at = d.policies[dir].len()
+            d.policies[dir].push(SharedPolicy { assignment: want.clone() })
+        } else {
+            d.policies[dir][at].assignment = want.clone()
+        }
+    }
+    d.peers[idx].policy_at[dir] = at
+    at
+}
+
 /// Borrow the compiled policy of a neighbor. Give it back with [[DaemonState.return_policy]]; without
 /// that the next caller compiles again.
 fn DaemonState.lend_policy(mut d: DaemonState, idx: u64, export: bool) -> Option<CompiledPolicyChain> {
     let .Some(want) = d.assigned_policy(idx, export) else { return .None }
-    let slot: u64 = if export { 1u64 } else { 0u64 }
-    let c: PolicyCache = std.mem.replace<PolicyCache>(mut d.peers[idx].policy_cache[slot], PolicyCache {})
-    let PolicyCache { revision, assignment, chain } = move c
-    let fresh: bool = revision == d.policy.revision && assignment == want
-    let out: CompiledPolicyChain = match move chain {
-        .Some(ready) if fresh => move ready,
-        _ => {
-            d.policy_compilations += 1u64
-            d.compile_or_reject(want)
-        },
+    let dir: u64 = if export { 1u64 } else { 0u64 }
+    let at: u64 = d.policy_entry(idx, dir, want)
+    if d.policies[dir][at].outline is .None || d.policies[dir][at].revision != d.policy.revision {
+        // Something was edited, but maybe nothing that this policy is made of.
+        let now: Option<CompiledPolicyChain> = .Some(d.outline_or_reject(want))
+        if d.policies[dir][at].outline != now {
+            d.policies[dir][at].outline = move now
+            d.policies[dir][at].chain = .None
+        }
+        d.policies[dir][at].revision = d.policy.revision
     }
-    d.peers[idx].policy_cache[slot] = PolicyCache { revision: d.policy.revision, assignment: want.clone() }
-    .Some(move out)
+    let ready: Option<CompiledPolicyChain> = std.mem.replace<Option<CompiledPolicyChain>>(mut d.policies[dir][at].chain, .None)
+    if ready is .Some(_) { return move ready }
+    d.policy_compilations += 1u64
+    .Some(d.compile_or_reject(want))
 }
 
+/// `chain` comes from [[DaemonState.lend_policy]] with the same arguments, and policies did not change
+/// since.
 fn DaemonState.return_policy(mut d: DaemonState, idx: u64, export: bool, move chain: Option<CompiledPolicyChain>) {
-    if chain is .Some(_) { d.peers[idx].policy_cache[if export { 1u64 } else { 0u64 }].chain = move chain }
+    let dir: u64 = if export { 1u64 } else { 0u64 }
+    let at: u64 = d.peers[idx].policy_at[dir]
+    if chain is .Some(_) && at < d.policies[dir].len() { d.policies[dir][at].chain = move chain }
 }
 
-/// Replace all policies and prefix sets. The new revision differs from every earlier one, so no cached
-/// chain survives.
+/// Replace all policies and prefix sets. What stays the same stays compiled.
 pub fn DaemonState.set_policy_engine(mut d: DaemonState, move e: PolicyEngine) {
-    e.revision = std.num.max(d.policy.revision, e.revision) + 1u64
+    e.succeed(d.policy)
     d.policy = move e
 }

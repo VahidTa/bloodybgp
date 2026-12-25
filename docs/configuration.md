@@ -7,9 +7,10 @@ You can give settings to BloodyBGP with a configuration file, environment variab
 The configuration file is a JSON file. Give its path when you start the daemon:
 
 ```sh
-./bloodybgp --config /etc/bloodybgp/config.json
+sudo ./bloodybgp --config /etc/bloodybgp/config.json
 ```
 
+- `sudo` is necessary for port 179. Refer to [Permission for port 179](installation.md#permission-for-port-179) for alternatives.
 - `./` tells the shell that the program is in the current folder. If you [installed the programs](installation.md#install-the-programs), write `bloodybgp` without `./`.
 - `/etc/bloodybgp/config.json` is an example. Use the path of your file.
 
@@ -40,7 +41,7 @@ An environment variable has priority over the configuration file.
 | `BLOODYBGP_AS` | `local_as` | `65001` | AS number of the daemon |
 | `BLOODYBGP_ROUTER_ID` | `router_id` | `1.1.1.1` | Router ID |
 | `BLOODYBGP_LISTEN` | `listen_addr` | `127.0.0.1` | Address for BGP |
-| `BLOODYBGP_PORT` | `bgp_port` | `1790` | Port for BGP |
+| `BLOODYBGP_PORT` | `bgp_port` | `179` | Port for BGP |
 | `BLOODYBGP_HTTP_LISTEN` | `http_listen_addr` | same as `listen_addr` | Address for the HTTP API |
 | `BLOODYBGP_HTTP_PORT` | `http_port` | `8080` | Port for the HTTP API |
 | `BLOODYBGP_GRPC_LISTEN` | `grpc_listen_addr` | `127.0.0.1` | Address for the gRPC API |
@@ -56,7 +57,13 @@ An environment variable has priority over the configuration file.
 | – | `gr_deferral_time` | `360` | Maximum time in seconds to hold the routes after a restart |
 | – | `gr_stale_time` | `360` | Maximum time in seconds to wait for End-of-RIB of a peer that came back |
 
+- An empty variable has the same result as no variable.
+- If the value of a variable is not correct, the daemon shows an error and does not start.
+- If a signal such as `SIGTERM` stops the daemon, it first removes its routes from the kernel. A second signal does not interrupt this.
+
 To accept connections on all IPv4 and IPv6 addresses, use the listen address `::`.
+
+> **Note:** Port 179 needs [administrator permissions](installation.md#permission-for-port-179).
 
 > **Note:** Two daemons on one computer must have different ports. This includes the gRPC port.
 
@@ -68,9 +75,10 @@ The column "New session" tells you if a change with `bldctl neighbor update` res
 |---|---|---|---|
 | `peer_ip` | – | – | IPv4 or IPv6 address of the peer |
 | `interface` | – | – | Interface of the peer, as an alternative to `peer_ip`. Refer to [Unnumbered peers](unnumbered.md) |
+| `vrf` | none | – | [VRF](vrf.md#connect-a-customer-router) of the peer. You cannot change it. Remove the peer and add it again |
 | `remote_as` | – | yes | AS number of the peer. Optional with `interface` |
 | `peer_group` | none | – | [Peer group](peer-groups.md) that gives the other settings |
-| `peer_port` | `1790` | no | BGP port of the peer. The standard port is 179 |
+| `peer_port` | `179` | no | BGP port of the peer |
 | `passive` | `true` | no | If `true`, the daemon waits for a connection from the peer |
 | `hold_time` | `90` | yes | Maximum time in seconds between two messages. Use 0 or a minimum of 3 |
 | `description` | empty | no | Text for the operator |
@@ -79,12 +87,14 @@ The column "New session" tells you if a change with `bldctl neighbor update` res
 | `route_server_client` | `false` | yes | The peer is a client of this [route server](route-server.md) |
 | `import_policies`, `export_policies` | none | no | Names of the policies |
 | `default_import_accept`, `default_export_accept` | `true` | no | The result when no policy makes a decision |
-| `max_prefixes` | `0` | no | Maximum number of prefixes from the peer. `0` is no limit |
+| `max_prefixes` | `0` | no | Maximum number of prefixes from the peer. If BloodyBGP [keeps the received routes](route-policies.md#received-routes), the rejected routes are included. `0` is no limit |
 | `max_tx_bytes` | `16777216` | no | Maximum number of bytes that wait for the peer. Refer to [Large tables](limits.md#large-tables) |
 | `families` | none | yes | More address families. Refer to [Address families](address-families.md) |
 | `flowspec_validate` | `true` | no | Compare flowspec rules with the unicast routes |
 | `prefix_sid` | `false` | no | Exchange the Prefix-SID attribute with an external peer |
 | `next_hop` | empty | no | `self` or `unchanged`, for the VPN, EVPN, and BGP-LS routes |
+| `site_of_origin` | none | yes | [Site of Origin](vrf.md#customer-with-two-connections) of a peer in a VRF |
+| `as_override` | `false` | yes | Replace the AS number of a peer in a VRF. Refer to [Sites with the same AS number](vrf.md#sites-with-the-same-as-number) |
 | `gr_enabled` | `false` | yes | Use Graceful Restart |
 | `gr_restart_time` | `120` | yes | Restart time in seconds. The maximum is 4095 |
 | `gr_notification` | `false` | yes | Graceful Restart also [after a NOTIFICATION message](graceful-restart.md#after-a-notification-message). It needs `gr_enabled` |
@@ -93,7 +103,7 @@ The column "New session" tells you if a change with `bldctl neighbor update` res
 | `llgr_stale_time` | `86400` | yes | Time in seconds for long-lived `stale` routes. The maximum is 16777215 |
 | `add_path_send`, `add_path_recv` | `false` | yes | Send or receive more than one path for a prefix (RFC 7911) |
 | `add_path_max_paths` | `4` | yes | Maximum number of paths for a prefix |
-| `extended_next_hop` | `false` | yes | Use IPv6 next hops for IPv4 routes. Always on with `interface`. Refer to [Unnumbered peers](unnumbered.md#ipv4-routes-with-an-ipv6-next-hop) |
+| `extended_next_hop` | `true` for an IPv6 address, `false` for an IPv4 address | yes | Use IPv6 next hops for IPv4 routes. Always on with `interface`. Refer to [Unnumbered peers](unnumbered.md#ipv4-routes-with-an-ipv6-next-hop) |
 | `auth_password` | none | yes | Refer to [TCP MD5 passwords](tcp-md5.md) |
 | `multihop_ttl`, `ttl_security` | `0` | yes | Refer to [Multihop and TTL security](multihop-ttl.md) |
 | `bfd` | `false` | no | Find path failures fast. Refer to [BFD](bfd.md) |

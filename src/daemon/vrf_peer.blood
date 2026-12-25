@@ -1,0 +1,379 @@
+/// Customer routers (CEs) as neighbors in a VRF (RFC 4364 §7, §8). The session is an ordinary external
+/// one with IPv4 and IPv6 unicast. Its routes are kept as VPN routes of the VRF, so everything that
+/// applies to those does too; `src/table/customer_route.blood` has the conversion.
+namespace bloodybgp
+
+/// The IPv4 address of a neighbor. In a VRF, `peer_ip` is only an internal key, because another VRF can
+/// have a neighbor with the same address.
+pub fn PeerConfig.v4_address(c: PeerConfig) -> u32 {
+    if c.vrf.is_empty() { c.peer_ip } else { c.vrf_ip }
+}
+
+/// Unicast routes of this neighbor are in the global table.
+fn PeerConfig.in_global_table(c: PeerConfig) -> bool {
+    !c.route_server_client && c.vrf.is_empty()
+}
+
+/// Preferred internal key of a neighbor in a VRF.
+pub fn vrf_peer_key(address: str, vrf: str) -> u32 {
+    v6_peer_key(unnumbered_key_seed("$address@$vrf"))
+}
+
+/// Why these settings do not fit a neighbor in a VRF, if they do not.
+fn vrf_peer_error(c: PeerConfig, local_as: u32, vrfs: Vec<Vrf>) -> Option<(str, str)> {
+    if c.vrf.is_empty() {
+        return if c.site_of_origin is .Some(_) || c.as_override {
+            .Some(("needs_vrf", "site_of_origin and as_override are only for a neighbor in a VRF"))
+        } else {
+            .None
+        }
+    }
+    let known: bool = false
+    for v in vrfs { known = known || v.name == c.vrf }
+    if !known { return .Some(("unknown_vrf", "VRF not found: ${c.vrf}")) }
+    let why: str = if c.remote_as == local_as || c.rr_client {
+        // The attributes of an internal session would have to be tunnelled (RFC 6368).
+        "it must be in another AS"
+    } else if c.is_unnumbered() {
+        "it needs an address, not an interface"
+    } else if c.route_server_client {
+        "it cannot be a route server client"
+    } else if c.families != 0u16 {
+        "it can only have IPv4 and IPv6 unicast"
+    } else if c.add_path_send || c.add_path_recv {
+        "ADD-PATH is not supported"
+    } else if c.bfd {
+        "BFD is not supported"
+    } else {
+        return .None
+    }
+    .Some(("invalid_vrf_neighbor", "a neighbor in a VRF: $why"))
+}
+
+/// Settings that depend on our AS number or on the VRFs: error code and message.
+fn DaemonState.neighbor_error(d: DaemonState, c: PeerConfig) -> Option<(str, str)> {
+    if route_server_error(c, d.local.local_as) is .Some(why) { return .Some(why.clone()) }
+    vrf_peer_error(c, d.local.local_as, d.vrfs)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lookup
+// ---------------------------------------------------------------------------------------------
+
+/// Number of the VRF that a neighbor belongs to.
+fn DaemonState.vrf_of(d: DaemonState, idx: u64) -> Option<u64> {
+    if d.peers[idx].config.vrf.is_empty() { .None } else { d.vrf_index(d.peers[idx].config.vrf) }
+}
+
+fn DaemonState.vrf_of_peer(d: DaemonState, peer_ip: u32) -> Option<u64> {
+    match d.find_peer_index(peer_ip) {
+        .Some(i) => d.vrf_of(i),
+        .None => .None,
+    }
+}
+
+/// Linux table in which the address of a neighbor means something; 0 for the main one, which a VRF
+/// without a table uses too.
+fn DaemonState.address_table(d: DaemonState, idx: u64) -> u32 {
+    if d.vrf_of(idx) is .Some(at) { d.vrfs[at].id } else { 0u32 }
+}
+
+/// The neighbor with this address in a routing table.
+fn DaemonState.find_peer_in(d: DaemonState, table: u32, addr: RemotePeerAddr) -> Option<u64> {
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].has_address(addr) && d.address_table(i) == table { return .Some(i) }
+    }
+    .None
+}
+
+fn PeerSession.has_address(p: PeerSession, addr: RemotePeerAddr) -> bool {
+    match addr {
+        .V4(ip4) => p.config.peer_ip_v6 is .None && !p.config.is_unnumbered() && p.config.v4_address() == ip4,
+        .V6(ip6) => p.config.peer_ip_v6 == .Some(ip6),
+        // The interface has to match too: two links can have the same address on them.
+        .V6Link { ip, ifindex } => if p.config.is_unnumbered() {
+            p.link is .Some(l) && l.addr == ip && l.ifindex == ifindex
+        } else {
+            p.config.peer_ip_v6 == .Some(ip)
+        },
+    }
+}
+
+fn PeerConfig.remote_addr(c: PeerConfig) -> RemotePeerAddr {
+    if c.peer_ip_v6 is .Some(v6) { .V6(v6) } else { .V4(c.v4_address()) }
+}
+
+/// The neighbor with exactly this name: an address, `address@vrf`, or an interface.
+pub fn DaemonState.find_peer_named(d: DaemonState, name: str) -> Option<u64> {
+    let parts: Vec<str> = name.split("@")
+    let addr: RemotePeerAddr = if parts[0u64].contains("%") {
+        return d.find_unnumbered(name)
+    } else if parts[0u64].contains(":") {
+        let .Ok(v6) = (try parse_ipv6(parts[0u64])) else { return .None }
+        .V6(v6)
+    } else {
+        let .Ok(v4) = (try parse_ipv4(parts[0u64])) else { return d.find_unnumbered(name) }
+        .V4(v4)
+    }
+    let vrf: str = if parts.len() == 1u64 { "" } else { name[parts[0u64].len() + 1u64..name.len()].clone() }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].config.vrf == vrf && d.peers[i].has_address(addr) { return .Some(i) }
+    }
+    .None
+}
+
+/// [[DaemonState.find_peer_named]]; without a VRF in the name, also the only neighbor with the address in
+/// any VRF.
+pub fn DaemonState.find_peer_index_str(d: DaemonState, name: str) -> Option<u64> {
+    if d.find_peer_named(name) is .Some(i) { return .Some(i) }
+    if name.contains("@") { return .None }
+    let found: Option<u64> = .None
+    for i in 0u64..d.peers.len() {
+        if !d.peers[i].config.vrf.is_empty() && d.find_peer_named("$name@${d.peers[i].config.vrf}") == .Some(i) {
+            if found is .Some(_) { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// A neighbor that uses this VRF.
+pub fn DaemonState.vrf_user(d: DaemonState, name: str) -> Option<str> {
+    for p in d.peers { if p.config.vrf == name { return .Some(p.config.addr_str()) } }
+    .None
+}
+
+/// Delete a VRF on request. One with neighbors stays: error code and message.
+pub fn DaemonState.delete_unused_vrf(mut d: DaemonState, name: str) -> Result<bool, (str, str)> {
+    if d.vrf_user(name) is .Some(who) && !name.is_empty() {
+        return .Err(("vrf_in_use", "VRF $name is in use by neighbor $who"))
+    }
+    .Ok(d.delete_vrf(name))
+}
+
+/// The bits of `mask` in the VPN tables: Graceful Restart of a neighbor in a VRF is about its unicast
+/// families, but the routes are VPN routes.
+fn DaemonState.table_bits(d: DaemonState, idx: u64, mask: u16) -> u16 {
+    if d.peers[idx].config.vrf.is_empty() { return mask }
+    (mask & (ALL_FAMILIES ^ GR_UNICAST))
+        | (if (mask & GR_V4_UNICAST) != 0u16 { family_bit(FAM_VPNV4) } else { 0u16 })
+        | (if (mask & GR_V6_UNICAST) != 0u16 { family_bit(FAM_VPNV6) } else { 0u16 })
+}
+
+/// The same, but nothing for a neighbor outside of VRFs.
+fn DaemonState.customer_bits(d: DaemonState, idx: u64, mask: u16) -> u16 {
+    if d.peers[idx].config.vrf.is_empty() { 0u16 } else { d.table_bits(idx, mask & GR_UNICAST) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// From the customer
+// ---------------------------------------------------------------------------------------------
+
+/// Import the unicast routes of an UPDATE from a customer router.
+fn DaemonState.process_customer_update(mut d: DaemonState, idx: u64, upd: UpdateMessage, import_policy: Option<CompiledPolicyChain>, now_ms: u64) {
+    let .Some(at) = d.vrf_of(idx) else { return }
+    let site: CustomerSite = CustomerSite { vrf: d.vrfs[at].clone(), site_of_origin: d.peers[idx].config.site_of_origin }
+    let ctx: FamilyPeerCtx = FamilyPeerCtx {
+        local_as: d.local.local_as,
+        local_router_id: d.local.router_id,
+        cluster_id: d.local.router_id,
+        peer_ip: d.peers[idx].config.peer_ip,
+        peer_bgp_id: d.peers[idx].fsm.remote_bgp_id,
+        is_ibgp: false,
+        from_rr_client: false,
+        now_ms,
+        accept_prefix_sid: d.peers[idx].config.prefix_sid,
+        llgr: d.peers[idx].fsm.adv_llgr_time is .Some(_),
+    }
+    for u in site.vrf.customer_update(upd) {
+        if d.fib.active { d.fib_learn_update(u, site.vrf.id) }
+        d.broadcast_family_keys(d.fam_rib.apply_update_of(ctx, u, import_policy, .Some(site.clone())))
+    }
+}
+
+fn DaemonState.customer_route(d: DaemonState, peer_ip: u32, n: FamilyNlri) -> Option<FamilyPath> {
+    d.fam_rib.path_of_peer(n.table_key(), peer_ip)
+}
+
+fn DaemonState.customer_v4(d: DaemonState, at: u64, peer_ip: u32, p: Prefix) -> Option<Path> {
+    match d.customer_route(peer_ip, d.vrfs[at].nlri_of_v4(p)) {
+        .Some(r) => .Some(r.to_unicast_v4()),
+        .None => .None,
+    }
+}
+
+fn DaemonState.customer_v6(d: DaemonState, at: u64, peer_ip: u32, p: Ipv6Prefix) -> Option<Ipv6Path> {
+    match d.customer_route(peer_ip, d.vrfs[at].nlri_of_v6(p)) {
+        .Some(r) => .Some(r.to_unicast_v6()),
+        .None => .None,
+    }
+}
+
+/// Adj-RIB-In of a customer router: accepted routes, by prefix.
+fn DaemonState.customer_adj_in_v4(d: DaemonState, peer_ip: u32) -> Vec<Path> {
+    let out: Vec<Path> = []
+    for k in d.fam_rib.peer_keys(peer_ip, family_bit(FAM_VPNV4), false) {
+        if d.fam_rib.path_of_peer(k, peer_ip) is .Some(r) { out.push(r.to_unicast_v4()) }
+    }
+    out.sort_by { a, b => cmp_u64(a.prefix.to_key(), b.prefix.to_key()) }
+    out
+}
+
+fn DaemonState.customer_adj_in_v6(d: DaemonState, peer_ip: u32) -> Vec<Ipv6Path> {
+    let keys: Vec<Vec<u8>> = d.fam_rib.peer_keys(peer_ip, family_bit(FAM_VPNV6), false)
+    keys.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+    let out: Vec<Ipv6Path> = []
+    for k in keys { if d.fam_rib.path_of_peer(k, peer_ip) is .Some(r) { out.push(r.to_unicast_v6()) } }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// To the customer
+// ---------------------------------------------------------------------------------------------
+
+fn DaemonState.customer_peer(d: DaemonState, idx: u64) -> CustomerPeer {
+    let c: PeerConfig = d.peers[idx].config
+    CustomerPeer { local_as: d.local.local_as, remote_as: c.remote_as, site_of_origin: c.site_of_origin, as_override: c.as_override }
+}
+
+/// The route that the VRF of a neighbor uses for a prefix, if the neighbor may have it.
+fn DaemonState.route_for_customer(d: DaemonState, idx: u64, customer: Vec<u8>) -> Option<FamilyPath> {
+    let .Some(at) = d.vrf_of(idx) else { return .None }
+    let .Some(p) = d.vrf_chosen_path(at, customer) else { return .None }
+    if p.least_preferred && !d.takes_llgr_stale(idx) { return .None }
+    d.customer_peer(idx).sendable(p)
+}
+
+fn customer_key_v4(p: Prefix) -> Vec<u8> {
+    vpn_customer_key_of(false, IpKey.v4(p.addr).octets(), p.len) ?? []
+}
+
+fn customer_key_v6(p: Ipv6Prefix) -> Vec<u8> {
+    vpn_customer_key_of(true, p.addr.to_bytes(), p.len) ?? []
+}
+
+/// IPv4 or IPv6 prefixes that a VRF has a route for.
+fn DaemonState.vrf_prefixes_v4(d: DaemonState, at: u64) -> Vec<Prefix> {
+    let out: Vec<Prefix> = []
+    for k in d.vrf_customer_keys(at) { if k[0u64] == FAM_VPNV4 { out.push(octets_to_v4_prefix(k.view_of()[2u64..k.len()], k[1u64])) } }
+    out
+}
+
+fn DaemonState.vrf_prefixes_v6(d: DaemonState, at: u64) -> Vec<Ipv6Prefix> {
+    let out: Vec<Ipv6Prefix> = []
+    for k in d.vrf_customer_keys(at) { if k[0u64] == FAM_VPNV6 { out.push(octets_to_v6_prefix(k.view_of()[2u64..k.len()], k[1u64])) } }
+    out
+}
+
+/// Everything that a customer router has to get or lose in a full update.
+fn DaemonState.customer_table_v4(d: DaemonState, idx: u64) -> Vec<Prefix> {
+    let .Some(at) = d.vrf_of(idx) else { return [] }
+    let all: Vec<Prefix> = d.vrf_prefixes_v4(at)
+    for k in d.peers[idx].adj_rib_out_v4.keys_view() {
+        let p: Prefix = key_to_v4_prefix(k)
+        if !d.vrf_tables.routes[at].best.contains(customer_key_v4(p)) { all.push(p) }
+    }
+    all
+}
+
+fn DaemonState.customer_table_v6(d: DaemonState, idx: u64) -> Vec<Ipv6Prefix> {
+    let .Some(at) = d.vrf_of(idx) else { return [] }
+    let all: Vec<Ipv6Prefix> = d.vrf_prefixes_v6(at)
+    for p in d.peers[idx].adj_rib_out_v6.keys_view() {
+        if !d.vrf_tables.routes[at].best.contains(customer_key_v6(p)) { all.push(p) }
+    }
+    all
+}
+
+/// Bring one prefix of a customer router's Adj-RIB-Out in line with the VRF.
+fn DaemonState.sync_customer_v4(mut d: DaemonState, idx: u64, prefix: Prefix, chain: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
+    let built: Option<UpdateMessage> = .None
+    if d.route_for_customer(idx, customer_key_v4(prefix)) is .Some(p) {
+        built = build_update_from(d.local.local_as, d.session_hops(idx), d.local.router_id, d.peers[idx].config.peer_ip, false, false, p.to_unicast_v4(), chain)
+        if built is .Some(big) && !unicast_update_fits(big, d.peers[idx].fsm.encode_opts()) {
+            d.note_oversize(idx, prefix.to_cidr())
+            built = .None
+        }
+    }
+    if built is .Some(upd) {
+        out.push(.Update(upd.clone()))
+        d.peers[idx].adj_rib_out_v4.insert(prefix.to_key(), [0u32])
+    } else if d.peers[idx].adj_rib_out_v4.remove(prefix.to_key()) is .Some(_) {
+        out.push(.Update(UpdateMessage { withdrawn: [prefix], attrs: [], nlri: [] }))
+    }
+}
+
+fn DaemonState.sync_customer_v6(mut d: DaemonState, idx: u64, prefix: Ipv6Prefix, chain: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
+    let built: Option<UpdateMessage> = .None
+    if d.route_for_customer(idx, customer_key_v6(prefix)) is .Some(p) {
+        built = build_v6_update_from(d.local.local_as, d.session_hops(idx), d.local.router_id, d.peers[idx].config.peer_ip, false, false, p.to_unicast_v6(), chain)
+        if built is .Some(big) && !unicast_update_fits(big, d.peers[idx].fsm.encode_opts()) {
+            d.note_oversize(idx, prefix.to_cidr())
+            built = .None
+        }
+    }
+    if built is .Some(upd) {
+        out.push(.Update(upd.clone()))
+        d.peers[idx].adj_rib_out_v6.insert(prefix, [0u32])
+    } else if d.peers[idx].adj_rib_out_v6.remove(prefix) is .Some(_) {
+        out.push(.Update(UpdateMessage { withdrawn: [], attrs: [.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: [prefix] }], nlri: [] }))
+    }
+}
+
+/// Tell the customer routers about the prefixes whose route in a VRF changed.
+fn DaemonState.send_vrf_changes(mut d: DaemonState) {
+    if d.vrf_tables.changed.is_empty() { return }
+    let changed: Vec<(u32, Vec<u8>)> = std.mem.take(mut d.vrf_tables.changed)
+    for i in 0u64..d.peers.len() {
+        let .Some(at) = d.vrf_of(i) else { continue }
+        if !(d.peers[i].fsm.state is .Established) { continue }
+        let v4: Vec<Prefix> = []
+        let v6: Vec<Ipv6Prefix> = []
+        for (label, k) in changed {
+            if label != d.vrfs[at].label { continue }
+            if k[0u64] == FAM_VPNV4 { v4.push(octets_to_v4_prefix(k.view_of()[2u64..k.len()], k[1u64])) } else { v6.push(octets_to_v6_prefix(k.view_of()[2u64..k.len()], k[1u64])) }
+        }
+        d.send_v4(i, v4, 0u32)
+        d.send_v6(i, v6, 0u32)
+    }
+}
+
+/// Routes for a customer router. With a session up, leave out what was not sent.
+fn DaemonState.customer_adj_out(d: DaemonState, idx: u64, export_policy: Option<CompiledPolicyChain>, want_v4: bool, want_v6: bool) -> (Vec<Path>, Vec<Ipv6Path>) {
+    let (v4, v6): (Vec<Path>, Vec<Ipv6Path>) = ([], [])
+    let .Some(at) = d.vrf_of(idx) else { return (v4, v6) }
+    let live: bool = d.peers[idx].fsm.state is .Established
+    let ip: u32 = d.peers[idx].config.peer_ip
+    if want_v4 {
+        for p in d.vrf_prefixes_v4(at) {
+            if live && !d.peers[idx].adj_rib_out_v4.contains(p.to_key()) { continue }
+            if d.route_for_customer(idx, customer_key_v4(p)) is .Some(r)
+                && export_v4_path(d.local.local_as, d.session_hops(idx), ip, false, false, r.to_unicast_v4(), export_policy) is .Some(w)
+            {
+                v4.push(w.clone())
+            }
+        }
+    }
+    if want_v6 {
+        for p in d.vrf_prefixes_v6(at) {
+            if live && !d.peers[idx].adj_rib_out_v6.contains(p) { continue }
+            if d.route_for_customer(idx, customer_key_v6(p)) is .Some(r)
+                && export_v6_path(d.local.local_as, d.session_hops(idx), ip, false, false, r.to_unicast_v6(), export_policy) is .Some(w)
+            {
+                v6.push(w.clone())
+            }
+        }
+    }
+    (v4, v6)
+}
+
+/// Linux table of a VRF, or 0.
+fn table_of_vrf(vrfs: Vec<Vrf>, name: str) -> u32 {
+    for v in vrfs { if v.name == name { return v.id } }
+    0u32
+}
+
+/// The routes of the neighbor are in another table, or have other attributes, with the settings `n`.
+fn PeerConfig.stores_routes_unlike(c: PeerConfig, n: PeerConfig) -> bool {
+    c.route_server_client != n.route_server_client || c.site_of_origin != n.site_of_origin || c.as_override != n.as_override
+}

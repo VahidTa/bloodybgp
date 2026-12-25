@@ -14,6 +14,8 @@ const GRPC_STREAM_HIGH_WATER: u64 = 262_144u64
 const GRPC_CONN_HIGH_WATER: u64 = 1_048_576u64
 /// Partly received request bytes, over all connections.
 const GRPC_MAX_INBOUND: u64 = 33_554_432u64
+/// The part of it that one connection can use.
+const GRPC_MAX_INBOUND_CONN: u64 = 8_388_608u64
 /// Table listings and watch streams running at the same time, over all connections.
 const GRPC_MAX_LISTINGS: u64 = 8u64
 const GRPC_MAX_WATCHERS: u64 = 64u64
@@ -225,17 +227,29 @@ fn grpc_check_room(rpc: GrpcRpc, usage: GrpcUsage) fails { grpc.Status } {
     }
 }
 
+/// Request data of this connection that waits for the rest of its message.
+fn GrpcSession.held(s: GrpcSession) -> u64 {
+    let n: u64 = 0u64
+    for c in s.calls { n += c.held }
+    n
+}
+
 /// Handle request bytes of one call. A failure ends the call with that status.
 fn GrpcSession.on_data(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut usage: GrpcUsage, i: u64, bytes: Vec<u8>, end_stream: bool, now_ms: u64, wall_s: i64) needs { std.sys.Random } fails { grpc.Status } {
-    s.calls[i].last_rx_ms = now_ms
+    // An empty frame is no progress, or a client could keep a half message here forever.
+    if !bytes.is_empty() || end_stream { s.calls[i].last_rx_ms = now_ms }
     let streaming: bool = s.calls[i].rpc is .AddPathStream
     if usage.inbound + bytes.len() > GRPC_MAX_INBOUND {
         fail grpc.Status.resource_exhausted("the server is receiving too much request data; try again later")
+    }
+    if s.held() + bytes.len() > GRPC_MAX_INBOUND_CONN {
+        fail grpc.Status.resource_exhausted("too much unfinished request data on this connection")
     }
     usage.inbound += bytes.len()
     s.calls[i].held += bytes.len()
     let msgs: Vec<Vec<u8>> = []
     s.calls[i].deframer.feed(bytes.view_of(), mut msgs)?
+    let complete: bool = !msgs.is_empty()
     for m in move msgs {
         if streaming {
             grpc_add_path_stream(store, m.view_of(), now_ms)?
@@ -246,9 +260,11 @@ fn GrpcSession.on_data(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex
             s.calls[i].request = .Some(m)
         }
     }
-    if streaming && !s.calls[i].deframer.is_pending() {
-        usage.inbound -= s.calls[i].held
-        s.calls[i].held = 0u64
+    if streaming && (complete || !s.calls[i].deframer.is_pending()) {
+        // The start of another message can be left over. It came with this frame.
+        let left: u64 = if s.calls[i].deframer.is_pending() { std.num.min(bytes.len(), s.calls[i].held) } else { 0u64 }
+        usage.inbound -= s.calls[i].held - left
+        s.calls[i].held = left
     }
     if !end_stream {
         return
@@ -385,7 +401,7 @@ fn GrpcSession.step(mut s: GrpcSession, store: std.sync.Shared<std.sync.Mutex<Da
         },
         .Watch(cur) => {
             let w: GrpcWatch = move cur
-            if w.queue.is_empty() && w.has_init() { w.pump_init(store, now_ms, wall_s) }
+            if w.waiting() < GRPC_WATCH_INIT_ROOM && w.has_init() { w.pump_init(store, now_ms, wall_s) }
             let n: u64 = 0u64
             while n < 64u64 {
                 let .Some(m) = w.pop() else { break }

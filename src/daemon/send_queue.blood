@@ -31,16 +31,22 @@ pub fn SendQueue.is_empty(q: SendQueue) -> bool {
 }
 
 fn DaemonState.may_send_v4(d: DaemonState, idx: u64) -> bool {
-    d.peers[idx].fsm.state is .Established && d.peers[idx].fsm.supports_ipv4 && (d.gr_deferred & GR_V4_UNICAST) == 0u16
+    d.peers[idx].fsm.state is .Established && d.peers[idx].fsm.supports_ipv4 && (d.gr_deferred & d.table_bits(idx, GR_V4_UNICAST)) == 0u16
 }
 
 fn DaemonState.may_send_v6(d: DaemonState, idx: u64) -> bool {
-    d.peers[idx].fsm.state is .Established && d.peers[idx].fsm.supports_ipv6 && (d.gr_deferred & GR_V6_UNICAST) == 0u16
+    d.peers[idx].fsm.state is .Established && d.peers[idx].fsm.supports_ipv6 && (d.gr_deferred & d.table_bits(idx, GR_V6_UNICAST)) == 0u16
 }
 
 /// Queue all prefixes of the neighbor's table, and those it has from us that are gone from there. That
 /// covers everything that waited before.
 fn DaemonState.queue_all_v4(mut d: DaemonState, idx: u64) {
+    if !d.peers[idx].config.vrf.is_empty() {
+        d.peers[idx].queue.v4 = d.customer_table_v4(idx)
+        d.peers[idx].queue.v4_at = 0u64
+        d.peers[idx].queue.v4_from = 0u32
+        return
+    }
     let rs: bool = d.peers[idx].config.route_server_client
     let all: Vec<Prefix> = if rs { d.rs_rib.v4.prefixes_by_attrs() } else { d.rib.v4.prefixes_by_attrs() }
     for k in d.peers[idx].adj_rib_out_v4.keys_view() {
@@ -53,6 +59,12 @@ fn DaemonState.queue_all_v4(mut d: DaemonState, idx: u64) {
 }
 
 fn DaemonState.queue_all_v6(mut d: DaemonState, idx: u64) {
+    if !d.peers[idx].config.vrf.is_empty() {
+        d.peers[idx].queue.v6 = d.customer_table_v6(idx)
+        d.peers[idx].queue.v6_at = 0u64
+        d.peers[idx].queue.v6_from = 0u32
+        return
+    }
     let rs: bool = d.peers[idx].config.route_server_client
     let all: Vec<Ipv6Prefix> = if rs { d.rs_rib.v6.prefixes_by_attrs() } else { d.rib.v6.prefixes_by_attrs() }
     for p in d.peers[idx].adj_rib_out_v6.keys_view() {
@@ -74,7 +86,7 @@ fn DaemonState.send_v4(mut d: DaemonState, idx: u64, prefixes: Vec<Prefix>, from
     if prefixes.len() > SEND_CHUNK {
         d.peers[idx].queue.v4_from = if d.peers[idx].queue.v4.is_empty() || d.peers[idx].queue.v4_from == from { from } else { 0u32 }
         d.peers[idx].queue.v4.append_copy(prefixes)
-        if queue_too_long(d.peers[idx].queue.v4.len(), d.rib.prefix_count() + d.rs_rib.prefix_count(), d.peers[idx].adj_rib_out_v4.len()) { d.queue_all_v4(idx) }
+        if queue_too_long(d.peers[idx].queue.v4.len(), d.rib.prefix_count() + d.rs_rib.prefix_count() + d.fam_rib.entries.len(), d.peers[idx].adj_rib_out_v4.len()) { d.queue_all_v4(idx) }
         return
     }
     let chain: Option<CompiledPolicyChain> = d.lend_policy(idx, true)
@@ -90,7 +102,7 @@ fn DaemonState.send_v6(mut d: DaemonState, idx: u64, prefixes: Vec<Ipv6Prefix>, 
     if prefixes.len() > SEND_CHUNK {
         d.peers[idx].queue.v6_from = if d.peers[idx].queue.v6.is_empty() || d.peers[idx].queue.v6_from == from { from } else { 0u32 }
         d.peers[idx].queue.v6.append_copy(prefixes)
-        if queue_too_long(d.peers[idx].queue.v6.len(), d.rib.v6_prefix_count() + d.rs_rib.v6_prefix_count(), d.peers[idx].adj_rib_out_v6.len()) { d.queue_all_v6(idx) }
+        if queue_too_long(d.peers[idx].queue.v6.len(), d.rib.v6_prefix_count() + d.rs_rib.v6_prefix_count() + d.fam_rib.entries.len(), d.peers[idx].adj_rib_out_v6.len()) { d.queue_all_v6(idx) }
         return
     }
     let chain: Option<CompiledPolicyChain> = d.lend_policy(idx, true)
@@ -104,6 +116,8 @@ fn DaemonState.send_v6(mut d: DaemonState, idx: u64, prefixes: Vec<Ipv6Prefix>, 
 fn DaemonState.sync_v4(mut d: DaemonState, idx: u64, prefix: Prefix, from: u32, chain: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
     if d.peers[idx].config.route_server_client {
         d.rs_sync_v4(idx, prefix, from, chain, mut out)
+    } else if !d.peers[idx].config.vrf.is_empty() {
+        d.sync_customer_v4(idx, prefix, chain, mut out)
     } else {
         d.sync_v4_prefix_to_peer(idx, prefix, chain, mut out)
     }
@@ -112,6 +126,8 @@ fn DaemonState.sync_v4(mut d: DaemonState, idx: u64, prefix: Prefix, from: u32, 
 fn DaemonState.sync_v6(mut d: DaemonState, idx: u64, prefix: Ipv6Prefix, from: u32, chain: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
     if d.peers[idx].config.route_server_client {
         d.rs_sync_v6(idx, prefix, from, chain, mut out)
+    } else if !d.peers[idx].config.vrf.is_empty() {
+        d.sync_customer_v6(idx, prefix, chain, mut out)
     } else {
         d.sync_v6_prefix_to_peer(idx, prefix, chain, mut out)
     }

@@ -7,7 +7,7 @@ pub struct GlobalConfigDto {
     pub local_as: u32 = 65001u32,
     pub router_id: str = "1.1.1.1",
     pub listen_addr: str = "127.0.0.1",
-    pub bgp_port: u16 = 1790u16,
+    pub bgp_port: u16 = BGP_DEFAULT_PORT,
     pub http_port: u16 = 8080u16,
     /// Address of the HTTP API; empty means the same as `listen_addr`.
     pub http_listen_addr: str = "",
@@ -212,6 +212,11 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         next_dynamic.prefixes.push(p)
     }
 
+    let next_vrfs: Vec<Vrf> = match parse_vrf_section(cfg.vrfs) {
+        .Ok(l) => l.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+
     let parsed_peers: Vec<(PeerConfig, bool, UpdatePeerRequest, bool)> = Vec.with_capacity<(PeerConfig, bool, UpdatePeerRequest, bool)>(cfg.peers.len())
     let seen_peers: Vec<str> = []
     for pr in cfg.peers {
@@ -222,6 +227,15 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         }
         let addr: str = pcfg.addr_str()
         if route_server_error(pcfg, d.local.local_as) is .Some((_, why)) { return .Err("peer $addr: $why") }
+        if vrf_peer_error(pcfg, d.local.local_as, next_vrfs) is .Some((_, why)) { return .Err("peer $addr: $why") }
+        // A VRF without its own routing table shares the addresses of the main one.
+        for (prev, _, _, _) in parsed_peers {
+            if prev.vrf != pcfg.vrf && !pcfg.is_unnumbered() && !prev.is_unnumbered() && prev.remote_addr() == pcfg.remote_addr()
+                && table_of_vrf(next_vrfs, prev.vrf) == table_of_vrf(next_vrfs, pcfg.vrf)
+            {
+                return .Err("peer $addr: ${prev.addr_str()} has the same address; to use it twice, each VRF needs an id, its Linux routing table")
+            }
+        }
         for pname in pcfg.import_policies {
             if !next_engine.has_policy(pname) {
                 return .Err("peer $addr references unknown import policy: $pname")
@@ -234,7 +248,7 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         }
         if pr.auth_password_set && pr.auth_password.is_empty() {
             // An exported config does not carry the password: keep the one in use, or refuse.
-            let kept: str = match d.find_peer_index_str(addr) {
+            let kept: str = match d.find_peer_named(addr) {
                 .Some(i) => d.peers[i].own.auth_password ?? "",
                 .None => "",
             }
@@ -257,13 +271,18 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         if !p.dynamic || seen_peers.contains(addr) { continue }
         let at: RemotePeerAddr = if p.config.peer_ip_v6 is .Some(v6) { .V6(v6) } else { .V4(p.config.peer_ip) }
         let .Some(rule) = longest_prefix(next_dynamic.prefixes, at) else { continue }
-        if rule.peer_group != p.config.peer_group { continue }
-        match member_config(next_groups, peer_config_to_request(p.config), p.own, true) {
-            .Ok(c) => {
+        let own: UpdatePeerRequest = p.own.clone()
+        if rule.peer_group != p.config.peer_group {
+            // A neighbor that the operator disabled stays disabled in its new group.
+            if !p.config.admin_down { continue }
+            own.peer_group = .Some(rule.peer_group.clone())
+        }
+        match member_config(next_groups, peer_config_to_request(p.config), own, true) {
+            .Ok(c) if route_server_error(c, d.local.local_as) is .None && vrf_peer_error(c, d.local.local_as, next_vrfs) is .None => {
                 seen_peers.push(addr)
-                parsed_peers.push((c.clone(), p.config.admin_down, p.own.clone(), true))
+                parsed_peers.push((c.clone(), p.config.admin_down, own, true))
             },
-            .Err(_) => continue,
+            _ => continue,
         }
     }
 
@@ -312,11 +331,6 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     }
     if kernel_settings_error(cfg.kernel) is .Some(why) { return .Err(why) }
 
-    let next_vrfs: Vec<Vrf> = match parse_vrf_section(cfg.vrfs) {
-        .Ok(l) => l.clone(),
-        .Err(m) => return .Err(m.clone()),
-    }
-
     // Phase 2: Reconcile live state (all validation succeeded).
     let ps_count: u64 = next_engine.prefix_sets.len()
     let pol_count: u64 = next_engine.policies.len()
@@ -361,16 +375,20 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         }
     }
 
+    // New neighbors may be in new VRFs, and those of a VRF that goes are gone already.
+    d.reconcile_vrfs(next_vrfs)
+
     // Add new peers and update existing peers in place (preserving Established sessions).
     let peers_added: u64 = 0u64
     let peers_updated: u64 = 0u64
     for (pcfg, want_admin_down, own, dynamic) in parsed_peers {
-        match d.find_peer_index_str(pcfg.addr_str()) {
+        match d.find_peer_named(pcfg.addr_str()) {
             .Some(idx) => {
                 let pip: u32 = d.peers[idx].config.peer_ip
                 d.set_peer_remote_as(pip, pcfg.remote_as, now_ms)
                 d.set_peer_auth(pip, pcfg.auth, now_ms)
                 d.set_peer_ttl(pip, pcfg.multihop_ttl, pcfg.ttl_security, now_ms)
+                if d.peers[idx].config.stores_routes_unlike(pcfg) { d.forget_peer(idx, now_ms) }
                 // What is negotiated in OPEN applies from the next session instead of dropping this one.
                 let old: PeerConfig = d.peers[idx].config.clone()
                 let next: PeerConfig = pcfg.clone()
@@ -414,8 +432,6 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     // Reconcile RTR servers. A removed cache takes its VRPs with it.
     d.reconcile_rtr_servers(parsed_rtr)
     let rtr_count: u64 = d.rtr_servers.len()
-
-    d.reconcile_vrfs(next_vrfs)
 
     // Reconcile BMP collectors.
     let next_bmp: Vec<BmpCollectorEntry> = Vec.with_capacity<BmpCollectorEntry>(parsed_bmp.len())

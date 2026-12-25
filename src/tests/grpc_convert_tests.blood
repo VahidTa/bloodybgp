@@ -107,11 +107,14 @@ test "gRPC conversion: peer fields, and the password is never repeated in an err
 
     for bad in [
         api.Peer { conf: .Some(conf.clone()), tcp_ao: .Some(api.TcpAoPeerConfig {}) },
-        api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, vrf: "red" }) },
         api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, local_asn: 64999u32 }) },
     ] {
         assert (try grpc_peer_from_api(.Some(bad.clone()), 65001u32, rid, .None)) is .Err(x) && x.code is .Unimplemented
     }
+    let in_vrf: Result<GrpcPeerSpec, grpc.Status> = try grpc_peer_from_api(
+        .Some(api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, vrf: "red", replace_peer_asn: true }) }), 65001u32, rid, .None,
+    )
+    assert in_vrf is .Ok(v) && v.cfg.vrf == "red" && v.cfg.as_override
     for wrong in [
         api.Peer {},
         api.Peer { conf: .Some(api.PeerConf { neighbor_address: "nonsense", peer_asn: 65002u32 }) },

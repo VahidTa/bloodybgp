@@ -24,7 +24,7 @@ fn DaemonState.gr_awaited(d: DaemonState, idx: u64) -> u16 {
         return 0u16
     }
     if !(d.peers[idx].fsm.state is .Established) {
-        return GR_UNICAST | c.families
+        return d.table_bits(idx, GR_UNICAST | c.families)
     }
     if d.peers[idx].fsm.adv_gr_restart_time is .None || d.peers[idx].fsm.peer_gr_restarting {
         return 0u16
@@ -32,7 +32,7 @@ fn DaemonState.gr_awaited(d: DaemonState, idx: u64) -> u16 {
     let usable: u16 = d.peers[idx].fsm.neg_families
         | (if d.peers[idx].fsm.supports_ipv4 { GR_V4_UNICAST } else { 0u16 })
         | (if d.peers[idx].fsm.supports_ipv6 { GR_V6_UNICAST } else { 0u16 })
-    d.peers[idx].fsm.peer_gr_families & usable & (ALL_FAMILIES ^ d.peers[idx].eor_seen)
+    d.table_bits(idx, d.peers[idx].fsm.peer_gr_families & usable & (ALL_FAMILIES ^ d.peers[idx].eor_seen))
 }
 
 /// The Selection_Deferral_Timer runs from the first session after the restart.
@@ -64,7 +64,7 @@ fn DaemonState.tick_deferral(mut d: DaemonState, now_ms: u64) {
             continue
         }
         let out: Vec<BgpMessage> = []
-        d.dump_rib_for_peer(i, (ready & GR_V4_UNICAST) != 0u16, (ready & GR_V6_UNICAST) != 0u16, mut out)
+        d.dump_rib_for_peer(i, (ready & d.table_bits(i, GR_V4_UNICAST)) != 0u16, (ready & d.table_bits(i, GR_V6_UNICAST)) != 0u16, mut out)
         d.dump_families_for_peer(i, ready, mut out)
         for m in move out {
             d.peers[i].outbox.push(move m)

@@ -608,14 +608,14 @@ fn format_two_part(c: ExtCommunity) -> str {
 fn format_rate(bits: u64) -> str {
     let f: f32 = std.f32.from_bits(bits.to_u32())
     // Whole non-negative rates print as integers; anything else keeps its exact bits.
-    let whole: u64 = f.to_u64()
-    if f >= 0.0f32 && f < 1.0e18f32 && std.f32.to_bits(whole.to_f32()) == bits.to_u32() {
-        "$whole"
-    } else {
-        let b: Vec<u8> = []
-        push_u64_bytes(bits, 4u64, mut b)
-        "0x${std.enc.hex_str(b.view_of())}"
+    // Not a number, infinite and out of range are not converted at all.
+    if f >= 0.0f32 && f < 1.0e18f32 {
+        let whole: u64 = f.to_u64()
+        if std.f32.to_bits(whole.to_f32()) == bits.to_u32() { return "$whole" }
     }
+    let b: Vec<u8> = []
+    push_u64_bytes(bits, 4u64, mut b)
+    "0x${std.enc.hex_str(b.view_of())}"
 }
 
 /// Text of any extended community, with names for the VPN, EVPN, and flowspec ones. Every result

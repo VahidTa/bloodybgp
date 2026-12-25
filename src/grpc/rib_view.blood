@@ -252,6 +252,12 @@ fn prefix_keys(prefixes: Vec<Prefix>) -> Vec<u64> {
 }
 
 fn DaemonState.grpc_keys(d: DaemonState, table: GrpcTable, family: GrpcFamily) -> (Vec<u64>, Vec<Ipv6Prefix>) {
+    if table is .AdjIn(ip) && d.vrf_of_peer(ip) is .Some(_) {
+        let (v4, v6): (Vec<u64>, Vec<Ipv6Prefix>) = ([], [])
+        if family is .V4 { for p in d.customer_adj_in_v4(ip) { v4.push(p.prefix.to_key()) } }
+        if family is .V6 { for p in d.customer_adj_in_v6(ip) { v6.push(p.prefix) } }
+        return (v4, v6)
+    }
     match (table, family) {
         (.Global, .V4) => (prefix_keys(d.rib.v4.dests.keys()), []),
         (.Global, .V6) => ([], d.rib.v6.dests.keys()),
@@ -584,11 +590,19 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
             }
         },
         (.AdjIn(ip), .V4(p)) => {
+            if d.vrf_of_peer(ip) is .Some(at) {
+                if d.customer_v4(at, ip, p) is .Some(own) { out.push(grpc_route_from_v4(own, false, have_roas)) }
+                return out
+            }
             for own in if d.is_rs_client(ip) { d.rs_rib.stored_v4_paths(p, .Some(ip)) } else { d.rib.stored_v4_paths(p, .Some(ip)) } {
                 out.push(grpc_route_from_v4(own, false, have_roas))
             }
         },
         (.AdjIn(ip), .V6(p)) => {
+            if d.vrf_of_peer(ip) is .Some(at) {
+                if d.customer_v6(at, ip, p) is .Some(own) { out.push(grpc_route_from_v6(own, false, have_roas)) }
+                return out
+            }
             for own in if d.is_rs_client(ip) { d.rs_rib.stored_v6_paths(p, .Some(ip)) } else { d.rib.stored_v6_paths(p, .Some(ip)) } {
                 out.push(grpc_route_from_v6(own, false, have_roas))
             }
@@ -605,6 +619,14 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
         },
         (.AdjOut(ip), .V4(p)) => {
             if d.find_peer_index(ip) is .Some(i) {
+                if !d.peers[i].config.vrf.is_empty() {
+                    if d.route_for_customer(i, customer_key_v4(p)) is .Some(r)
+                        && build_update_from(d.local.local_as, d.session_hops(i), d.local.router_id, ip, false, false, r.to_unicast_v4(), export) is .Some(u)
+                    {
+                        return grpc_wire_routes(nlri, [u.clone()], false)
+                    }
+                    return out
+                }
                 if d.peers[i].config.route_server_client {
                     let c: RsClient = d.rs_client(i)
                     let many: bool = d.peers[i].fsm.add_path_send_v4
@@ -628,6 +650,14 @@ fn DaemonState.grpc_routes_at(d: DaemonState, table: GrpcTable, best_only: bool,
         },
         (.AdjOut(ip), .V6(p)) => {
             if d.find_peer_index(ip) is .Some(i) {
+                if !d.peers[i].config.vrf.is_empty() {
+                    if d.route_for_customer(i, customer_key_v6(p)) is .Some(r)
+                        && build_v6_update_from(d.local.local_as, d.session_hops(i), d.local.router_id, ip, false, false, r.to_unicast_v6(), export) is .Some(u)
+                    {
+                        return grpc_wire_routes(nlri, [u.clone()], false)
+                    }
+                    return out
+                }
                 if d.peers[i].config.route_server_client {
                     let c: RsClient = d.rs_client(i)
                     let many: bool = d.peers[i].fsm.add_path_send_v6
@@ -823,10 +853,18 @@ pub fn grpc_get_table(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
             (.AdjIn(ip), .V4) => {
                 dests = d.rib.v4.prefixes_from(ip).len() + d.rs_rib.v4.prefixes_from(ip).len()
                 paths = d.rib.v4.count_from(ip) + d.rs_rib.v4.count_from(ip)
+                if d.vrf_of_peer(ip) is .Some(_) {
+                    dests = d.fam_rib.peer_keys(ip, family_bit(FAM_VPNV4), false).len()
+                    paths = dests
+                }
             },
             (.AdjIn(ip), .V6) => {
                 dests = d.rib.v6.prefixes_from(ip).len() + d.rs_rib.v6.prefixes_from(ip).len()
                 paths = d.rib.v6.count_from(ip) + d.rs_rib.v6.count_from(ip)
+                if d.vrf_of_peer(ip) is .Some(_) {
+                    dests = d.fam_rib.peer_keys(ip, family_bit(FAM_VPNV6), false).len()
+                    paths = dests
+                }
             },
             (.AdjOut(ip), .V4) => {
                 if d.find_peer_index(ip) is .Some(i) {

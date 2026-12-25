@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.join(__dirname, 'bloodybgp_video.wasm');
-const outPath = path.resolve(__dirname, '../../docs/assets/bloodybgp-demo.mp4');
+const outPath = path.resolve(__dirname, '../assets/bloodybgp-demo.mp4');
 const scratchDir = path.join(os.tmpdir(), 'bloodybgp-video');
 const audioPcmPath = path.join(scratchDir, 'bloodybgp-audio.s16le');
 

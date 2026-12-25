@@ -71,7 +71,7 @@ test "active dial scheduler selects non-passive peer and applies retry backoff" 
 }
 
 test "live TCP active-to-passive BGP-4 peering propagates routes and withdrawals" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe, std.tasks.PoolTasks } {
         let listener_a: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener_a)
         let listener_b: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?

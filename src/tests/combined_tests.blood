@@ -80,7 +80,7 @@ fn cb_ext_daemon() -> DaemonState fails { std.Malformed } {
     let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
     for n in [2u32, 3u32, 4u32] {
         let c: PeerConfig = rs_cfg(rs_ip(n), 65000u32 + n, true)
-        c.extended_next_hop = true
+        c.extended_next_hop = .Some(true)
         assert d.add_peer(c)
         let open: OpenMessage = fam_open_msg(rs_ip(n), 65000u32 + n, 0u16)
         open.capabilities.push(.MultiProtocol { afi: AFI_IPV6, safi: SAFI_UNICAST })

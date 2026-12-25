@@ -4,7 +4,7 @@ namespace bloodybgp
 pub const BGP_HEADER_LEN: u64 = 19u64
 pub const BGP_MAX_MSG_LEN: u64 = 4096u64
 pub const BGP_VERSION: u8 = 4u8
-pub const BGP_DEFAULT_PORT: u16 = 1790u16
+pub const BGP_DEFAULT_PORT: u16 = 179u16
 pub const AS_TRANS: u16 = 23456u16
 
 // Message type codes (RFC 4271 §4.1, RFC 2918)
@@ -1690,6 +1690,12 @@ fn decode_mp_prefixes_v4(b: [u8], add_path: bool, mut out: Vec<Prefix>, mut ids:
     }
 }
 
+/// Attributes with routes in them. When one is cut off, some routes stay unknown, so "treat as withdraw"
+/// is not possible and the session has to end (RFC 7606 §5.2, §7.11, §7.12).
+fn carries_routes(code: u8) -> bool {
+    code == ATTR_MP_REACH_NLRI || code == ATTR_MP_UNREACH_NLRI
+}
+
 fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeError } {
     let four_byte_as: bool = opts.four_byte_as
     let r: std.bytes.Reader = std.bytes.Reader.new(body)
@@ -1738,18 +1744,21 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
         let attr_len: u64 = if (flags & ATTR_FLAG_EXTENDED) != 0u8 {
             let .Some(n) = ar.u16_be() else {
                 treat_as_withdraw = true
-                    break
+                if carries_routes(code) { fail DecodeError.BadUpdate { subcode: 1u8 } }
+                break
             }
             n.to_u64()
         } else {
             let .Some(n) = ar.u8() else {
                 treat_as_withdraw = true
-                    break
+                if carries_routes(code) { fail DecodeError.BadUpdate { subcode: 1u8 } }
+                break
             }
             n.to_u64()
         }
         let .Some(val) = ar.take(attr_len) else {
             treat_as_withdraw = true
+            if carries_routes(code) { fail DecodeError.BadUpdate { subcode: 1u8 } }
             break
         }
 
@@ -1991,6 +2000,8 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             // RFC 6793 §4.1, §6: only meaningful from a 2-byte speaker; discarded when malformed.
             if four_byte_as {
                 discarded_attrs = std.num.min(discarded_attrs, 254u8) + 1u8
+            } else if !attr_flags_match(flags, ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE) {
+                treat_as_withdraw = true // RFC 7606 §3(c)
             } else {
                 as4_seen = true
             }

@@ -11,7 +11,7 @@
 > [!WARNING]
 > **Early & experimental.** BloodyBGP is built on pre-alpha [Blood](https://github.com/anomalyco/blood) (`0.0.22`), which may still break between releases. It has a full control plane; installing routes in the Linux kernel is new and off by default.
 
-BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://github.com/osrg/rustybgp). It compiles to a small native binary with no garbage collector and no `unsafe` code. RFCs decide how it behaves; where they leave a choice, it follows GoBGP and RustyBGP.
+BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://github.com/osrg/rustybgp). It compiles to a small native binary with no garbage collector, all in Blood. Only one small type uses unsafe memory access: the buffer that reads the TTL of BFD packets. RFCs decide how it behaves; where they leave a choice, it follows GoBGP and RustyBGP.
 
 <div align="center">
   <a href="docs/assets/bloodybgp-demo.mp4">
@@ -25,7 +25,7 @@ BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://git
 
 - **BGP-4 for IPv4 and IPv6** — multiprotocol BGP, 4-byte ASNs, route reflection, ADD-PATH, Route Refresh, standard/extended/large communities, connection collision handling, and RFC 7606 error handling.
 - **[L3VPN, EVPN, Flowspec and BGP-LS](docs/address-families.md)** — receives, validates, reflects and originates these routes as a route reflector or controller. Each family is off until you enable it for a peer.
-- **[VRFs](docs/vrf.md)** — import and export by route target, a label for each VRF, and a best route chosen over all route distinguishers.
+- **[VRFs](docs/vrf.md)** — import and export by route target, a label for each VRF, and a best route chosen over all route distinguishers. Customer routers can be peers in a VRF, and different customers can use the same addresses (RFC 4364).
 - **[System routes](docs/system-routes.md)** — on Linux, installs the best routes in the kernel, checks that next hops are reachable, announces connected and static routes, and forwards VRF traffic with MPLS labels. Off until you enable it.
 - **[Peer groups and dynamic neighbors](docs/peer-groups.md)** — share settings between peers, and accept every router in a prefix without configuring each one.
 - **[Unnumbered peers](docs/unnumbered.md)** — on Linux, name an interface and BloodyBGP finds the router on it; IPv4 routes then use IPv6 next hops (RFC 8950).
@@ -33,13 +33,13 @@ BloodyBGP is a compact, readable BGP-4 daemon inspired by [RustyBGP](https://git
 - **[BFD](docs/bfd.md)** — notices a dead path in three seconds by default, or a fraction of a second with shorter intervals, on one hop or several.
 - **[Graceful Restart](docs/graceful-restart.md)** — keeps routes while a peer restarts, also after a `NOTIFICATION` (RFC 8538) and for hours or days with Long-Lived Graceful Restart (RFC 9494), and lets the daemon itself restart without losing routes.
 - **[Route policies](docs/route-policies.md)** — prefix sets, AS paths, communities and RPKI state as conditions; changes apply without a session reset. RFC 8212 is available as an [opt-in setting](docs/configuration.md#require-policies-for-external-peers).
-- **[RPKI origin validation](docs/rpki.md)** — static ROAs and RTR caches (RFC 8210).
+- **[RPKI origin validation](docs/rpki.md)** — static ROAs and RTR caches (RFC 8210). When the ROAs change, BloodyBGP does not ask the peers for their routes again (RFC 9324).
 - **[Session protection](docs/tcp-md5.md)** — TCP MD5 passwords and [TTL security](docs/multihop-ttl.md), both on Linux.
 - **Three ways to control it** — [`bldctl`](docs/bldctl.md), an [HTTP/JSON API](docs/http-api.md), and the [GoBGP v4 gRPC API](docs/grpc-api.md), so the `gobgp` v4 command works too. It handles 49 of the 59 gRPC calls; the others, such as MRT dumps and TCP-AO, answer `UNIMPLEMENTED`.
 - **[API security](docs/api-security.md)** — one token protects both APIs, and the daemon refuses to open either on a non-loopback address without one. gRPC can use TLS.
 - **[Monitoring](docs/monitoring.md)** — Prometheus metrics and BMP (RFC 7854) to any number of collectors.
 - **[Declarative config](docs/configuration.md)** — one JSON file, validated as a whole and reloaded without dropping unchanged sessions.
-- **Tested** — 420 tests, set to run on every push, plus live runs on Linux, most of them against GoBGP 3.12 and 4.12: sessions, TCP MD5, TTL security, Graceful Restart, unnumbered peers, a route server, BFD, kernel routes, labelled VRF traffic and a table of a million routes.
+- **Tested** — 462 tests, set to run on every push, plus live runs on Linux, most of them against GoBGP 3.12 and 4.12: sessions, TCP MD5, TTL security, Graceful Restart, unnumbered peers, a route server, BFD, kernel routes, labelled VRF traffic, customer routers in VRFs and a table of a million routes.
 
 See [Supported RFCs](docs/supported-rfcs.md) for the full list, and [RFC differences](docs/rfc-support.md) for what is missing and where it deliberately differs from GoBGP and RustyBGP.
 
@@ -60,10 +60,10 @@ git clone https://github.com/VahidTa/bloodybgp && cd bloodybgp
 blood pkg fetch
 blood build --release bloodybgp.main -o bloodybgp
 blood build --release bldctl.main -o bldctl
-./bloodybgp
+sudo ./bloodybgp
 ```
 
-It listens on loopback only: BGP on `127.0.0.1:1790`, the HTTP API on port `8080` and the gRPC API on port `50051`. In a second terminal:
+It listens on loopback only: BGP on `127.0.0.1:179`, the HTTP API on port `8080` and the gRPC API on port `50051`. Port 179 needs administrator rights; `BLOODYBGP_PORT=1790 ./bloodybgp` runs without them. In a second terminal:
 
 ```sh
 ./bldctl neighbor add 10.0.0.2 as 65002 --desc edge
@@ -116,7 +116,9 @@ Each program discards a warmup pass, then takes its median pass (3 for the codec
 - **Wire to table:** decode, validate, and insert 20,000 single-prefix `UPDATE`s. This is the closest to handling real traffic.
 
 > [!NOTE]
-> These are library microbenchmarks, not running daemons with live peers. `rustybgp-kernel` is Linux-only (`rtnetlink`), so its full daemon was not measured on macOS. The programs are in [`bench/`](bench/README.md), with one script that fetches, builds and runs all three.
+> These are library microbenchmarks, not running daemons with live peers. `rustybgp-kernel` is Linux-only (`rtnetlink`), so its full daemon was not measured on macOS. The programs are in [`docs/benchmarks/`](docs/benchmarks/README.md), with one script that fetches, builds and runs all three.
+>
+> The withdraw values are the average for two peers. BloodyBGP removes the routes of the last peer in one step. Thus, these values are not the time to withdraw one route.
 
 ### Codec
 
@@ -171,7 +173,7 @@ These are the benchmark programs, not the daemons. The full `bloodybgp` release 
 
 - **Decode:** BloodyBGP tracks duplicate attributes with a zero-alloc `u64` bitmask (codes `< 64`). RustyBGP allocates an `FnvHashSet` per `UPDATE`.
 - **Encode:** BloodyBGP writes attribute headers and payloads directly into the output buffer, with no temporary allocations.
-- **Policy:** BloodyBGP compiles policies into flat integer conditions and edits `Path` fields in place. RustyBGP matches communities with regular expressions.
+- **Policy:** BloodyBGP compiles policies into flat integer conditions and edits `Path` fields in place. A prefix set is searched, not scanned: 10,000 prefixes take about 52 ns per route, 100 take 24. RustyBGP matches communities with regular expressions.
 - **Route table:** IPv4 and IPv6 use the same storage. Attributes are stored once per `UPDATE`, and a route is a small fixed-size record that is ranked without following pointers. The routes of a peer form a list, so losing a peer never scans the table.
 - **Memory:** the whole daemon uses about 70 MB with 200,000 IPv4 routes on Linux when they arrive 900 per `UPDATE`. Routes with separate attributes need more.
 - **Wire to table:** The lead over RustyBGP for IPv4 is about 35% once decode, validation, attribute copies, and insert are measured together, so the individual steps overstate the real-world difference.
@@ -183,7 +185,6 @@ These are the benchmark programs, not the daemons. The full `bloodybgp` release 
 - **No TLS client certificates.** The gRPC API accepts only a token as login.
 - **TCP MD5 and TTL security work on Linux only**, and TCP-AO is not supported.
 - **Rejected routes are not stored.** A new import policy asks the peer for its routes again; a peer without Route Refresh needs a session reset.
-- **Large prefix sets are slow.** A policy compares each route with every prefix of a set.
 - **[Unnumbered peers](docs/unnumbered.md#limits) are Linux-only.**
 
 [Performance and limits](docs/limits.md) has the full list.
@@ -197,14 +198,15 @@ bloodybgp/
 ├── package.lock               # Locked dependency versions
 ├── book.toml                  # Settings of the documentation site
 ├── docs/                      # Documentation (mdBook), logo and launch trailer
-├── bench/                     # Benchmarks against RustyBGP and GoBGP
+│   ├── benchmarks/            # Benchmarks against RustyBGP and GoBGP, with their Rust and Go programs
+│   └── video/                 # Script that writes the frames of the trailer to a video file
 ├── examples/
 │   └── bloodybgp.json         # Sample declarative daemon configuration
 ├── tools/
 │   ├── bldctl/                # Standalone `bldctl` CLI entrypoint package
 │   │   ├── package.blood
 │   │   └── src/main.blood
-│   └── wasm-video/            # Blood → WebAssembly video + audio renderer
+│   └── wasm-video/            # Launch trailer in Blood, compiled to WebAssembly
 └── src/
     ├── main.blood             # Daemon entrypoint, --config & env config
     ├── cli/                   # `bldctl` commands
@@ -222,18 +224,23 @@ bloodybgp/
     │   └── rtr.blood          # RFC 8210 RTR v1/v0 codec & client FSM
     ├── bmp/bmp.blood          # RFC 7854 BMP v3 encoders & collector state
     ├── metrics/prometheus.blood # Prometheus 0.0.4 `/metrics` exporter
-    ├── kernel/netlink.blood   # Linux rtnetlink messages
+    ├── kernel/
+    │   ├── netlink.blood      # Linux rtnetlink messages
+    │   └── cmsg.blood         # Control messages of sockets
     ├── table/
     │   ├── rib.blood          # Dual-stack Adj-RIB-In / Loc-RIB & best-path selection
     │   ├── unicast_table.blood # Storage of the IPv4 and IPv6 routes, with shared attributes
     │   ├── next_hop.blood     # Which next hops can be reached
     │   ├── route_server.blood # Tables and export rules of a route server
     │   ├── long_lived.blood   # Long-lived stale routes
+    │   ├── received.blood     # Routes before import policy, for some peers
     │   ├── hop6.blood         # IPv6 next hops of IPv4 routes
     │   ├── vrf.blood          # Route targets, route distinguishers and labels
+    │   ├── customer_route.blood # Routes of customer routers in a VRF
     │   ├── family_rib.blood   # RIB for the non-unicast families
     │   ├── ranking.blood      # Best-path order when MEDs differ
     │   ├── unicast_export.blood # What a peer is sent: next hop, MED, communities, size
+    │   ├── prefix_index.blood # Fast search in prefix sets
     │   └── policy.blood       # Route Policy Engine & pre-compiled chains
     ├── fsm/
     │   ├── peer.blood         # Peer Finite State Machine
@@ -246,12 +253,15 @@ bloodybgp/
     │   ├── unnumbered.blood, unnumbered_task.blood # Finding the router on a link
     │   ├── route_server.blood # What each route server client gets, and when
     │   ├── send_queue.blood   # Sending large tables in portions
-    │   ├── policy_cache.blood # Compiled policies, kept until they change
+    │   ├── policy_use.blood   # Which policies and prefix sets are in use
+    │   ├── policy_cache.blood # Compiled policies, shared by the peers and kept until they change
     │   ├── bfd.blood, bfd_task.blood # BFD sessions
+    │   ├── received_routes.blood # For which peers they are kept
     │   ├── restart.blood      # Graceful Restart of the daemon itself
     │   ├── long_lived.blood   # Long-Lived Graceful Restart of the peers
     │   ├── families.blood     # Session handling for the non-unicast families
     │   ├── vrf.blood          # VRFs and the route each one uses
+    │   ├── vrf_peer.blood, vrf_listener.blood # Customer routers as peers in a VRF
     │   ├── fib.blood          # Which routes belong in the kernel, and which come from it
     │   ├── fib_task.blood     # The task that talks to the kernel
     │   ├── session_rules.blood # Collisions, next hops, RFC 8212, message size

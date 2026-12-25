@@ -15,13 +15,13 @@ An unnumbered peer has no address in the configuration. You give only the interf
 1. Add the peer with the name of the interface:
 
    ```sh
-   bldctl neighbor add interface eth0 as 65002 --port 179 --active
+   bldctl neighbor add interface eth0 as 65002 --active
    ```
 
    In the configuration file:
 
    ```json
-   { "interface": "eth0", "remote_as": 65002, "peer_port": 179, "passive": false }
+   { "interface": "eth0", "remote_as": 65002, "passive": false }
    ```
 
 2. Do the same on the other router.
@@ -49,18 +49,29 @@ If there is a session, BloodyBGP keeps the address. If the interface is removed,
 
 ## IPv4 routes with an IPv6 next hop
 
-A link without IPv4 addresses needs IPv6 next hops for the IPv4 routes (RFC 8950). BloodyBGP always offers this function to an unnumbered peer. For other peers, set `extended_next_hop`:
+A link without IPv4 addresses needs IPv6 next hops for the IPv4 routes (RFC 8950). BloodyBGP offers this function to each peer with an IPv6 address and to each unnumbered peer. To set it to off for a peer with an IPv6 address, use this command:
 
 ```sh
-bldctl neighbor update 2001:db8::2 --extended-next-hop
+bldctl neighbor update 2001:db8::2 --no-extended-next-hop
 ```
+
+You cannot set it to off for an unnumbered peer. For a peer with an IPv4 address, the default is off. To set it to on, use `--extended-next-hop`.
 
 The two routers must offer the function. These rules apply:
 
-- On an IPv6 session, the own next hop for an IPv4 route is the IPv6 address of the session.
+- On an IPv6 session, the own next hop for an IPv4 route is the IPv6 address of the session (RFC 8950, section 5).
 - On an IPv4 session, the own next hop stays the IPv4 address of the session.
 - BloodyBGP does not send a route with an IPv6 next hop to a peer that does not offer the function.
 - An unnumbered peer that does not offer the function gets no IPv4 routes.
+
+If a peer with an IPv6 address does not offer the function, BloodyBGP must use an IPv4 address as its own next hop. It uses the first address in this list that is available:
+
+1. An IPv4 address of the interface of the session.
+2. The router ID. This applies only to an internal peer or a multihop peer, and only if the router ID is an address of this computer.
+
+If there is no such address, BloodyBGP does not send the IPv4 routes that need its own address. It writes the cause in the log. RFC 4271, section 6.3, does not permit other addresses for a directly connected external peer. An export policy can set a different next hop with the action [`next_hop`](route-policies.md#actions).
+
+> **Note:** BloodyBGP reads the addresses of the interface when the session starts, and only on Linux. After a change of these addresses, reset the session.
 
 You can also add an IPv4 route with a global IPv6 next hop:
 

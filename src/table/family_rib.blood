@@ -34,6 +34,9 @@ pub struct FamilyPath {
     pub nh_unusable: bool = false,
     /// Long-lived stale: used only when there is no other route (RFC 9494 §4.3).
     pub least_preferred: bool = false,
+    /// Learned from a customer router in the VRF with this label and this Linux table; 0 for others.
+    pub vrf_label: u32 = 0u32,
+    pub vrf_table: u32 = 0u32,
 }
 
 /// Who sent an UPDATE, and the local identity it is checked against.
@@ -305,6 +308,8 @@ pub fn FamilyRib.withdraw_key(mut t: FamilyRib, key: Vec<u8>, peer_ip: u32) -> b
             }
         }
         if removed {
+            // Without the removed route another PE may win the tie of a MAC address.
+            if kept.len() > 1u64 && is_mac_route(kept[0u64].nlri) { sort_family_paths(mut kept) }
             ps = kept
         }
         after = usable_best(ps)
@@ -526,6 +531,18 @@ pub fn FamilyRib.apply_update(
     upd: UpdateMessage,
     import_policy: Option<CompiledPolicyChain>,
 ) -> Vec<Vec<u8>> {
+    t.apply_update_of(ctx, upd, import_policy, .None)
+}
+
+/// The same for an UPDATE of a customer router, which came as unicast (see `customer_route.blood`).
+/// Import policy sees its routes as what the session carries.
+fn FamilyRib.apply_update_of(
+    mut t: FamilyRib,
+    ctx: FamilyPeerCtx,
+    upd: UpdateMessage,
+    import_policy: Option<CompiledPolicyChain>,
+    site: Option<CustomerSite>,
+) -> Vec<Vec<u8>> {
     let changed: Vec<Vec<u8>> = []
     let reach_family: u8 = FAM_NONE
     for a in upd.attrs {
@@ -593,6 +610,13 @@ pub fn FamilyRib.apply_update(
         || (ctx.is_ibgp && has_rr_loop(base.originator_id, base.cluster_list, ctx.local_router_id, ctx.cluster_id))
     base.other_attrs = relay ?? []
     base.least_preferred = ctx.llgr && contains_u32(base.communities, COMMUNITY_LLGR_STALE)
+    let policy_family: u16 = if site is .None {
+        family_policy_code(reach_family)
+    } else if reach_family == FAM_VPNV6 {
+        AFI_IPV6
+    } else {
+        AFI_IPV4
+    }
 
     for a in upd.attrs {
         let .MpReachFamily { nlri, .. } = a else { continue }
@@ -602,8 +626,9 @@ pub fn FamilyRib.apply_update(
             p.nlri = n.clone()
             let refused: bool = refuse_all || evpn_route_unusable(n, base.ext_communities)
             if !refused && import_policy is .Some(chain) {
-                refused = chain.eval_family(mut p, ctx.peer_ip) is .Reject
+                refused = chain.eval_family_as(mut p, ctx.peer_ip, policy_family) is .Reject
             }
+            if site is .Some(s) { s.mark(mut p) }
             if refused {
                 if t.withdraw_key(k, ctx.peer_ip) {
                     changed.push(k)
@@ -663,20 +688,20 @@ pub fn parse_policy_family(s: str) -> u16 fails { std.Malformed } {
 
 /// Customer prefix of a VPN route against the prefix rules of its address family. Other NLRI hold
 /// no single IP prefix, so a prefix condition never matches them, inverted or not.
-fn family_prefix_matches(n: FamilyNlri, v4: Vec<PrefixRule>, v6: Vec<Ipv6PrefixRule>, option: MatchOption) -> bool {
-    if n.family == FAM_VPNV4 && !v4.is_empty() {
-        match_prefix_v4_rules(v4, octets_to_v4_prefix(n.key.view_of()[9u64..n.key.len()], n.key[8u64]), option)
-    } else if n.family == FAM_VPNV6 && !v6.is_empty() {
-        match_prefix_v6_rules(v6, octets_to_v6_prefix(n.key.view_of()[9u64..n.key.len()], n.key[8u64]), option)
+fn family_prefix_matches(n: FamilyNlri, set: CompiledPrefixSet, option: MatchOption) -> bool {
+    if n.family == FAM_VPNV4 && set.v4.any {
+        set.v4.contains(octets_to_v4_prefix(n.key.view_of()[9u64..n.key.len()], n.key[8u64])) != (option is .Invert)
+    } else if n.family == FAM_VPNV6 && set.v6.any {
+        set.v6.contains(octets_to_v6_prefix(n.key.view_of()[9u64..n.key.len()], n.key[8u64])) != (option is .Invert)
     } else {
         false
     }
 }
 
-fn statement_matches_family(stmt: CompiledStatement, p: FamilyPath, match_peer_ip: u32) -> bool {
+fn statement_matches_family(stmt: CompiledStatement, p: FamilyPath, match_peer_ip: u32, family: u16) -> bool {
     for cond in stmt.conditions {
         let ok: bool = match cond {
-            .PrefixSet { v4, v6, option } => family_prefix_matches(p.nlri, v4, v6, option),
+            .PrefixSet { set, option } => family_prefix_matches(p.nlri, set, option),
             .Neighbor(ip) => match_peer_ip == ip,
             .AsPath(m) => matches_as_path(m, p.as_path),
             .Community { values, option } => match_communities(p.communities, values, option),
@@ -685,7 +710,7 @@ fn statement_matches_family(stmt: CompiledStatement, p: FamilyPath, match_peer_i
             .LocalPrefEq(lp) => p.local_pref == lp,
             .MedEq(m) => p.med == .Some(m),
             .Origin(o) => p.origin == o,
-            .Family(code) => code == family_policy_code(p.nlri.family),
+            .Family(code) => code == family,
             // Origin validation covers unicast only, so the state is always "not found".
             .Rpki(state) => state is .NotFound,
         }
@@ -702,9 +727,19 @@ pub fn CompiledPolicyChain.eval_family(
     mut path: FamilyPath,
     match_peer_ip: u32,
 ) -> PolicyDisposition {
+    chain.eval_family_as(mut path, match_peer_ip, family_policy_code(path.nlri.family))
+}
+
+/// The same, with the address family that a `family` condition compares.
+fn CompiledPolicyChain.eval_family_as(
+    chain: CompiledPolicyChain,
+    mut path: FamilyPath,
+    match_peer_ip: u32,
+    family: u16,
+) -> PolicyDisposition {
     for i in 0u64..chain.statements.len() {
         let stmt = chain.statements[i]
-        if !statement_matches_family(stmt, path, match_peer_ip) {
+        if !statement_matches_family(stmt, path, match_peer_ip, family) {
             continue
         }
         if stmt.actions.local_pref is .Some(lp) {
@@ -770,6 +805,9 @@ pub struct FamilyExportCtx {
     /// stands for "self" (the router ID, as for IPv4 unicast).
     pub next_hop: NextHopMode = .Default,
     pub own_address: u32 = 0u32,
+    /// Our addresses on this session: the next hop of routes that belong to our own VRFs.
+    pub session_v4: u32 = 0u32,
+    pub session_v6: Option<Ipv6Addr> = .None,
     /// The receiver is a client of our route server: it gets the route as it came (RFC 7947 §2.2).
     pub transparent: bool = false,
 }
@@ -781,6 +819,16 @@ fn FamilyExportCtx.next_hop_self(ctx: FamilyExportCtx, family: u8) -> bool {
         // A label or VNI is only valid at the router that assigned it, and this speaker does not
         // forward, so "self" would blackhole VPN and EVPN traffic. BGP-LS has no such tie.
         .Default => family == FAM_BGPLS,
+    }
+}
+
+/// Our address as the next hop of a route with a label of ours. Without an IPv4 address, VPNv6 routes can
+/// have the IPv6 one (RFC 4659 §3.2.1.1); empty if nothing fits.
+fn FamilyExportCtx.label_next_hop(ctx: FamilyExportCtx, family: u8) -> Vec<u8> {
+    if ctx.session_v4 != 0u32 { return family_next_hop_octets(family, IpKey.v4(ctx.session_v4).octets()) }
+    match ctx.session_v6 {
+        .Some(ip) if family == FAM_VPNV6 => ip.to_bytes(),
+        _ => [],
     }
 }
 
@@ -820,12 +868,20 @@ pub fn build_family_update(
         return .None
     }
     let w: FamilyPath = path.clone()
+    // The label of a customer route is ours, so the next hop has to be us too, for every peer
+    // (RFC 4364 §4.3.2, RFC 8277 §3.2.2).
+    if path.vrf_label != 0u32 {
+        w.next_hop = ctx.label_next_hop(w.nlri.family)
+        if w.next_hop.is_empty() { return .None }
+    }
     if export_policy is .Some(chain) {
         if chain.eval_family(mut w, ctx.peer_ip) is .Reject {
             return .None
         }
     }
     if w.least_preferred { attach_llgr_stale(mut w.communities) }
+    // An IPv6 next hop needs a capability that is not offered for VPN routes (RFC 8950 §4).
+    if w.nlri.family == FAM_VPNV4 && w.next_hop.len() > 4u64 { return .None }
     if ctx.next_hop_self(w.nlri.family) && !path.is_local && !w.next_hop.is_empty() && w.next_hop == path.next_hop {
         let ip: Vec<u8> = []
         push_u64_bytes(ctx.own_address.to_u64(), 4u64, mut ip)
@@ -867,7 +923,7 @@ pub fn build_family_update(
     }
     for a in w.other_attrs {
         if a is .Unknown { flags, code, data } {
-            if (code == ATTR_AGGREGATOR && !ctx.opts.four_byte_as) || (code == ATTR_PREFIX_SID && !ctx.send_prefix_sid) {
+            if code == ATTR_PREFIX_SID && !ctx.send_prefix_sid {
                 continue
             }
             if code == ATTR_IPV6_EXT_COMMUNITIES && !ctx.peer_is_ibgp && !ctx.transparent {

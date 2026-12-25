@@ -1,0 +1,54 @@
+/// Who uses a policy or a prefix set. One that is in use cannot be deleted: a neighbor whose policy is
+/// gone would lose all routes, and the configuration would not load again.
+namespace bloodybgp
+
+/// The first user of a policy.
+fn DaemonState.policy_user(d: DaemonState, name: str) -> Option<str> {
+    if d.global_import.policy_names.contains(name) { return .Some("the global import policies") }
+    if d.global_export.policy_names.contains(name) { return .Some("the global export policies") }
+    for p in d.peers {
+        if p.config.import_policies.contains(name) || p.config.export_policies.contains(name) { return .Some("neighbor ${p.config.addr_str()}") }
+    }
+    group_with_policy(d.peer_groups, { n => n == name })
+}
+
+/// The first peer group with a policy that `hit` accepts.
+fn group_with_policy(groups: Vec<PeerGroup>, hit: (str) -> bool) -> Option<str> {
+    for g in groups {
+        for n in g.settings.import_policies ?? [] { if hit(n) { return .Some("peer group ${g.name}") } }
+        for n in g.settings.export_policies ?? [] { if hit(n) { return .Some("peer group ${g.name}") } }
+    }
+    .None
+}
+
+/// The first user of a prefix set.
+fn DaemonState.prefix_set_user(d: DaemonState, name: str) -> Option<str> {
+    for p in d.policy.policies {
+        for s in p.statements {
+            for c in s.conditions {
+                if c is .PrefixSet { name: n, .. } && n == name { return .Some("policy ${p.name}") }
+            }
+        }
+    }
+    for s in d.api_policy.statements {
+        if s.conditions is .Some(c) && grpc_uses_set(c, .Prefix, name) { return .Some("statement ${s.name}") }
+    }
+    .None
+}
+
+/// Whether it was there, or who uses it.
+fn DaemonState.delete_policy(mut d: DaemonState, name: str) -> Result<bool, str> {
+    if d.policy.has_policy(name) && d.policy_user(name) is .Some(user) { return .Err(user) }
+    let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    let removed: bool = d.policy.remove_policy(name)
+    if removed { d.on_policies_changed(before) }
+    .Ok(removed)
+}
+
+fn DaemonState.delete_prefix_set(mut d: DaemonState, name: str) -> Result<bool, str> {
+    if d.prefix_set_user(name) is .Some(user) { return .Err(user) }
+    let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    let removed: bool = d.policy.remove_prefix_set(name)
+    if removed { d.on_policies_changed(before) }
+    .Ok(removed)
+}

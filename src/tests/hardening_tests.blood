@@ -1,0 +1,178 @@
+/// Damaged input, lost answers and rare orders of events.
+namespace bloodybgp
+
+test "UPDATE: a cut-off MP attribute resets the session, another one withdraws the routes" {
+    assert !carries_routes(ATTR_ORIGIN) && carries_routes(ATTR_MP_REACH_NLRI) && carries_routes(ATTR_MP_UNREACH_NLRI)
+    for code in [ATTR_MP_REACH_NLRI, ATTR_MP_UNREACH_NLRI, 4u8] {
+        let b: Vec<u8> = [0u8, 0u8, 0u8, 9u8, 0x40u8, 1u8, 1u8, 0u8, 0x80u8, code, 40u8, 0u8, 2u8, 24u8, 203u8, 0u8, 113u8]
+        let msg: Vec<u8> = []
+        for _ in 0u64..16u64 { msg.push(0xffu8) }
+        msg.push(0u8)
+        msg.push((19u64 + b.len()).to_u8())
+        msg.push(2u8)
+        push_all(b.view_of(), mut msg)
+        let r: Result<(BgpMessage, u64), DecodeError> = try decode_message_with_opts(msg.view_of(), WireOpts {})
+        assert (r is .Err(.BadUpdate { .. })) == carries_routes(code)
+    }
+}
+
+test "UPDATE: AS4_PATH with wrong flags withdraws the routes (RFC 7606 section 3c)" {
+    for flags in [0xC0u8, 0x40u8] {
+        let attrs: Vec<u8> = [
+            0x40u8, 1u8, 1u8, 0u8, 0x40u8, 2u8, 4u8, 2u8, 1u8, 0x5Bu8, 0xA0u8, 0x40u8, 3u8, 4u8, 192u8, 0u8, 2u8, 1u8,
+            flags, ATTR_AS4_PATH, 6u8, 2u8, 1u8, 0u8, 1u8, 0x11u8, 0x70u8,
+        ]
+        let msg: Vec<u8> = []
+        for _ in 0u64..16u64 { msg.push(0xffu8) }
+        msg.push(0u8)
+        msg.push((19u64 + 4u64 + attrs.len() + 4u64).to_u8())
+        for b in [2u8, 0u8, 0u8, 0u8, attrs.len().to_u8()] { msg.push(b) }
+        push_all(attrs.view_of(), mut msg)
+        for b in [24u8, 203u8, 0u8, 113u8] { msg.push(b) }
+        let (m, _): (BgpMessage, u64) = decode_message_with_opts(msg.view_of(), WireOpts { four_byte_as: false })?
+        let .Update(u) = m else { assert false; return }
+        if flags == 0xC0u8 { assert u.nlri.len() == 1u64 } else { assert u.nlri.is_empty() && u.withdrawn.len() == 1u64 }
+    }
+}
+
+test "FSM: messages in Idle are ignored (RFC 4271 section 8.2.2)" {
+    let f: PeerFsm = PeerFsm.new(65001u32, parse_ipv4("1.1.1.1")?, 65002u32, 90u16)
+    assert f.step(.RecvKeepalive, 5u64).is_empty()
+    assert f.state is .Idle
+}
+
+test "GR: a Hard Reset before the session is up ends the kept routes (RFC 8538)" {
+    let (d, a): (DaemonState, u32) = gr_daemon()?
+    d.on_peer_disconnected(a, 2_000u64)
+    assert gr_counts(d) == (1u64, 1u64)
+    let _ = d.on_peer_connected(a, 2_100u64)
+    let _ = d.on_peer_message(a, .Notification(NotificationMessage { code: 6u8, subcode: 9u8, data: [6u8, 4u8] }), 2_200u64)
+    d.on_peer_disconnected(a, 2_201u64)
+    assert gr_counts(d) == (0u64, 0u64)
+}
+
+test "RFC 8212: a route server client without a policy gets and gives nothing" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    d.ebgp_requires_policy = true
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let c: PeerConfig = fam_peer_cfg(a, 65002u32)
+    c.route_server_client = true
+    assert d.add_peer(c)
+    let _ = fam_up(mut d, a, 65002u32, 0u16, 1u64)
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], a), 10u64)
+    assert d.rs_rib.prefix_count() == 0u64
+}
+
+test "next hops: a global address on an unknown interface is the global address" {
+    let wire: Vec<u8> = ut_octets("2001:db8::2", "fe80::2")?
+    let .Some(h) = Hop6.from_wire(wire.view_of(), 0u32) else { assert false; return }
+    assert h.key() == IpKey.v6(parse_ipv6("2001:db8::2")?)
+}
+
+test "environment: empty is not set, and a wrong number is an error" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("A", ""), ("B", "180"), ("C", "70000"), ("D", "x"), ("E", "1.2.3")])?) } {
+        assert env_number("A", 179u64, 65_535u64) == .Ok(179u64) && env_number("NONE", 179u64, 65_535u64) == .Ok(179u64)
+        assert env_number("B", 179u64, 65_535u64) == .Ok(180u64)
+        assert env_number("C", 179u64, 65_535u64) is .Err(_) && env_number("D", 179u64, 65_535u64) is .Err(_)
+        assert env_ipv4("E", "1.1.1.1") is .Err(_) && env_ipv4("A", "1.1.1.1") is .Ok(_)
+    }
+}
+
+test "collision: equal router IDs are decided by the AS number in the OPEN (RFC 6286)" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let own: u32 = parse_ipv4("1.1.1.1")?
+    // Any AS is allowed, so the neighbor's number is only in its OPEN.
+    let c: PeerConfig = fam_peer_cfg(a, 0u32)
+    c.passive = false
+    assert d.add_peer(c)
+    let _ = d.on_peer_connected(a, 1u64)
+    let _ = d.on_peer_message(a, .Open(fam_open_msg(own, 65002u32, 0u16)), 2u64)
+    assert d.judge_candidate(a, own, 0u64, 0u64, 65002u32) != d.judge_candidate(a, own, 0u64, 0u64, 64000u32)
+}
+
+fn hd_done(status: u64) -> Vec<KernelEvent> {
+    let b: Vec<u8> = []
+    push_le(status, 4u64, mut b)
+    decode_netlink(nl_message(NLMSG_DONE, 2u16, 9u32, b).view_of())
+}
+
+test "netlink: a listing that failed at its end, and addresses that are not usable yet" {
+    assert hd_done(0u64) == [.Done { seq: 9u32 }]
+    // The kernel sends minus the error number.
+    assert hd_done(0x1_0000_0000u64 - 105u64) == [.Ack { seq: 9u32, errno: 105 }]
+    for flags in [0x80u8, 0x40u8, 0x08u8] {
+        let b: Vec<u8> = [AF_INET6, 64u8, flags, 253u8, 2u8, 0u8, 0u8, 0u8]
+        push_attr(IFA_ADDRESS, parse_ipv6("fe80::1")?.to_bytes().view_of(), mut b)
+        assert decode_netlink(nl_message(RTM_NEWADDR, 0u16, 1u32, b).view_of()).is_empty() == (flags != 0x80u8)
+        // Its removal counts all the same.
+        assert decode_netlink(nl_message(RTM_DELADDR, 0u16, 1u32, b).view_of()).len() == 1u64
+    }
+}
+
+test "kernel routes: a refused removal is tried again, unless the route is back" {
+    let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
+    let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
+    let pe: u32 = parse_ipv4("10.0.0.2")?
+    let _ = d.on_peer_message(pe, .Update(tv_reach("65001:9", "10.1.0.0/16", 77u32, ["65001:1"], 100u32)?), 10u64)
+    let _ = ft_vpn_step(mut d)
+    let _ = d.on_peer_message(pe, .Update(tv_unreach("65001:9", "10.1.0.0/16")?), 11u64)
+    let work: Vec<FibOp> = d.fib_take_work(1_000u64)
+    assert work.len() == 1u64
+    d.fib_done([(work[0u64].clone(), 16)])
+    assert ft_vpn_step(mut d) == []
+    d.last_tick_ms = 60_000u64
+    assert ft_vpn_step(mut d) == ["del 100 10.1.0.0/16"]
+    assert ft_vpn_step(mut d) == []
+}
+
+test "kernel routes: our VRF device is made again for another table" {
+    let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
+    let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
+    let _ = ft_vpn_step(mut d)
+    let s: KernelSnapshot = KernelSnapshot { links: [KernelLink { index: 7u32, name: "red", up: true, vrf_table: .Some(100u32) }] }
+    d.fib_load(s.clone())
+    let _ = ft_vpn_step(mut d)
+    assert d.delete_vrf("red")
+    let _ = tv_add(mut d, "red", 101u32, "65001:1", ["65001:1"], [])?
+    d.fib_load(move s)
+    let ops: Vec<str> = ft_vpn_step(mut d)
+    assert ops.contains("unvrf 7") && ops.contains("vrf red 101") && ops.contains("guard 101 false")
+}
+
+test "unnumbered: a renamed interface or a connection attempt to an old address ends" {
+    let d: DaemonState = ut_daemon()?
+    let s: KernelSnapshot = ut_tables([(2u32, UT_PEER, 2u16), (3u32, UT_PEER, 2u16)])?
+    s.links[0u64].name = "wan0"
+    let _ = d.unnumbered_update(s, 300u64)
+    assert !d.peers[0u64].connected && d.peers[1u64].connected
+    let e: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert e.add_peer(ut_config("eth0", 0u32))
+    let _ = e.unnumbered_update(ut_tables([(2u32, UT_PEER, 2u16)])?, 100u64)
+    e.peers[0u64].dialing = true
+    let _ = e.unnumbered_update(ut_tables([(2u32, "fe80::9", 2u16)])?, 200u64)
+    assert !e.peers[0u64].dialing
+}
+
+test "BMP: a snapshot has the routes of every family, and an End-of-RIB for each" {
+    let d: DaemonState = tv_daemon()?
+    let _ = d.on_peer_message(parse_ipv4("10.0.0.2")?, .Update(tv_reach("65001:9", "10.1.0.0/16", 77u32, ["65001:1"], 100u32)?), 10u64)
+    let s: BmpPeerSnapshot = d.bmp_snapshot(0u64, 20u64, "post")
+    let (vpn, frames): (u64, u64) = (0u64, 0u64)
+    loop {
+        let .Some(f) = s.frame(frames) else { break }
+        if std.enc.hex_str(f.view_of()).contains("0000fde9000000090a01") { vpn += 1u64 }
+        frames += 1u64
+    }
+    // IPv4, IPv6 and the six other families.
+    assert vpn == 1u64 && frames == 9u64
+}
+
+test "policies: the gRPC API refuses to take away the policy of a peer group" {
+    let d: DaemonState = pg_daemon(PG_CONFIG)?
+    assert (try d.policy.upsert_policy(RoutePolicy { name: "p", statements: [] })) is .Ok(_)
+    d.peer_groups[0u64].settings.import_policies = .Some(["p"])
+    assert d.delete_policy("p") is .Err(user) && user == "peer group edge"
+    assert (try d.grpc_set_policies(api.SetPoliciesRequest {})) is .Err(s) && s.code is .FailedPrecondition
+    assert d.policy.has_policy("p")
+}

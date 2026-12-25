@@ -1,0 +1,166 @@
+/// Sockets for neighbors in a VRF that has its own routing table. They are bound to the VRF device, so
+/// two VRFs can have neighbors with the same address, and each one only reaches its own VRF.
+namespace bloodybgp
+
+/// How often to look for VRF devices that came or went.
+const VRF_LISTENER_CHECK_MS: u64 = 1_000u64
+const VRF_LISTEN_BACKLOG: i32 = 128
+
+/// Accepts the connections of one VRF.
+linear struct VrfListener {
+    token: u64,
+    fd: std.os.Fd,
+    table: u32,
+    device: str,
+    applied: Vec<Md5Key>,
+}
+
+fn close_vrf_listener(move l: VrfListener) needs { std.sys.Net } {
+    let VrfListener { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Name of the Linux device of a VRF. It is that of the VRF, unless the table has another one.
+fn DaemonState.vrf_device(d: DaemonState, table: u32) -> str {
+    for l in d.fib.links { if l.vrf_table == .Some(table) { return l.name.clone() } }
+    for v in d.vrfs { if v.id == table && table != 0u32 { return v.name.clone() } }
+    ""
+}
+
+/// Routing tables with neighbors, and their devices.
+fn DaemonState.vrf_listeners_wanted(d: DaemonState) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    for i in 0u64..d.peers.len() {
+        let table: u32 = d.address_table(i)
+        let known: bool = table == 0u32
+        for (t, _) in out { known = known || t == table }
+        if !known { out.push((table, d.vrf_device(table))) }
+    }
+    out
+}
+
+/// Connections to any address of the VRF, IPv4 and IPv6 where the system has it.
+fn open_vrf_socket(device: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.os.Libc, SockOptBytes } fails { std.os.Errno } {
+    let kind: i32 = std.os.SOCK_STREAM | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC
+    // Without IPv6 in the kernel: only IPv4.
+    let (raw, v6): (i32, bool) = match (try std.os.Libc.socket(std.os.AF_INET6, kind, 0)) {
+        .Ok(n) => (n, true),
+        .Err(_) => (std.os.Libc.socket(std.os.AF_INET, kind, 0)?, false),
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let ready: Result<(), std.os.Errno> = try {
+        std.os.fcntl_nonblocking(raw, true)?
+        bfd_bind_device(fd, device)?
+        nl_option(raw, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1u32)?
+        if v6 { nl_option(raw, IPPROTO_IPV6, bfd_sock_names(true).v6only, 0u32)? }
+        let (sa, len): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(bfd_socket_addr(if v6 { .V6(V6_UNSPECIFIED) } else { .V4(0u32) }, port))
+        let _ = std.os.Libc.bind(raw, sa, len)?
+        let _ = std.os.Libc.listen(raw, VRF_LISTEN_BACKLOG)?
+    }
+    if ready is .Err(std.os.Errno { code }) {
+        std.sys.Net.close_quiet(move fd)
+        fail std.os.Errno { code }
+    }
+    fd
+}
+
+/// Whether the socket still belongs to the device. One of a deleted device never accepts again, also
+/// when a device with the same name comes back.
+fn bound_to_device(fd: std.os.Fd, device: str) -> bool needs { std.os.Libc } {
+    let got: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let len: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    if (try std.os.Libc.getsockopt(fd.borrow().raw_fd(), SOL_SOCKET_LINUX, SO_BINDTODEVICE_LINUX, mut got, mut len)) is .Err(_) { return false }
+    let name: Vec<u8> = []
+    for i in 0u64..std.num.min(len.len.to_u64(), 128u64) {
+        if got.bytes[i] == 0u8 { break }
+        name.push(got.bytes[i])
+    }
+    name == std.bytes.of_str(device).view_of().to_vec()
+}
+
+/// Open and close listeners as VRFs, their devices and their neighbors come and go.
+fn sync_vrf_listeners(
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    mut poller: std.sys.Poller,
+    mut listeners: Vec<VrfListener>,
+    port: u16,
+    mut next_token: u64,
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc, SockOptBytes } {
+    let want: Vec<(u32, str)> = std.sync.Shared.with_mutex(store, { d => d.vrf_listeners_wanted() })
+    let i: u64 = 0u64
+    while i < std.Vec.len_linear<VrfListener>(listeners) {
+        let keep: bool = false
+        for (table, device) in want {
+            let l: VrfListener = std.Vec.view_linear<VrfListener>(listeners)[i]
+            keep = keep || (l.table == table && l.device == device && bound_to_device(l.fd, device))
+        }
+        if keep {
+            i += 1u64
+            continue
+        }
+        let gone: VrfListener = std.Vec.swap_remove<VrfListener>(mut listeners, i) catch { std.NotFound => break, }
+        let _ = try std.sys.Poll.deregister_fd(mut poller, gone.fd.borrow())
+        close_vrf_listener(move gone)
+    }
+    for (table, device) in want {
+        let open: bool = false
+        for l in std.Vec.view_linear<VrfListener>(listeners) { open = open || l.table == table }
+        if open { continue }
+        let opened: Result<std.os.Fd, std.os.Errno> = try open_vrf_socket(device, port)
+        match move opened {
+            .Ok(fd) => {
+                let token: u64 = next_token
+                next_token += 1u64
+                if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                std.Vec.push_linear<VrfListener>(mut listeners, VrfListener { token, fd, table, device: device.clone(), applied: [] })
+            },
+            .Err(std.os.Errno { code }) => std.sync.Shared.with_mutex(store, { mut d => d.note_vrf_listener_error(table, "no connections from the neighbor: VRF device $device: ${errno_text(code)}") }),
+        }
+    }
+}
+
+fn DaemonState.note_vrf_listener_error(mut d: DaemonState, table: u32, why: str) {
+    for i in 0u64..d.peers.len() {
+        if d.address_table(i) == table && !d.peers[i].connected && d.peers[i].fsm.last_error != why { d.peers[i].fsm.last_error = why.clone() }
+    }
+}
+
+/// Give the listeners the TCP MD5 keys of their neighbors.
+fn sync_vrf_listener_keys(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut listeners: Vec<VrfListener>) needs { std.sys.Net, std.os.Libc, SockOptBytes } {
+    for i in 0u64..std.Vec.len_linear<VrfListener>(listeners) {
+        let l: VrfListener = std.Vec.swap_remove<VrfListener>(mut listeners, 0u64) catch { std.NotFound => break, }
+        let table: u32 = l.table
+        let (want, gtsm): (Vec<Md5Key>, bool) = std.sync.Shared.with_mutex(store, { d => (d.neighbor_md5_keys(table), d.table_uses_ttl_security(table)) })
+        set_listener_ttl(l.fd, gtsm)
+        for (key, code) in sync_listener_md5(l.fd, want, mut l.applied) {
+            let addr: std.sys.SocketAddr = key.addr
+            std.sync.Shared.with_mutex(store, { mut d =>
+                for p in 0u64..d.peers.len() {
+                    if d.address_table(p) == table && d.peers[p].transport_addr() == .Some(addr) { d.peers[p].fsm.last_error = "cannot install TCP MD5 key (errno $code)" }
+                }
+            })
+        }
+        std.Vec.push_linear<VrfListener>(mut listeners, move l)
+    }
+}
+
+fn DaemonState.table_uses_ttl_security(d: DaemonState, table: u32) -> bool {
+    for i in 0u64..d.peers.len() { if d.peers[i].config.ttl_security > 0u8 && d.address_table(i) == table { return true } }
+    false
+}
+
+/// The routing table that a poll token accepts connections for: 0 for the main listener. `None` if the
+/// token is not a listener.
+fn listener_table(listeners: Vec<VrfListener>, token: u64) -> Option<u32> {
+    if token == 0u64 { return .Some(0u32) }
+    for l in std.Vec.view_linear<VrfListener>(listeners) { if l.token == token { return .Some(l.table) } }
+    .None
+}
+
+fn accept_in_table(main: std.os.Fd, listeners: Vec<VrfListener>, token: u64) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    for l in std.Vec.view_linear<VrfListener>(listeners) { if l.token == token { return std.sys.Net.accept_nonblocking(l.fd)? } }
+    std.sys.Net.accept_nonblocking(main)?
+}

@@ -264,7 +264,7 @@ test "deleting an attached export policy stops advertisements" {
     assert out.is_empty()
 }
 
-test "ROA refresh is limited to real changes and RPKI-aware peers" {
+test "RFC 9324: a ROA change asks no peer for its routes" {
     let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
     let a: u32 = parse_ipv4("10.0.0.2")?
     mk_established_peer(mut d, a, 65002u32, false, 10u64)
@@ -278,14 +278,11 @@ test "ROA refresh is limited to real changes and RPKI-aware peers" {
     })?
     assert d.set_peer_policy(a, ["rov"], [], true, true) is .Ok(true)
     let _ = d.drain_peer_outbox(a)
-    // Same ROA again: table unchanged, so no refresh.
-    assert d.add_static_roa(RoaDto { prefix: "203.0.113.0/24", asn: 65002u32 }) is .Ok(_)
-    let (unchanged, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
-    assert unchanged.is_empty()
-    // New ROA: refresh both families.
-    assert d.add_static_roa(RoaDto { prefix: "198.51.100.0/24", asn: 65002u32 }) is .Ok(_)
-    let (changed, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
-    assert changed.len() == 2u64
+    for prefix in ["203.0.113.0/24", "198.51.100.0/24"] {
+        assert d.add_static_roa(RoaDto { prefix: prefix.clone(), asn: 65002u32 }) is .Ok(_)
+        let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(a)
+        assert out.is_empty()
+    }
 }
 
 test "stale connections cannot disturb a newer session" {

@@ -22,7 +22,7 @@ One token protects the two APIs. A token has 16 to 4096 visible ASCII characters
 2. Start the daemon with the token file:
 
    ```sh
-   BLOODYBGP_API_TOKEN_FILE=/etc/bloodybgp.token ./bloodybgp
+   sudo BLOODYBGP_API_TOKEN_FILE=/etc/bloodybgp.token ./bloodybgp
    ```
 
 The configuration file can contain `api_token_file` or `api_token`. Do not use the two fields together.
@@ -71,7 +71,7 @@ BloodyBGP does not show the token in logs, errors, metrics, or the exported conf
 2. Start the daemon with the two files:
 
    ```sh
-   BLOODYBGP_GRPC_TLS_CERT=server.pem BLOODYBGP_GRPC_TLS_KEY=server.key ./bloodybgp
+   sudo BLOODYBGP_GRPC_TLS_CERT=server.pem BLOODYBGP_GRPC_TLS_KEY=server.key ./bloodybgp
    ```
 
 3. Connect with TLS:

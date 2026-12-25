@@ -206,6 +206,16 @@ BloodyBGP does not read routes from OSPF or IS-IS.
 
 A next hop from an export policy has priority. A route that you added keeps its next hop.
 
+These RFCs apply to L3VPN and EVPN routes that go to an external peer:
+
+- RFC 4271, section 5.1.3, recommends the own address as the default next hop.
+- RFC 8277, section 3.2.2, is stricter for routes with a label. If a router changes the next hop, the route must have a label that is valid at the new next hop.
+- RFC 4364, section 10, method (c), keeps the next hop between route reflectors of different AS numbers.
+
+BloodyBGP does not make new labels for the routes of other routers. With its own address and the old label, the traffic would be lost. Thus, it keeps the next hop and the label, as in method (c). Method (b) of RFC 4364, with a new label at the AS border, is not available.
+
+> **Caution:** Set `next_hop` to `self` for L3VPN or EVPN only if the router with this address accepts the labels in the routes. If it does not, the traffic is lost.
+
 ## Prefix-SID and SRv6
 
 The Prefix-SID attribute stays in the AS by default (RFC 8669). BloodyBGP sends it to internal peers. It ignores the attribute from external peers.
@@ -253,14 +263,14 @@ Routes with SRv6 services do not operate without this attribute. If such routes 
 - ADD-PATH operates only for unicast routes.
 - An L3VPN route has a maximum of one label.
 - EVPN route types 6 to 8 (RFC 9251) are not supported.
-- Only IPv4 unicast routes can have an IPv6 next hop (RFC 8950). VPN routes cannot.
+- Only IPv4 unicast routes can have an IPv6 next hop (RFC 8950). BloodyBGP does not send an L3VPN route with an IPv4 prefix if a policy gives it an IPv6 next hop.
 
 ## Differences from GoBGP and RustyBGP
 
 | Subject | GoBGP and RustyBGP | BloodyBGP | Cause |
 |---|---|---|---|
 | L3VPN labels | A stack of labels is permitted | One label | RFC 8277: a stack needs a capability that no router offers |
-| Next hop to an external peer (L3VPN, EVPN) | Own address | Not changed | The label belongs to the first next hop |
+| Next hop to an external peer (L3VPN, EVPN) | Own address, with the label of the other router | Not changed | RFC 8277. Refer to [Next hop](#next-hop) |
 | `self` | Local address of the session | Router ID | Not dependent on the session |
 | Prefix-SID to an external peer | Sent | Not sent by default | RFC 8669 |
 | MAC mobility | GoBGP uses it only for its own routes. RustyBGP uses it for the best route | Used for the best route, with all rules of the RFC | RFC 7432 |

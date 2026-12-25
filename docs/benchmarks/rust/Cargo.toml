@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 tikv-jemallocator = "0.7"
-rustybgp-packet = { path = "../work/rustybgp/packet" }
-rustybgp-table = { path = "../work/rustybgp/table" }
+rustybgp-packet = { path = "../../../.blood/bench/rustybgp/packet" }
+rustybgp-table = { path = "../../../.blood/bench/rustybgp/table" }
 
 [profile.release]
 lto = true

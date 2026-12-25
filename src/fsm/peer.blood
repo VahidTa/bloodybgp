@@ -114,8 +114,8 @@ pub struct PeerConfig {
     pub peer_group: str = "",
     /// Interface of an unnumbered neighbor, which is found by its link-local address.
     pub interface: str = "",
-    /// Exchange IPv4 routes with an IPv6 next hop (RFC 8950).
-    pub extended_next_hop: bool = false,
+    /// Exchange IPv4 routes with an IPv6 next hop (RFC 8950). Not set: on an IPv6 session only.
+    pub extended_next_hop: Option<bool> = .None,
     /// The neighbor is a client of this route server (RFC 7947).
     pub route_server_client: bool = false,
     /// Graceful Restart also after a NOTIFICATION and an expired hold timer (RFC 8538).
@@ -133,15 +133,28 @@ pub struct PeerConfig {
     pub bfd_min_rx_ms: u32 = BFD_INTERVAL_DEFAULT_MS,
     pub bfd_multiplier: u8 = BFD_MULTIPLIER_DEFAULT,
     pub bfd_multihop: bool = false,
+    /// VRF that the neighbor belongs to, a customer router then, and its IPv4 address. `peer_ip` is an
+    /// internal key in that case.
+    pub vrf: str = "",
+    pub vrf_ip: u32 = 0u32,
+    /// In a VRF: mark routes with this site, and never send the neighbor routes that have the mark.
+    pub site_of_origin: Option<ExtCommunity> = .None,
+    /// In a VRF: replace the neighbor's AS in AS_PATH by our own, for sites that share an AS.
+    pub as_override: bool = false,
 }
 
-/// Canonical string form of the peer's transport IP address (IPv4 or IPv6).
+/// Name of the peer: its transport IP address (IPv4 or IPv6), with `@vrf` behind it in a VRF.
 /// An unnumbered peer is known by its interface.
 pub fn PeerConfig.addr_str(c: PeerConfig) -> str {
     if c.is_unnumbered() { return c.interface.clone() }
+    if c.vrf.is_empty() { c.ip_text() } else { "${c.ip_text()}@${c.vrf}" }
+}
+
+/// The address alone.
+pub fn PeerConfig.ip_text(c: PeerConfig) -> str {
     match c.peer_ip_v6 {
         .Some(v6) => format_ipv6(v6),
-        .None => format_ipv4(c.peer_ip),
+        .None => format_ipv4(c.v4_address()),
     }
 }
 
@@ -154,7 +167,7 @@ pub fn PeerConfig.socket_addr(c: PeerConfig) -> std.sys.SocketAddr {
             scope_id: 0u32,
         },
         .None => std.sys.SocketAddr.V4 {
-            ip: std.sys.Ipv4Addr.from_bits(c.peer_ip),
+            ip: std.sys.Ipv4Addr.from_bits(c.v4_address()),
             port: c.peer_port,
         },
     }
@@ -411,6 +424,12 @@ fn reset_to_idle(mut f: PeerFsm, move reason: str, mut actions: Vec<FsmAction>) 
 /// Process one [[FsmEvent]] and return the resulting [[FsmAction]]s.
 pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmAction> {
     let actions: Vec<FsmAction> = []
+    // What a peer still sends on a connection that is about to close changes nothing (RFC 4271 §8.2.2,
+    // Idle: events 9-12 and 15-28). An answer would go out before the NOTIFICATION that says why.
+    if f.state is .Idle && (ev is .RecvOpen(_) || ev is .RecvKeepalive || ev is .RecvUpdate(_) || ev is .RecvNotification(_) || ev is .RecvRouteRefresh(_)) {
+        f.msg_in += 1u64
+        return actions
+    }
     match ev {
         .ManualStop => {
             if !(f.state is .Idle) {

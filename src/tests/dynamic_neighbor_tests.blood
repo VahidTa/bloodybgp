@@ -328,7 +328,7 @@ test "dynamic neighbor: the listener gets a key for the prefix, and TTL security
 
 /// Connect to a daemon with this configuration and send an OPEN of AS `asn` and a KEEPALIVE. Returns the
 /// number of neighbors and of established sessions after a moment.
-fn dn_live(cfg: str, addr: str, asn: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Random, SockOptBytes, BfdSys } {
+fn dn_live(cfg: str, addr: str, asn: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Random, SockOptBytes, BfdSys, std.Unsafe } {
     let .Ok(bind) = (try parse_ip_socket_addr(addr, 0u16)) else { return (99u64, 0u64) }
     let .Ok(listener) = (try std.sys.Net.listen(bind, std.sys.ListenOptions {})) else { return (99u64, 0u64) }
     defer std.sys.Net.close_quiet(move listener)
@@ -359,7 +359,7 @@ fn dn_live(cfg: str, addr: str, asn: u32) -> (u64, u64) needs { std.sys.Net, std
 }
 
 test "dynamic neighbor: a live connection makes the neighbor and the session" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe, std.tasks.PoolTasks } {
         let cfg: str = r#"{"peer_groups":[{"name":"g"},{"name":"h","remote_as":65002}],"dynamic_neighbors":[{"prefix":"PREFIX","peer_group":"GROUP"}]}"#
         let any: str = cfg.replace("PREFIX", "127.0.0.0/8").replace("GROUP", "g")
         assert dn_live(any, "127.0.0.1", 65009u32) == (1u64, 1u64)

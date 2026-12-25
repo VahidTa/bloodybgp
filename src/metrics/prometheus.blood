@@ -38,7 +38,7 @@ pub fn render_prometheus_metrics(d: DaemonState) -> str {
     prom_line(mut out, "# HELP bloodybgp_peer_prefixes Live Adj-RIB-In prefixes learned from peer.")
     prom_line(mut out, "# TYPE bloodybgp_peer_prefixes gauge")
     for p in d.peers {
-        let pip_s: str = if p.config.is_unnumbered() { p.config.interface.clone() } else { format_ipv4(p.config.peer_ip) }
+        let pip_s: str = p.addr_text()
         let ras: u32 = p.peer_as()
         let up: u8 = if p.fsm.state is .Established { 1u8 } else { 0u8 }
         prom_line(mut out, "bloodybgp_peer_up{peer=\"$pip_s\",remote_as=\"$ras\"} $up")
@@ -46,6 +46,10 @@ pub fn render_prometheus_metrics(d: DaemonState) -> str {
         prom_line(mut out, "bloodybgp_peer_messages_out_total{peer=\"$pip_s\",remote_as=\"$ras\"} ${p.fsm.msg_out}")
         let p4: u64 = d.rib.v4.count_from(p.config.peer_ip) + d.rs_rib.v4.count_from(p.config.peer_ip)
         let p6: u64 = d.rib.v6.count_from(p.config.peer_ip) + d.rs_rib.v6.count_from(p.config.peer_ip)
+        if !p.config.vrf.is_empty() {
+            p4 = d.fam_rib.peer_keys(p.config.peer_ip, family_bit(FAM_VPNV4), false).len()
+            p6 = d.fam_rib.peer_keys(p.config.peer_ip, family_bit(FAM_VPNV6), false).len()
+        }
         prom_line(mut out, "bloodybgp_peer_prefixes{peer=\"$pip_s\",family=\"ipv4\"} $p4")
         prom_line(mut out, "bloodybgp_peer_prefixes{peer=\"$pip_s\",family=\"ipv6\"} $p6")
     }

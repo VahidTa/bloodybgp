@@ -35,8 +35,8 @@ fn DaemonState.lacks_required_policy(d: DaemonState, idx: u64, own: Vec<str>, ow
     if !d.ebgp_requires_policy || d.peers[idx].fsm.is_ibgp() || !own.is_empty() {
         return false
     }
-    // Global policies apply only to peers without settings of their own.
-    !own_default_accept || global.is_empty()
+    // Global policies apply only to peers without settings of their own, and never to a route server client.
+    !own_default_accept || global.is_empty() || d.peers[idx].config.route_server_client
 }
 
 fn DaemonState.import_blocked_by_rfc8212(d: DaemonState, idx: u64) -> bool {
@@ -53,7 +53,7 @@ fn DaemonState.drop_routes_without_policy(mut d: DaemonState) {
     for i in 0u64..d.peers.len() {
         if d.import_blocked_by_rfc8212(i) {
             let ip: u32 = d.peers[i].config.peer_ip
-            d.drop_unicast_routes(ip)
+            if d.has_all_received(i) { d.reapply_received(i, false) } else { d.drop_unicast_routes(ip) }
             d.drop_family_routes(ip)
         }
     }
@@ -131,7 +131,7 @@ pub fn DaemonState.restartable_session(d: DaemonState, peer_ip: u32) -> u64 {
 
 /// Decide between the current connection and a second, inbound one that has sent a valid OPEN with
 /// `remote_id` and `remote_as`. `restart_of` comes from [[DaemonState.restartable_session]] when it was accepted.
-pub fn DaemonState.judge_candidate(d: DaemonState, peer_ip: u32, remote_id: u32, restart_of: u64, waited_ms: u64) -> CandidateVerdict {
+pub fn DaemonState.judge_candidate(d: DaemonState, peer_ip: u32, remote_id: u32, restart_of: u64, waited_ms: u64, remote_as: u32 = 0u32) -> CandidateVerdict {
     let .Some(i) = d.find_peer_index(peer_ip) else { return .Reject }
     if d.peers[i].config.admin_down {
         return .Reject
@@ -139,7 +139,7 @@ pub fn DaemonState.judge_candidate(d: DaemonState, peer_ip: u32, remote_id: u32,
     if !d.peers[i].connected {
         return .Promote
     }
-    let ours_wins: bool = outbound_wins_collision(d.local.router_id, d.local.local_as, remote_id, d.peers[i].peer_as())
+    let ours_wins: bool = outbound_wins_collision(d.local.router_id, d.local.local_as, remote_id, if remote_as != 0u32 { remote_as } else { d.peers[i].peer_as() })
     match d.peers[i].fsm.state {
         .Established => if restart_of != 0u64 && restart_of == d.peers[i].session_id { .Promote } else { .Reject },
         // Two connections opened by the peer: IDs cannot tell them apart, so the one further along stays.
@@ -200,13 +200,73 @@ pub fn DaemonState.set_session_endpoints(mut d: DaemonState, peer_ip: u32, local
     }
 }
 
-/// Our IPv4 next hop towards a peer: the session's own address. An IPv6 session has none, so the
-/// router ID stands in.
+/// Our IPv4 addresses that an IPv6 session can use, read when the session starts.
+@derive(Copy, Eq, Show)
+pub struct SessionV4 {
+    /// An IPv4 address of the interface that the session uses, or 0.
+    pub interface: u32 = 0u32,
+    /// The router ID is an address of this host. It need not be one (RFC 6286 §2.1).
+    pub router_id_ok: bool = false,
+}
+
+/// Pick them from the addresses of this host.
+fn pick_session_v4(addrs: Vec<KernelAddr>, local: RemotePeerAddr, router_id: u32) -> SessionV4 {
+    let out: SessionV4 = SessionV4 {}
+    let index: u32 = 0u32
+    match local {
+        .V4(_) => return out,
+        .V6Link { ifindex, .. } => index = ifindex,
+        .V6(ip) => for a in addrs { if a.addr.v6 && a.addr.hi == ip.hi && a.addr.lo == ip.lo { index = a.index } },
+    }
+    for a in addrs {
+        if a.addr.v6 || a.addr.is_loopback() { continue }
+        let ip: u32 = a.addr.lo.to_u32()
+        out.router_id_ok = out.router_id_ok || ip == router_id
+        if a.index == index && index != 0u32 && out.interface == 0u32 { out.interface = ip }
+    }
+    out
+}
+
+/// Read them for a connection. Only Linux tells; elsewhere there are none.
+fn session_v4(local: Option<(RemotePeerAddr, u16)>, router_id: u32) -> SessionV4 needs { std.os.Libc, SockOptBytes, std.sys.Net, std.tasks.Tasks } {
+    let .Some((addr, _)) = local else { return SessionV4 {} }
+    if !addr.is_v6() { return SessionV4 {} }
+    let s: KernelSnapshot = KernelSnapshot {}
+    let _ = try {
+        let q: NlRequests = NlRequests { fd: open_netlink([])?, seq: 0u32 }
+        defer close_requests(move q)
+        q.dump(RTM_GETADDR, AF_UNSPEC, mut s)?
+    }
+    pick_session_v4(s.addrs, addr, router_id)
+}
+
+fn router_id_of(store: std.sync.Shared<std.sync.Mutex<DaemonState>>) -> u32 {
+    std.sync.Shared.with_mutex(store, { d => d.local.router_id })
+}
+
+fn DaemonState.set_session_v4(mut d: DaemonState, peer_ip: u32, own: SessionV4) {
+    if d.find_peer_index(peer_ip) is .Some(i) { d.peers[i].own_v4 = own }
+}
+
+/// Our IPv4 next hop towards a peer: the session's own address. An IPv6 session has none, so an IPv4
+/// address of the same interface stands in (RFC 4271 §5.1.3). An external peer one hop away accepts
+/// nothing else (§6.3); for others the router ID will do if it is an address of ours. 0 for none.
 pub fn DaemonState.session_self_v4(d: DaemonState, idx: u64) -> u32 {
+    let own: SessionV4 = d.peers[idx].own_v4
+    let near: bool = !d.peers[idx].fsm.is_ibgp() && d.peers[idx].config.multihop_ttl == 0u8
     match d.peers[idx].local_addr {
         .Some(.V4(ip)) => ip,
-        _ => d.local.router_id,
+        .None => d.local.router_id,
+        _ => if own.interface != 0u32 { own.interface } else if own.router_id_ok && !near { d.local.router_id } else { 0u32 },
     }
+}
+
+/// Say why a peer does not get the IPv4 routes that need our own address.
+fn DaemonState.note_missing_v4_hop(mut d: DaemonState, idx: u64) {
+    if !d.peers[idx].fsm.supports_ipv4 || d.is_rs_client(d.peers[idx].config.peer_ip) { return }
+    let own: OwnHops = d.session_hops(idx)
+    if own.v4 != 0u32 || own.ext_v4 { return }
+    d.log("no IPv4 next hop for ${d.peers[idx].addr_text()}: the peer does not accept IPv6 next hops, and our interface has no IPv4 address; IPv4 routes that need our address are not sent")
 }
 
 /// Our IPv6 next hop towards a peer: the session's own address, IPv4-mapped on an IPv4 session as
@@ -254,8 +314,10 @@ fn DaemonState.screen_update(d: DaemonState, idx: u64, u: UpdateMessage) -> Opti
     let own4: Option<u32> = if d.peers[idx].local_addr is .Some(.V4(ip)) { .Some(ip) } else { .None }
     let own6: Option<Ipv6Addr> = if d.peers[idx].local_addr is .Some(.V6(ip)) { .Some(ip) } else { .None }
     let ifindex: u32 = d.session_ifindex(idx)
-    let peer4: u32 = if d.peers[idx].config.peer_ip_v6 is .None && !d.peers[idx].config.is_unnumbered() { d.peers[idx].config.peer_ip } else { 0u32 }
+    let peer4: u32 = if d.peers[idx].config.peer_ip_v6 is .None && !d.peers[idx].config.is_unnumbered() { d.peers[idx].config.v4_address() } else { 0u32 }
     let peer_loopback: bool = peer4 >> 24u32 == 127u32 || d.peers[idx].config.peer_ip_v6 == .Some(Ipv6Addr { hi: 0u64, lo: 1u64 })
+    // In a VRF, somebody else can have that address.
+    let router_id: u32 = if d.peers[idx].config.vrf.is_empty() { d.local.router_id } else { 0u32 }
     let bad4: bool = false
     let bad6: bool = false
     let no_v6: bool = false
@@ -265,10 +327,10 @@ fn DaemonState.screen_update(d: DaemonState, idx: u64, u: UpdateMessage) -> Opti
                 let (ip, far): (u32, Option<Box<Hop6>>) = v4_hop_from_wire(raw.view_of(), ifindex)
                 bad4 = match unbox_hop6(far) {
                     .Some(h) => hop6_unusable(h, d.session_hops(idx), peer_loopback),
-                    .None => v4_next_hop_unusable(ip, own4, d.local.router_id, peer4),
+                    .None => v4_next_hop_unusable(ip, own4, router_id, peer4),
                 }
             },
-            .NextHop(nh) if u.mp_v4 == 0u64 => bad4 = !u.nlri.is_empty() && v4_next_hop_unusable(nh, own4, d.local.router_id, peer4),
+            .NextHop(nh) if u.mp_v4 == 0u64 => bad4 = !u.nlri.is_empty() && v4_next_hop_unusable(nh, own4, router_id, peer4),
             .MpReachNlri { afi, safi, next_hop, nlri } if afi == AFI_IPV6 && safi == SAFI_UNICAST && !nlri.is_empty() => {
                 no_v6 = !d.peers[idx].fsm.supports_ipv6
                 if ifindex != 0u32 {

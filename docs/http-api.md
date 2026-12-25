@@ -41,6 +41,8 @@ curl -X POST http://127.0.0.1:8080/peers -H "Content-Type: application/json" \
 
 For an [unnumbered peer](unnumbered.md), send `interface` and not `peer_ip`. In the paths, `{ip}` is then the name of the interface.
 
+For a peer in a [VRF](vrf.md#connect-a-customer-router), also send `vrf`. In the paths, `{ip}` is then `<ip>@<vrf>`, for example `192.168.1.2@red`.
+
 ### Change a peer
 
 Send only the fields that you want to change:
@@ -56,12 +58,12 @@ The answer has three fields:
 |---|---|
 | `peer` | The peer with its new settings |
 | `session_reset` | `true` if the change reset the session |
-| `needs_soft_reset_in` | `true` if you must reset the session to apply the new import policy |
+| `needs_soft_reset_in` | `true` if you must reset the session to apply the new import policy to the routes that are not unicast routes |
 
 - To change the settings of a dynamic neighbor, change its group.
 - To remove a list, send an empty list.
 - To remove the password, send an empty `auth_password`.
-- You cannot change `peer_ip` or `admin_down`. Use the paths `enable` and `disable` for the second one.
+- You cannot change `peer_ip`, `vrf`, or `admin_down`. Use the paths `enable` and `disable` for the last one.
 - If one field is not correct, nothing changes.
 
 ### Graceful Restart of a peer
@@ -136,7 +138,7 @@ The other address families have different fields. Refer to [Address families](ad
 |---|---|---|---|
 | `GET` | `/vrfs` | Show the VRFs | 200 |
 | `POST` | `/vrfs` | Add a VRF | 201 |
-| `DELETE` | `/vrfs/{name}` | Remove a VRF and the routes that you added to it | 204 |
+| `DELETE` | `/vrfs/{name}` | Remove a VRF and the routes that you added to it. If the VRF has peers, the status is 409 | 204 |
 | `GET` | `/vrfs/{name}/rib` | Show the best routes of a VRF | 200 |
 
 ```sh
@@ -156,6 +158,8 @@ To add a route to a VRF, or to remove it, use `/rib` with the field `vrf`. Refer
 | `GET` | `/policies` | Show the policies | 200 |
 | `POST` | `/policies` | Add or replace a policy | 201 |
 | `DELETE` | `/policies/{name}` | Remove a policy | 204 |
+
+You cannot remove a prefix set that a policy uses, or a policy that a peer, a peer group, or the global lists use. The status is then 409, and the message tells you the user. If there is a special character in the name, encode it in the path, for example `%20` for a space.
 
 The JSON format is the same as in the configuration file. Refer to [Route policies](route-policies.md).
 

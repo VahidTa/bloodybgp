@@ -29,6 +29,8 @@ pub struct BmpPeerMeta {
     pub peer_ip_v6: Option<Ipv6Addr> = .None,
     /// Our address on an IPv6 session (Peer Up).
     pub local_ip_v6: Option<Ipv6Addr> = .None,
+    /// Route distinguisher of the VRF that the peer belongs to.
+    pub rd: Option<u64> = .None,
 }
 
 /// JSON request body for `POST /bmp`.
@@ -98,11 +100,12 @@ fn push_bmp_ipv4_as_v6(ip: u32, mut out: std.bytes.Bytes) {
     out.push_u32_be(ip)
 }
 
-/// Append the 42-byte RFC 7854 §4.2 Per-Peer Header (Global Instance Peer, IPv4).
+/// Append the 42-byte RFC 7854 §4.2 Per-Peer Header .
 fn push_bmp_per_peer_header(peer: BmpPeerMeta, post_policy: bool, ts_ms: u64, mut out: std.bytes.Bytes) {
-    out.push_byte(0u8) // Peer Type: Global Instance Peer
+    // Peer Type: RD Instance Peer in a VRF, Global Instance Peer otherwise.
+    out.push_byte(if peer.rd is .Some(_) { 1u8 } else { 0u8 })
     out.push_byte((if post_policy { BMP_PEER_FLAG_POST_POLICY } else { 0u8 }) | (if peer.peer_ip_v6 is .Some(_) { BMP_PEER_FLAG_IPV6 } else { 0u8 }))
-    out.push_u64_be(0u64) // Peer Distinguisher
+    out.push_u64_be(peer.rd ?? 0u64) // Peer Distinguisher
     match peer.peer_ip_v6 {
         .Some(ip6) => ip6.push_bytes(mut out),
         .None => push_bmp_ipv4_as_v6(peer.peer_ip, mut out),

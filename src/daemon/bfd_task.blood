@@ -5,9 +5,10 @@ namespace bloodybgp
 /// `recvmsg` is the only way to get the TTL of a UDP packet: `IP_MINTTL` works for TCP only, and
 /// `std` returns no ancillary data. Linux and macOS.
 shareable extern service BfdSys {
-    fn recvmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
-    /// Address of a buffer, if its first byte is `byte`.
-    fn address(@ptr buf: [u8], byte: i32, len: u64) -> u64 = "memchr";
+    /// `msg` points to a `struct msghdr`, see [[BfdBuffer]].
+    fn recvmsg(fd: i32, msg: Option<std.ffi.MutPtr<u64>>, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn calloc(count: u64, size: u64) -> Option<std.ffi.MutPtr<u64>> = "calloc";
+    fn free(p: Option<std.ffi.MutPtr<u64>>) = "free";
 }
 
 /// First source port, and how many there are (RFC 5881 §4).
@@ -22,14 +23,78 @@ const BFD_REPORT_US: u64 = 500_000u64
 /// Packets read from one socket before the timers are looked at again.
 const BFD_ROUND: u64 = 2_048u64
 
-/// Parts of the buffer for `recvmsg`: `struct msghdr`, `struct iovec`, sender, ancillary data, payload.
-const BFD_IOV_AT: u64 = 64u64
-const BFD_NAME_AT: u64 = 80u64
-const BFD_NAME_LEN: u64 = 32u64
-const BFD_CONTROL_AT: u64 = 112u64
-const BFD_CONTROL_LEN: u64 = 144u64
-const BFD_DATA_AT: u64 = 256u64
-const BFD_DATA_LEN: u64 = 256u64
+/// Parts of a [[BfdBuffer]], in words of 8 bytes: `struct msghdr`, `struct iovec`, the sender,
+/// ancillary data, the packet.
+const BFD_IOV_AT: u64 = 8u64
+const BFD_NAME_AT: u64 = 10u64
+const BFD_NAME_WORDS: u64 = 4u64
+const BFD_CONTROL_AT: u64 = 14u64
+const BFD_CONTROL_WORDS: u64 = 18u64
+/// More than any BFD packet has: the length in the packet is one byte.
+const BFD_DATA_AT: u64 = 32u64
+const BFD_DATA_WORDS: u64 = 32u64
+const BFD_BUFFER_WORDS: u64 = 64u64
+
+/// Memory for `recvmsg`: its structures, which hold the addresses of each other, and what they point to.
+/// The C library allocates it, so its address never changes. This is the only code of BloodyBGP that
+/// uses `std.Unsafe`; `get` and `set` check each index.
+linear struct BfdBuffer {
+    words: std.ffi.MutPtr<u64>,
+}
+
+fn BfdBuffer.new() -> BfdBuffer needs { BfdSys } fails { std.os.Errno } {
+    let .Some(words) = BfdSys.calloc(BFD_BUFFER_WORDS, 8u64) else { fail std.os.Errno { code: std.os.ENOMEM } }
+    BfdBuffer { words }
+}
+
+fn BfdBuffer.release(move b: BfdBuffer) needs { BfdSys } {
+    let BfdBuffer { words } = move b
+    BfdSys.free(.Some(words))
+}
+
+fn BfdBuffer.address(b: BfdBuffer, word: u64) -> u64 {
+    b.words.raw() + 8u64 * word
+}
+
+fn BfdBuffer.get(b: BfdBuffer, word: u64) -> u64 needs { std.Unsafe } {
+    if word >= BFD_BUFFER_WORDS { return 0u64 }
+    b.words.read_at(word)
+}
+
+fn BfdBuffer.set(b: BfdBuffer, word: u64, v: u64) needs { std.Unsafe } {
+    if word >= BFD_BUFFER_WORDS { return }
+    b.words.write_at(word, v)
+}
+
+/// `len` bytes from the start of a word.
+fn BfdBuffer.bytes(b: BfdBuffer, word: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len + 8u64)
+    while out.len() < len { push_le(b.get(word + out.len() / 8u64), 8u64, mut out) }
+    out.truncate(len)
+    out
+}
+
+/// Prepare for the next packet: the kernel changes the lengths, and old data must not look new.
+fn BfdBuffer.reset(b: BfdBuffer) needs { std.Unsafe } {
+    for i in 0u64..BFD_BUFFER_WORDS { b.set(i, 0u64) }
+    // struct msghdr: name, its length, iovecs, how many, ancillary data, its length, flags. The length
+    // of the ancillary data has 8 bytes on Linux and 4 on macOS, with the flags after it: zero here.
+    b.set(0u64, b.address(BFD_NAME_AT))
+    b.set(1u64, BFD_NAME_WORDS * 8u64)
+    b.set(2u64, b.address(BFD_IOV_AT))
+    b.set(3u64, 1u64)
+    b.set(4u64, b.address(BFD_CONTROL_AT))
+    b.set(5u64, BFD_CONTROL_WORDS * 8u64)
+    // struct iovec: address and length.
+    b.set(BFD_IOV_AT, b.address(BFD_DATA_AT))
+    b.set(BFD_IOV_AT + 1u64, BFD_DATA_WORDS * 8u64)
+}
+
+/// Length of the ancillary data after a call.
+fn BfdBuffer.control_len(b: BfdBuffer) -> u64 needs { std.Unsafe } {
+    let len: u64 = b.get(5u64)
+    std.num.min(if std.os.target() is .Linux { len } else { len & 0xFFFF_FFFFu64 }, BFD_CONTROL_WORDS * 8u64)
+}
 
 /// Socket options that ask for ancillary data, and the types of that data.
 struct BfdSockNames {
@@ -62,62 +127,37 @@ fn bfd_addr(b: [u8], at: u64, v6: bool) -> RemotePeerAddr {
 /// Take the TTL, the destination address, and the interface from ancillary data.
 fn read_bfd_control(control: [u8], v6: bool, mut d: BfdDatagram) {
     let names: BfdSockNames = bfd_sock_names(v6)
-    let linux: bool = std.os.target() is .Linux
-    // `struct cmsghdr` starts with a `size_t` on Linux and with a `socklen_t` on macOS.
-    let (len_size, align): (u64, u64) = if linux { (8u64, 8u64) } else { (4u64, 4u64) }
-    let head: u64 = len_size + 8u64
-    let at: u64 = 0u64
-    while at + head <= control.len() {
-        let len: u64 = read_le(control[at..at + len_size])
-        if len < head || at + len > control.len() { return }
-        let level: i32 = read_le(control[at + len_size..at + len_size + 4u64]).to_i32()
-        let kind: i32 = read_le(control[at + len_size + 4u64..at + len_size + 4u64 + 4u64]).to_i32()
-        let body: u64 = at + head
-        if level == (if v6 { IPPROTO_IPV6 } else { IPPROTO_IP }) {
-            if kind == names.ttl && len > head {
-                d.ttl = control[body]
-            } else if kind == names.pktinfo && v6 && len >= head + 20u64 {
-                d.dst = .Some(bfd_addr(control, body, true))
-                d.ifindex = read_le(control[body + 16u64..body + 16u64 + 4u64]).to_u32()
-            } else if kind == names.pktinfo && !v6 && len >= head + 12u64 {
-                d.ifindex = read_le(control[body..body + 4u64]).to_u32()
-                d.dst = .Some(bfd_addr(control, body + 8u64, false))
-            }
+    for m in read_cmsgs(control, std.os.target() is .Linux) {
+        if m.level != (if v6 { IPPROTO_IPV6 } else { IPPROTO_IP }) { continue }
+        let data: [u8] = control[m.from..m.to]
+        if m.kind == names.ttl && !data.is_empty() {
+            d.ttl = data[0u64]
+        } else if m.kind == names.pktinfo && v6 && data.len() >= 20u64 {
+            d.dst = .Some(bfd_addr(data, 0u64, true))
+            d.ifindex = read_le(data[16u64..20u64]).to_u32()
+        } else if m.kind == names.pktinfo && !v6 && data.len() >= 12u64 {
+            d.ifindex = read_le(data[0u64..4u64]).to_u32()
+            d.dst = .Some(bfd_addr(data, 8u64, false))
         }
-        at += (len + align - 1u64) / align * align
     }
 }
 
 /// One waiting packet, or `None`. `buf` is reused between calls.
-fn recv_bfd(fd: std.os.Fd, v6: bool, multihop: bool, mut buf: Vec<u8>) -> Option<BfdDatagram> needs { BfdSys } fails { std.os.Errno } {
-    let linux: bool = std.os.target() is .Linux
-    buf.clear()
-    for _ in 0u64..BFD_DATA_AT + BFD_DATA_LEN { buf.push(0u8) }
-    let base: u64 = BfdSys.address(buf.view_of(), 0i32, 1u64)
-    let head: Vec<u8> = []
-    push_le(base + BFD_NAME_AT, 8u64, mut head)
-    push_le(BFD_NAME_LEN, 8u64, mut head)
-    push_le(base + BFD_IOV_AT, 8u64, mut head)
-    push_le(1u64, 8u64, mut head)
-    push_le(base + BFD_CONTROL_AT, 8u64, mut head)
-    push_le(BFD_CONTROL_LEN, 8u64, mut head)
-    while head.len() < BFD_IOV_AT { head.push(0u8) }
-    push_le(base + BFD_DATA_AT, 8u64, mut head)
-    push_le(BFD_DATA_LEN, 8u64, mut head)
-    for i in 0u64..head.len() { buf[i] = head[i] }
-    let got: Result<i64, std.os.Errno> = try { BfdSys.recvmsg(fd.borrow().raw_fd(), mut buf, 0i32)? }
+fn recv_bfd(fd: std.os.Fd, v6: bool, multihop: bool, buf: BfdBuffer) -> Option<BfdDatagram> needs { BfdSys, std.Unsafe } fails { std.os.Errno } {
+    buf.reset()
+    let got: Result<i64, std.os.Errno> = try { BfdSys.recvmsg(fd.borrow().raw_fd(), .Some(buf.words), 0i32)? }
     let len: u64 = match got {
-        .Ok(n) => n.to_u64(),
+        .Ok(n) => std.num.min(n.to_u64(), BFD_DATA_WORDS * 8u64),
         .Err(std.os.Errno { code }) => if code == std.os.EAGAIN { return .None } else { fail std.os.Errno { code } },
     }
-    let all: [u8] = buf.view_of()
-    let control_len: u64 = std.num.min(read_le(all[40u64..(if linux { 48u64 } else { 44u64 })]), BFD_CONTROL_LEN)
+    let name: Vec<u8> = buf.bytes(BFD_NAME_AT, BFD_NAME_WORDS * 8u64)
     let d: BfdDatagram = BfdDatagram {
-        src: bfd_addr(all, BFD_NAME_AT + (if v6 { 8u64 } else { 4u64 }), v6),
+        src: bfd_addr(name.view_of(), if v6 { 8u64 } else { 4u64 }, v6),
         multihop,
-        data: all[BFD_DATA_AT..BFD_DATA_AT + len].to_vec(),
+        data: buf.bytes(BFD_DATA_AT, len),
     }
-    read_bfd_control(all[BFD_CONTROL_AT..BFD_CONTROL_AT + control_len], v6, mut d)
+    let control: Vec<u8> = buf.bytes(BFD_CONTROL_AT, buf.control_len())
+    read_bfd_control(control.view_of(), v6, mut d)
     .Some(d)
 }
 
@@ -160,11 +200,11 @@ fn open_bfd_listener(v6: bool, multihop: bool) -> Result<BfdListener, str> needs
         .Ok(fd) => fd,
         .Err(e) => return .Err("no UDP socket: ${std.text.show(e)}"),
     }
-    let names: BfdSockNames = bfd_sock_names(v6)
-    let level: i32 = if v6 { IPPROTO_IPV6 } else { IPPROTO_IP }
     // Many sessions can send at the same time. Without permission the default size is used.
     let _ = try nl_option(fd.borrow().raw_fd(), std.os.SOL_SOCKET, std.os.SO_RCVBUF, BFD_RECV_BUFFER)
     let why: str = ""
+    let names: BfdSockNames = bfd_sock_names(v6)
+    let level: i32 = if v6 { IPPROTO_IPV6 } else { IPPROTO_IP }
     let options: Result<(), std.os.Errno> = try {
         nl_option(fd.borrow().raw_fd(), level, names.recv_ttl, 1u32)?
         nl_option(fd.borrow().raw_fd(), level, names.recv_pktinfo, 1u32)?
@@ -190,15 +230,20 @@ fn bfd_own_addr(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.os.Libc } fails
     std.os.sockaddr_decode(sin, slen.len)?
 }
 
+/// `SO_BINDTODEVICE`.
+const SO_BINDTODEVICE_LINUX: i32 = 25
+
+/// Use only `interface`, if there is one. Linux only, as are neighbors by interface.
 fn bfd_bind_device(fd: std.os.Fd, interface: str) needs { SockOptBytes } fails { std.os.Errno } {
     if interface.is_empty() { return }
-    // SO_BINDTODEVICE
-    let _ = SockOptBytes.set(fd.borrow().raw_fd(), SOL_SOCKET_LINUX, 25, std.bytes.of_str(interface).view_of())?
+    // The numbers below mean something else on other systems.
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let _ = SockOptBytes.set(fd.borrow().raw_fd(), SOL_SOCKET_LINUX, SO_BINDTODEVICE_LINUX, std.bytes.of_str(interface).view_of())?
 }
 
 /// The source address that the kernel uses for the neighbor. `connect` on a UDP socket sends nothing.
 fn bfd_route_source(spec: BfdSpec) -> Result<RemotePeerAddr, str> needs { std.sys.Net, std.os.Libc, SockOptBytes } {
-    let opened: Result<std.os.Fd, std.sys.IoError> = try open_bfd_socket(spec.peer is .V6(_))
+    let opened: Result<std.os.Fd, std.sys.IoError> = try open_bfd_socket(spec.peer.is_v6())
     let fd: std.os.Fd = match move opened {
         .Ok(fd) => fd,
         .Err(e) => return .Err("no UDP socket: ${std.text.show(e)}"),
@@ -233,7 +278,7 @@ fn open_bfd_sender(spec: BfdSpec) -> Result<BfdSocket, str> needs { std.sys.Net,
             .Err(why) => return .Err(why),
         },
     }
-    let v6: bool = local is .V6(_)
+    let v6: bool = local.is_v6()
     let opened: Result<std.os.Fd, std.sys.IoError> = try open_bfd_socket(v6)
     let fd: std.os.Fd = match move opened {
         .Ok(fd) => fd,
@@ -314,7 +359,7 @@ fn bfd_deliver(table: BfdTable, senders: Vec<BfdSender>, out: Vec<(u64, BfdActio
 pub fn run_bfd_worker(
     move mail: std.sync.Shared<std.sync.Mutex<BfdMail>>,
     move cancel_src: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, SockOptBytes, BfdSys } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, SockOptBytes, BfdSys, std.Unsafe } {
     defer release_bfd_mail(move mail)
     defer std.tasks.CancelSource.close(move cancel_src)
     let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
@@ -331,7 +376,12 @@ pub fn run_bfd_worker(
     let senders: Vec<BfdSender> = std.Vec.new_linear<BfdSender>()
     defer std.Vec.drain_with<BfdSender>(move senders) { move s => close_bfd_sender(move s) }
     let ready: Vec<std.sys.PollEvent> = []
-    let buf: Vec<u8> = []
+    let allocated: Result<BfdBuffer, std.os.Errno> = try BfdBuffer.new()
+    let buf: BfdBuffer = match move allocated {
+        .Ok(b) => b,
+        .Err(_) => return,
+    }
+    defer BfdBuffer.release(move buf)
     let wanted: Vec<BfdSpec> = []
     let errors: Vec<(u32, str)> = []
     // Sessions whose last packet could not be sent.
@@ -350,7 +400,7 @@ pub fn run_bfd_worker(
         // itself, the packets of the neighbors are here, and their paths work.
         for l in std.Vec.view_linear<BfdListener>(listeners) {
             for _ in 0u64..BFD_ROUND {
-                let got: Result<Option<BfdDatagram>, std.os.Errno> = try recv_bfd(l.fd, l.v6, l.multihop, mut buf)
+                let got: Result<Option<BfdDatagram>, std.os.Errno> = try recv_bfd(l.fd, l.v6, l.multihop, buf)
                 let .Ok(.Some(d)) = got else { break }
                 table.receive(d, std.sys.Clock.now() / 1_000u64, mut out)
             }
@@ -416,7 +466,7 @@ fn open_bfd_session(
     mut senders: Vec<BfdSender>,
     mut poller: std.sys.Poller,
 ) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SockOptBytes } {
-    let v6: bool = spec.peer is .V6(_)
+    let v6: bool = spec.peer.is_v6()
     let listening: bool = false
     for l in std.Vec.view_linear<BfdListener>(listeners) { listening = listening || (l.v6 == v6 && l.multihop == spec.multihop) }
     if !listening {

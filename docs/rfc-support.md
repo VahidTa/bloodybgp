@@ -11,6 +11,7 @@ For the RFCs that BloodyBGP obeys, refer to [Supported RFCs](supported-rfcs.md).
 | 5925 | TCP-AO |
 | 5065 | AS confederations |
 | 4684 | Route target constraint |
+| 6368 | Internal BGP between a provider and a customer in a VRF |
 | 7313 | Enhanced Route Refresh |
 | 8654 | BGP messages of more than 4096 octets |
 | 9003 | Text in a shutdown message |
@@ -23,7 +24,6 @@ This table gives the primary differences. The pages for the [gRPC API](grpc-api.
 
 | Subject | GoBGP and RustyBGP | BloodyBGP | Cause |
 |---|---|---|---|
-| BGP port | 179 | 1790 | Port 179 usually needs administrator permissions |
 | API without a token | Permitted on all addresses | Permitted only on the local computer | Security |
 | Password in the API | GoBGP shows it | Not shown | Security |
 | Number of dynamic neighbors | No limit | 100 by default | Security |
@@ -38,4 +38,4 @@ This table gives the primary differences. The pages for the [gRPC API](grpc-api.
 | Neighbor by interface | Examined one time, at the start | Examined until there is a session | The list of neighbors in the kernel is frequently empty after a start |
 | More than two routers on a link of an unnumbered peer | GoBGP refuses the peer. RustyBGP uses the first router | The peer waits, and shows an error | BloodyBGP cannot know which router is correct |
 | IPv4 routes with an IPv4 next hop on a session with RFC 8950 | RustyBGP sends them in `MP_REACH_NLRI` | Sent in the usual fields, as GoBGP does | RFC 8950 changes only routes with an IPv6 next hop |
-| Next hop of VPN and EVPN routes to an external peer | Own address | Not changed by default | BloodyBGP is usually a route reflector for these routes |
+| Next hop of VPN and EVPN routes to an external peer | Own address | Not changed by default | RFC 8277, section 3.2.2, and RFC 4364, section 10. Refer to [Next hop](address-families.md#next-hop) |

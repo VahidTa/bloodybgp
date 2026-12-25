@@ -74,7 +74,10 @@ pub enum FibOp {
     Set { key: FibKey, entry: FibEntry },
     Remove { key: FibKey, metric: u32 },
     AddVrf { name: str, table: u32 },
+    /// End lookups in the table of a VRF, so that packets do not go on to the main table.
+    GuardVrf { name: str, table: u32, v6: bool },
     RemoveVrf { index: u32, table: u32 },
+    UnguardVrf { table: u32, v6: bool },
     LinkUp { index: u32 },
     SetLabel { label: u32, index: u32 },
     RemoveLabel { label: u32 },
@@ -132,6 +135,11 @@ pub struct FibState {
     /// VRF devices created by this process, which it also removes.
     vrf_created: Set<str> = Set.new(),
     vrf_errors: Map<str, str> = Map.new(),
+    /// VRFs whose table has no end, and why.
+    vrf_unguarded: Map<str, str> = Map.new(),
+    /// Removals that the kernel refused, and when to try them again.
+    undone: Vec<FibOp> = [],
+    undone_at_ms: u64 = 0u64,
     vrf_removed: Vec<str> = [],
     /// Label routes in the kernel, and the VRF device each one leads to.
     labels: Map<u32, u32> = Map.new(),
@@ -221,6 +229,7 @@ fn DaemonState.fib_vrf_changed(mut d: DaemonState, name: str, table_id: u32, lab
     } else {
         d.fib.vrf_removed.push(name.clone())
         let _ = d.fib.vrf_errors.remove(name)
+        let _ = d.fib.vrf_unguarded.remove(name)
         let left: Vec<FibKey> = []
         d.fib.installed.for_each { k, _e => if k.table == table_id { left.push(k) } }
         d.fib.refused.for_each { k, _e => if k.table == table_id { left.push(k) } }
@@ -243,16 +252,26 @@ fn DaemonState.fib_mark_refused(mut d: DaemonState) {
 
 // Next hops --------------------------------------------------------------------------------------
 
-/// Longest match in the main table among the routes of other protocols (RFC 4271 §9.1.2.1).
+/// Table of the VRF that an interface belongs to, or 0.
+fn FibState.table_of_link(f: FibState, index: u32) -> u32 {
+    let master: u32 = 0u32
+    for l in f.links { if l.index == index { master = l.master } }
+    if master == 0u32 { return 0u32 }
+    for l in f.links { if l.index == master { return l.vrf_table ?? 0u32 } }
+    0u32
+}
+
+/// Longest match in the main table, or that of the VRF for a customer route, among the routes of other protocols (RFC 4271 §9.1.2.1).
 fn FibState.resolve(f: FibState, ip: IpKey) -> Option<FibHop> {
     if ip.is_unspecified() || ip.is_loopback() { return .None }
     // Our own address cannot be a next hop (RFC 4271 §6.3).
     for a in f.addrs {
-        if a.addr.hi == ip.hi && a.addr.lo == ip.lo && a.addr.v6 == ip.v6 && (ip.scope == 0u32 || a.index == ip.scope) { return .None }
+        if a.addr.hi == ip.hi && a.addr.lo == ip.lo && a.addr.v6 == ip.v6 && (ip.scope == 0u32 || a.index == ip.scope) && f.table_of_link(a.index) == ip.table { return .None }
     }
     let len: u8 = ip.bits()
+    let table: u32 = if ip.table == 0u32 { RT_TABLE_MAIN } else { ip.table }
     loop {
-        if f.routes.get_view(FibKey { table: RT_TABLE_MAIN, dst: IpNet { addr: ip.masked(len), len } }) is .Some(rs) {
+        if f.routes.get_view(FibKey { table, dst: IpNet { addr: ip.masked(len), len } }) is .Some(rs) {
             let pick: Option<u64> = .None
             let usable: u64 = 0u64
             for i in 0u64..rs.len() {
@@ -296,8 +315,9 @@ fn DaemonState.fib_refresh_hops(mut d: DaemonState, ips: Vec<IpKey>) {
 }
 
 /// Look up the next hops of an UPDATE before its routes are stored, so that they are used at once.
-/// A next hop set by an import policy is looked up in the next round of the task.
-fn DaemonState.fib_learn_update(mut d: DaemonState, upd: UpdateMessage) {
+/// A next hop set by an import policy is looked up in the next round of the task. `table` is that of the
+/// VRF for a customer route, else 0.
+fn DaemonState.fib_learn_update(mut d: DaemonState, upd: UpdateMessage, table: u32) {
     for a in upd.attrs {
         match a {
             .NextHop(ip) => d.fib_learn(IpKey.v4(ip)),
@@ -307,17 +327,21 @@ fn DaemonState.fib_learn_update(mut d: DaemonState, upd: UpdateMessage) {
             },
             .MpReachNlri { next_hop, .. } => match Hop6.from_wire(next_hop.view_of(), upd.ifindex) {
                 .Some(h) if h.ifindex != 0u32 => d.fib_learn(h.key()),
-                _ => d.fib_learn_octets(next_hop),
+                _ => d.fib_learn_octets(next_hop, 0u32),
             },
-            .MpReachFamily { family, next_hop, .. } if family_is_vpn(family) => d.fib_learn_octets(next_hop),
+            .MpReachFamily { family, next_hop, .. } if family_is_vpn(family) => d.fib_learn_octets(next_hop, table),
             _ => (),
         }
     }
 }
 
-fn DaemonState.fib_learn_octets(mut d: DaemonState, raw: Vec<u8>) {
+fn DaemonState.fib_learn_octets(mut d: DaemonState, raw: Vec<u8>, table: u32) {
     let n: u64 = if raw.len() == 32u64 { 16u64 } else { raw.len() }
-    if IpKey.from_octets(raw.view_of()[0u64..n]) is .Some(ip) { d.fib_learn(ip.unmapped()) }
+    if IpKey.from_octets(raw.view_of()[0u64..n]) is .Some(ip) {
+        let k: IpKey = ip.unmapped()
+        k.table = table
+        d.fib_learn(k)
+    }
 }
 
 fn DaemonState.fib_learn(mut d: DaemonState, ip: IpKey) {
@@ -493,9 +517,12 @@ fn DaemonState.fib_want(d: DaemonState, k: FibKey) -> FibWant {
         let .Some(p) = d.vrf_best_route(k.table, k.dst.addr.v6, k.dst.addr.octets(), k.dst.len) else { return .Nothing }
         let .Some(ip) = p.tracked_next_hop() else { return .Nothing }
         nh = ip
-        label = match (try VpnNlri.from_nlri(p.nlri)) {
-            .Ok(v) => .Some(v.labels[0u64]),
-            .Err(_) => return .Nothing,
+        // A customer route needs no label: the next hop is on this router's side of the network.
+        if p.vrf_label == 0u32 {
+            label = match (try VpnNlri.from_nlri(p.nlri)) {
+                .Ok(v) => .Some(v.labels[0u64]),
+                .Err(_) => return .Nothing,
+            }
         }
     } else if k.dst.addr.v6 {
         let .Some(p) = d.rib.best_v6_path(Ipv6Prefix { addr: Ipv6Addr { hi: k.dst.addr.hi, lo: k.dst.addr.lo }, len: k.dst.len }) else { return .Nothing }
@@ -519,11 +546,11 @@ fn DaemonState.fib_want(d: DaemonState, k: FibKey) -> FibWant {
     if hop.gateway.v6 != k.dst.addr.v6 && k.dst.addr.v6 {
         return .Refused("Linux cannot send IPv6 routes to an IPv4 next hop")
     }
-    if vpn {
+    if label is .Some(l) {
         if hop.gateway != nh && hop.labels.is_empty() {
             return .Refused("no label switched path to ${nh.to_text()}")
         }
-        if label is .Some(l) && l != LABEL_IMPLICIT_NULL { hop.labels.push(l) }
+        if l != LABEL_IMPLICIT_NULL { hop.labels.push(l) }
     }
     .Route(FibEntry { hop, metric: d.fib.settings.metric })
 }
@@ -545,6 +572,12 @@ pub fn DaemonState.fib_take_work(mut d: DaemonState, max: u64) -> Vec<FibOp> {
         for k in back { d.fib_mark(k) }
     }
     let out: Vec<FibOp> = std.mem.take(mut d.fib.strays)
+    if !d.fib.undone.is_empty() && d.last_tick_ms >= d.fib.undone_at_ms {
+        for op in std.mem.take(mut d.fib.undone) {
+            // The route may be wanted again by now.
+            if op is .Remove { key, metric } && !(d.fib.installed.get_view(key) is .Some(e) && e.metric == metric) { out.push(op.clone()) }
+        }
+    }
     if d.fib.vrf_dirty { d.fib_vrf_ops(mut out) }
     while out.len() < max {
         let .Ok(key) = (try d.fib.dirty.pop()) else { break }
@@ -568,6 +601,20 @@ pub fn DaemonState.fib_take_work(mut d: DaemonState, max: u64) -> Vec<FibOp> {
     out
 }
 
+/// Wait before a refused removal is tried again.
+const FIB_UNDONE_MS: u64 = 5_000u64
+
+fn add_vrf_ops(v: FibVrf, mut out: Vec<FibOp>) {
+    out.push(.AddVrf { name: v.name.clone(), table: v.table })
+    for v6 in [false, true] { out.push(.GuardVrf { name: v.name.clone(), table: v.table, v6 }) }
+}
+
+fn remove_vrf_ops(index: u32, table: u32, mut out: Vec<FibOp>) {
+    out.push(.RemoveVrf { index, table })
+    if table == 0u32 { return }
+    for v6 in [false, true] { out.push(.UnguardVrf { table, v6 }) }
+}
+
 fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
     d.fib.vrf_dirty = false
     let used: Set<u32> = Set.new<u32>()
@@ -576,7 +623,13 @@ fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
         let link: Option<KernelLink> = .None
         for l in d.fib.links { if l.name == v.name { link = .Some(l.clone()) } }
         match link {
-            .None => out.push(.AddVrf { name: v.name.clone(), table: v.table }),
+            .None => add_vrf_ops(v, mut out),
+            .Some(l) if !(l.vrf_table is .None) && l.vrf_table != .Some(v.table) && d.fib.vrf_created.contains(v.name) => {
+                // Our own device, for the table that the VRF had before.
+                remove_vrf_ops(l.index, l.vrf_table ?? 0u32, mut out)
+                add_vrf_ops(v, mut out)
+                d.log("VRF ${v.name}: a new device for table ${v.table}; add its interfaces to the VRF again")
+            },
             .Some(l) if l.vrf_table != .Some(v.table) => {
                 d.fib.vrf_errors.insert(v.name.clone(), "an interface with this name exists and is not a VRF for table ${v.table}")
             },
@@ -593,7 +646,7 @@ fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
         let back: bool = false
         for v in d.fib.vrfs { back = back || v.name == name }
         if back || !d.fib.vrf_created.contains(name) { continue }
-        for l in d.fib.links { if l.name == name { out.push(.RemoveVrf { index: l.index, table: l.vrf_table ?? 0u32 }) } }
+        for l in d.fib.links { if l.name == name { remove_vrf_ops(l.index, l.vrf_table ?? 0u32, mut out) } }
         let _ = d.fib.vrf_created.remove(name)
     }
 }
@@ -601,6 +654,7 @@ fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
 pub fn errno_text(code: i32) -> str {
     if code == ERRNO_PERM { return "not permitted (CAP_NET_ADMIN is needed)" }
     if code == 17 { return "it exists already" }
+    if code == 19 { return "it does not exist" }
     if code == 22 { return "refused as invalid" }
     if code == 95 { return "not supported by this kernel" }
     if code == 101 || code == 113 { return "the gateway cannot be reached" }
@@ -623,7 +677,11 @@ pub fn DaemonState.fib_done(mut d: DaemonState, results: Vec<(FibOp, i32)>) {
                 // A route that is gone already is fine: ESRCH.
                 let ours: bool = d.fib.installed.get_view(key) is .Some(e) && e.metric == metric
                 if ours { let _ = d.fib.installed.remove(key) }
-                if code != 0 && code != ERRNO_SRCH { d.fib.refused.insert(key, "not removed: ${errno_text(code)}") }
+                if code != 0 && code != ERRNO_SRCH {
+                    d.fib.refused.insert(key, "not removed: ${errno_text(code)}")
+                    d.fib.undone.push(op.clone())
+                    d.fib.undone_at_ms = d.last_tick_ms + FIB_UNDONE_MS
+                }
             },
             .AddVrf { name, .. } => {
                 if code == 0 {
@@ -632,6 +690,16 @@ pub fn DaemonState.fib_done(mut d: DaemonState, results: Vec<(FibOp, i32)>) {
                     d.fib.resync = true
                 } else {
                     d.fib.vrf_errors.insert(name.clone(), "cannot create the VRF device: ${errno_text(code)}")
+                }
+            },
+            .GuardVrf { name, v6, .. } => {
+                // EEXIST: it is there. Without IPv6 there is nothing to end.
+                if code == 0 || code == 17 || (v6 && without_ipv6(code)) {
+                    if !v6 { let _ = d.fib.vrf_unguarded.remove(name) }
+                } else {
+                    let why: str = "packets without a route in the VRF go on to the main table: ${errno_text(code)}"
+                    d.log("VRF $name: $why")
+                    d.fib.vrf_unguarded.insert(name.clone(), why)
                 }
             },
             .SetLabel { label, index } => {
@@ -646,14 +714,18 @@ pub fn DaemonState.fib_done(mut d: DaemonState, results: Vec<(FibOp, i32)>) {
                 }
             },
             .RemoveLabel { label } => { let _ = d.fib.labels.remove(label) },
-            .RemoveVrf { .. } | .LinkUp { .. } => (),
+            .RemoveVrf { .. } => if code == 0 { d.fib.resync = true },
+            .UnguardVrf { .. } | .LinkUp { .. } => (),
         }
     }
 }
 
 /// Stop, and return what has to be removed from the kernel.
 pub fn DaemonState.fib_stop(mut d: DaemonState) -> Vec<FibOp> {
-    let out: Vec<FibOp> = []
+    // Routes of an earlier run that were not removed yet go too. A VRF device stays: it can have
+    // interfaces of customers in it.
+    let out: Vec<FibOp> = std.mem.take(mut d.fib.strays)
+    for op in std.mem.take(mut d.fib.undone) { out.push(op.clone()) }
     d.fib.installed.for_each { key, e => out.push(.Remove { key, metric: e.metric }) }
     d.fib.labels.for_each { label, _i => out.push(.RemoveLabel { label }) }
     let was: bool = d.fib.active
@@ -850,8 +922,9 @@ fn FibState.link_name(f: FibState, index: u32) -> str {
     "$index"
 }
 
-/// A link-local address comes with its interface.
+/// A link-local address comes with its interface, and one in a VRF with the name of the VRF.
 fn FibState.hop_text(f: FibState, ip: IpKey) -> str {
+    for v in f.vrfs { if ip.table != 0u32 && v.table == ip.table { return "${ip.to_text()}@${v.name}" } }
     if ip.scope == 0u32 { ip.to_text() } else { "${ip.to_text()}%${f.link_name(ip.scope)}" }
 }
 
@@ -866,7 +939,7 @@ pub fn DaemonState.kernel_status(d: DaemonState) -> KernelStatus {
     next_hops.sort_by { a, b => a.address.cmp(b.address) }
     let vrfs: Vec<KernelVrfView> = []
     for v in d.fib.vrfs {
-        vrfs.push(KernelVrfView { name: v.name.clone(), table: v.table, label: v.label, error: d.fib.vrf_errors.lookup(v.name) ?? "" })
+        vrfs.push(KernelVrfView { name: v.name.clone(), table: v.table, label: v.label, error: d.fib.vrf_errors.lookup(v.name) ?? d.fib.vrf_unguarded.lookup(v.name) ?? "" })
     }
     KernelStatus {
         enabled: d.fib.settings.enabled,

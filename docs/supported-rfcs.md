@@ -64,8 +64,8 @@ For the RFCs without support, and for the differences from GoBGP and RustyBGP, r
 
 | RFC | Title | Limits |
 |---|---|---|
-| [4364](https://www.rfc-editor.org/rfc/rfc4364) | BGP/MPLS IP Virtual Private Networks (VPNs) | No peers in a [VRF](vrf.md#limits) |
-| [4659](https://www.rfc-editor.org/rfc/rfc4659) | BGP-MPLS IP Virtual Private Network (VPN) Extension for IPv6 VPN | No peers in a VRF |
+| [4364](https://www.rfc-editor.org/rfc/rfc4364) | BGP/MPLS IP Virtual Private Networks (VPNs) | No internal peers in a [VRF](vrf.md#limits) |
+| [4659](https://www.rfc-editor.org/rfc/rfc4659) | BGP-MPLS IP Virtual Private Network (VPN) Extension for IPv6 VPN | No internal peers in a VRF |
 | [8277](https://www.rfc-editor.org/rfc/rfc8277) | Using BGP to Bind MPLS Labels to Address Prefixes | Only for L3VPN. One label for each route |
 | [3032](https://www.rfc-editor.org/rfc/rfc3032) | MPLS Label Stack Encoding | Only Linux, for [VRFs](system-routes.md#vrfs) |
 | [7432](https://www.rfc-editor.org/rfc/rfc7432) | BGP MPLS-Based Ethernet VPN | Route types 1 to 4. No MAC-VRFs |
@@ -90,6 +90,7 @@ For the RFCs without support, and for the differences from GoBGP and RustyBGP, r
 | [2385](https://www.rfc-editor.org/rfc/rfc2385) | Protection of BGP Sessions via the TCP MD5 Signature Option | [Only Linux](tcp-md5.md) |
 | [5082](https://www.rfc-editor.org/rfc/rfc5082) | The Generalized TTL Security Mechanism (GTSM) | [Only Linux](multihop-ttl.md) |
 | [6811](https://www.rfc-editor.org/rfc/rfc6811) | BGP Prefix Origin Validation | Only IPv4 unicast and IPv6 unicast |
+| [9324](https://www.rfc-editor.org/rfc/rfc9324) | Policy Based on the Resource Public Key Infrastructure (RPKI) without Route Refresh | [Keeps the received routes](rpki.md#changes-of-the-roas) |
 | [6810](https://www.rfc-editor.org/rfc/rfc6810) | The Resource Public Key Infrastructure (RPKI) to Router Protocol | Only TCP without encryption |
 | [8210](https://www.rfc-editor.org/rfc/rfc8210) | The Resource Public Key Infrastructure (RPKI) to Router Protocol, Version 1 | Only TCP without encryption |
 | [6750](https://www.rfc-editor.org/rfc/rfc6750) | The OAuth 2.0 Authorization Framework: Bearer Token Usage | Only the token in the request header |

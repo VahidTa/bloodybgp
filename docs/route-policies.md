@@ -150,7 +150,7 @@ The field `option` has three values:
 | `as_prepend_asn` | Add this AS number to the start of the AS path |
 | `as_prepend_count` | How many times to add the AS number (default 1) |
 | `communities` | Add, remove, or replace communities |
-| `next_hop` | Set the next hop (IPv4 or IPv6) |
+| `next_hop` | Set the next hop (IPv4 or IPv6). An IPv4 route with an IPv6 next hop goes only to peers that [accept it](unnumbered.md#ipv4-routes-with-an-ipv6-next-hop). An IPv6 route does not use an IPv4 next hop |
 
 Each entry in `communities` has a `kind` and a list. The `kind` is `add`, `remove`, or `replace`:
 
@@ -194,7 +194,25 @@ A peer uses the global policy only if it has no policy and its default action is
 
 When you change a policy, BloodyBGP applies it to the routes again:
 
-- For an import policy, BloodyBGP asks the peer to send its routes again.
+- For an import policy, BloodyBGP uses the received routes if it [keeps them](#received-routes). If not, it asks the peer to send its routes again.
 - For an export policy, BloodyBGP sends new routes and withdraws the routes that the policy rejects.
 
-The session stays up. If a peer does not support Route Refresh, reset the session to apply a new import policy.
+The session stays up.
+
+## Received routes
+
+RFC 4271, section 3, gives two methods to apply a new import policy: keep the received routes, or use Route Refresh (RFC 2918). BloodyBGP uses the two methods:
+
+| Peer | Method |
+|---|---|
+| The import policy has an `rpki` condition | Keep the received routes. Refer to [Changes of the ROAs](rpki.md#changes-of-the-roas) |
+| The peer does not support Route Refresh | Keep the received routes |
+| All other peers | Route Refresh. This uses less memory |
+
+These rules apply to the kept routes:
+
+- BloodyBGP also keeps the routes that the policy rejects.
+- The kept routes use more memory. The quantity is approximately equal to the memory for the routes of the peer.
+- `max_prefixes` includes the rejected routes.
+- If you assign the first policy with an `rpki` condition during a session, BloodyBGP asks the peer one time for its routes.
+- BloodyBGP keeps only IPv4 and IPv6 unicast routes. If a peer with other families does not support Route Refresh, reset the session to apply a new import policy.

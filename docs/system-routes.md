@@ -12,10 +12,10 @@ This function is disabled by default. It operates only on Linux.
 
 1. Give the daemon the permission to change routes. Use one of these alternatives:
    - Start the daemon as `root`.
-   - Give the program the capability `CAP_NET_ADMIN`:
+   - Give the program the capability `CAP_NET_ADMIN`. The other capability is for port 179:
 
      ```sh
-     sudo setcap cap_net_admin+ep ./bloodybgp
+     sudo setcap cap_net_bind_service,cap_net_admin+ep ./bloodybgp
      ```
 
 2. Permit Linux to forward traffic:
@@ -137,7 +137,10 @@ BloodyBGP does these steps for you:
 - It adds a route that rejects all traffic without a different route. Thus, no traffic goes from the VRF into the main table.
 - It installs the L3VPN routes with the label of the other router.
 - It sends the received traffic with the label of the VRF to the VRF device.
+- It installs the routes from the [peers in the VRF](vrf.md#connect-a-customer-router) without a label.
 - When you remove the VRF, it removes the device, but only if the same process created it.
+- When you change the `id` of the VRF, it removes the device and creates it again. Then you must do step 4 again.
+- When the daemon stops, the device stays, because the interfaces of customers are connected to it.
 
 If the other router is not directly connected, the kernel route to it must have a label. Without this label, a router between the two cannot forward the traffic (RFC 4364). BloodyBGP does not install the route and shows the cause.
 
@@ -146,6 +149,7 @@ If the other router is not directly connected, the kernel route to it must have 
 ## Limits
 
 - BloodyBGP installs one next hop for each prefix. It does not distribute the traffic between more than one path.
+- If the kernel refuses to remove a route, BloodyBGP tries again after 5 seconds.
 - The metric to the next hop is not part of the route selection.
 - IPv6 routes in a VRF need an IPv6 next hop. Linux cannot send them through an IPv4 router.
 - BloodyBGP does not use the Zebra protocol of FRR.

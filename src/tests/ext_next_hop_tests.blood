@@ -156,7 +156,7 @@ fn en_daemon(ext: bool) -> (DaemonState, u32) fails { std.Malformed } {
 }
 
 fn en_peer(mut d: DaemonState, ip: u32, asn: u32, ext: bool) -> bool {
-    let _ = d.add_peer(PeerConfig { peer_ip: ip, peer_port: 179u16, remote_as: asn, hold_time: 90u16, passive: true, description: "", extended_next_hop: ext })
+    let _ = d.add_peer(PeerConfig { peer_ip: ip, peer_port: 179u16, remote_as: asn, hold_time: 90u16, passive: true, description: "", extended_next_hop: .Some(ext) })
     let _ = d.on_peer_connected(ip, 1u64)
     d.set_session_endpoints(ip, .Some((.V4(0xC000_0201u32), 179u16)), .None)
     let open: OpenMessage = OpenMessage.new(asn, 90u16, ip)
@@ -235,4 +235,83 @@ test "RFC 8950: BMP stations and the APIs see the IPv6 next hop" {
     assert d.list_routes_filtered("ipv4", "") is .Ok(rows) && rows[0u64].next_hop == EN_HOP
     let api_route: GrpcRoute = grpc_route_from_v4(stored[0u64], true, false)
     assert api_route.attrs.next_hop_v4 is .None && api_route.attrs.next_hops_v6 == [parse_ipv6(EN_HOP)?]
+}
+
+test "RFC 8950 section 5: the capability is on for IPv6 sessions unless switched off" {
+    let c4: PeerConfig = PeerConfig { peer_ip: 5u32, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "" }
+    let c6: PeerConfig = c4.clone()
+    c6.peer_ip_v6 = .Some(parse_ipv6(EN_HOP)?)
+    assert !c4.wants_ext_next_hop() && c6.wants_ext_next_hop()
+    c4.extended_next_hop = .Some(true)
+    c6.extended_next_hop = .Some(false)
+    assert c4.wants_ext_next_hop() && !c6.wants_ext_next_hop()
+    let r: AddPeerRequest = peer_config_to_request(c6)
+    assert peer_config_from_request(r) is .Ok(back) && back.extended_next_hop == .Some(false)
+}
+
+test "RFC 4271 section 6.3: the IPv4 next hop of an IPv6 session is an address of its interface" {
+    let ours: Ipv6Addr = parse_ipv6("2001:db8::1")?
+    let addrs: Vec<KernelAddr> = [
+        KernelAddr { index: 1u32, addr: IpKey.v4(0x7F00_0001u32), len: 8u8 },
+        KernelAddr { index: 1u32, addr: IpKey.v6(Ipv6Addr { hi: 0u64, lo: 1u64 }), len: 128u8 },
+        KernelAddr { index: 2u32, addr: IpKey.v4(0x0101_0101u32), len: 32u8 },
+        KernelAddr { index: 3u32, addr: IpKey.v4(0xC000_0201u32), len: 24u8 },
+        KernelAddr { index: 3u32, addr: IpKey.v6(ours), len: 64u8 },
+        KernelAddr { index: 4u32, addr: IpKey.v6(parse_ipv6("2001:db8:4::1")?), len: 64u8 },
+    ]
+    let rid: u32 = 0x0101_0101u32
+    assert pick_session_v4(addrs, .V6(ours), rid) == SessionV4 { interface: 0xC000_0201u32, router_id_ok: true }
+    assert pick_session_v4(addrs, .V6(ours), 9u32) == SessionV4 { interface: 0xC000_0201u32, router_id_ok: false }
+    assert pick_session_v4(addrs, .V6(parse_ipv6("2001:db8:4::1")?), rid) == SessionV4 { interface: 0u32, router_id_ok: true }
+    assert pick_session_v4(addrs, .V6(Ipv6Addr { hi: 0u64, lo: 1u64 }), rid).interface == 0u32
+    assert pick_session_v4(addrs, .V6Link { ip: parse_ipv6("fe80::1")?, ifindex: 3u32 }, rid).interface == 0xC000_0201u32
+    assert pick_session_v4([], .V6(ours), rid) == SessionV4 {}
+
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let ip: u32 = parse_ipv4("192.0.2.2")?
+    assert en_peer(mut d, ip, 65002u32, false)
+    assert d.session_self_v4(0u64) == 0xC000_0201u32
+    d.set_session_endpoints(ip, .Some((.V6(ours), 179u16)), .None)
+    // The router ID is an address of ours, but not on the network of this external neighbor.
+    d.set_session_v4(ip, SessionV4 { router_id_ok: true })
+    assert d.session_self_v4(0u64) == 0u32
+    d.note_missing_v4_hop(0u64)
+    assert d.log_lines.len() == 1u64 && d.log_lines[0u64].contains("no IPv4 next hop")
+    d.peers[0u64].config.multihop_ttl = 5u8
+    assert d.session_self_v4(0u64) == rid
+    d.set_session_v4(ip, SessionV4 {})
+    assert d.session_self_v4(0u64) == 0u32
+    d.set_session_v4(ip, SessionV4 { interface: 0xC000_0209u32, router_id_ok: true })
+    assert d.session_self_v4(0u64) == 0xC000_0209u32
+}
+
+test "a route that needs our IPv4 address stays back when there is none, unless policy gives a next hop" {
+    let p: Path = Path { prefix: parse_prefix("10.0.0.0/8")?, peer_ip: 5u32, peer_bgp_id: 5u32, is_ibgp: false, origin: .Igp, as_path: [], next_hop: 6u32, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64 }
+    let none: OwnHops = OwnHops { v6: .Some(parse_ipv6("2001:db8::1")?) }
+    assert export_v4_path(1u32, none, 7u32, false, false, p.clone(), .None) is .None
+    assert export_v4_path(1u32, none, 7u32, true, false, p.clone(), .None) is .Some(kept) && kept.next_hop == 6u32
+    let give: PolicyActions = PolicyActions { next_hop_v4: .Some(8u32) }
+    let chain: CompiledPolicyChain = CompiledPolicyChain { statements: [CompiledStatement { conditions: [], actions: give, disposition: .Accept }], default_action: .Accept }
+    assert export_v4_path(1u32, none, 7u32, false, false, p, .Some(chain)) is .Some(q) && q.next_hop == 8u32
+}
+
+test "RFC 8950 section 4: policy can set an IPv6 next hop, and only peers with the capability get it" {
+    let p: Path = Path { prefix: parse_prefix("10.0.0.0/8")?, peer_ip: 5u32, peer_bgp_id: 5u32, is_ibgp: false, origin: .Igp, as_path: [], next_hop: 6u32, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64 }
+    let chain: CompiledPolicyChain = CompiledPolicyChain { statements: [CompiledStatement { conditions: [], actions: PolicyActions { next_hop_v6: .Some(parse_ipv6(EN_HOP)?) }, disposition: .Accept }], default_action: .Accept }
+    assert export_v4_path(1u32, OwnHops { v4: 9u32, ext_v4: true }, 7u32, false, false, p.clone(), .Some(chain.clone())) is .Some(a) && a.next_hop_text() == EN_HOP
+    assert export_v4_path(1u32, OwnHops { v4: 9u32 }, 7u32, false, false, p.clone(), .Some(chain.clone())) is .None
+    // Neither `::` nor a link-local address can be used without an interface.
+    for bad in ["::", "fe80::1"] {
+        let c: CompiledPolicyChain = CompiledPolicyChain { statements: [CompiledStatement { conditions: [], actions: PolicyActions { next_hop_v6: .Some(parse_ipv6(bad)?) }, disposition: .Accept }], default_action: .Accept }
+        let q: Path = p.clone()
+        let _ = c.eval_v4(mut q, 7u32)
+        assert q.next_hop == 6u32 && q.hop6 is .None
+    }
+
+    // VPN routes: the capability is not offered for them, so such a route stays here.
+    let nlri: FamilyNlri = fam_vpn_nlri("65001:1", "10.0.0.0/8", 100u32)?
+    let v: FamilyPath = FamilyPath { nlri, peer_ip: 5u32, peer_bgp_id: 5u32, is_ibgp: false, origin: .Igp, as_path: [], next_hop: [192u8, 0u8, 2u8, 1u8] }
+    let ctx: FamilyExportCtx = FamilyExportCtx { local_as: 1u32, cluster_id: 1u32, peer_ip: 7u32, peer_is_ibgp: false, peer_is_rr_client: false, opts: en_opts(true, false) }
+    assert build_family_update(ctx, v, .None) is .Some(_)
+    assert build_family_update(ctx, v, .Some(chain)) is .None
 }

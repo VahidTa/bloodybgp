@@ -1,0 +1,157 @@
+/// Compiled prefix sets: whether a prefix is in a set takes one binary search, not a look at each rule.
+///
+/// The rules are sorted by address, then by length, so a prefix comes after everything that contains
+/// it. Each entry knows the lengths that it permits, together with those that the entries around it
+/// permit. So only the longest entry that contains a prefix has to be found.
+namespace bloodybgp
+
+const NO_ENTRY: u32 = 0xFFFF_FFFFu32
+
+/// What an index needs to know about a prefix.
+trait IndexKey {
+    fn own(v: Self) -> Self from {}
+    fn bits(v: Self) -> u8
+    /// Whether `a` sorts after `b`.
+    fn after(a: Self, b: Self) -> bool
+    /// Whether `outer` contains `inner`, or is the same.
+    fn covers(outer: Self, inner: Self) -> bool
+}
+
+impl IndexKey for Prefix {
+    @inline fn own(v: Prefix) -> Prefix { v }
+    @inline fn bits(v: Prefix) -> u8 { v.len }
+    @inline fn after(a: Prefix, b: Prefix) -> bool { a.to_key() > b.to_key() }
+    @inline fn covers(outer: Prefix, inner: Prefix) -> bool {
+        outer.len <= inner.len && mask_ipv4(inner.addr, outer.len) == outer.addr
+    }
+}
+
+impl IndexKey for Ipv6Prefix {
+    @inline fn own(v: Ipv6Prefix) -> Ipv6Prefix { v }
+    @inline fn bits(v: Ipv6Prefix) -> u8 { v.len }
+    @inline fn after(a: Ipv6Prefix, b: Ipv6Prefix) -> bool {
+        if a.addr.hi != b.addr.hi { return a.addr.hi > b.addr.hi }
+        if a.addr.lo != b.addr.lo { return a.addr.lo > b.addr.lo }
+        a.len > b.len
+    }
+    @inline fn covers(outer: Ipv6Prefix, inner: Ipv6Prefix) -> bool {
+        outer.len <= inner.len && mask_ipv6(inner.addr, outer.len) == outer.addr
+    }
+}
+
+/// A set of prefix lengths from 1 to 128. Length 0 is [[PrefixIndex.default_route]].
+@derive(Copy, Eq, Show)
+struct LenSet {
+    /// Lengths 1 to 64, then 65 to 128.
+    low: u64 = 0u64,
+    high: u64 = 0u64,
+}
+
+/// The lowest `n` bits, for `n` up to 64.
+fn low_bits(n: u64) -> u64 {
+    if n >= 64u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << n) - 1u64 }
+}
+
+fn LenSet.range(min: u8, max: u8) -> LenSet {
+    let from: u64 = std.num.max(min.to_u64(), 1u64) - 1u64
+    let to: u64 = max.to_u64()
+    if to <= from { return LenSet {} }
+    LenSet {
+        low: low_bits(to) & (low_bits(64u64) ^ low_bits(from)),
+        high: if to > 64u64 { low_bits(to - 64u64) & (low_bits(64u64) ^ low_bits(if from > 64u64 { from - 64u64 } else { 0u64 })) } else { 0u64 },
+    }
+}
+
+fn LenSet.union(a: LenSet, b: LenSet) -> LenSet {
+    LenSet { low: a.low | b.low, high: a.high | b.high }
+}
+
+/// `len` from 1 to 128.
+@inline
+fn LenSet.has(s: LenSet, len: u8) -> bool {
+    let bit: u64 = len.to_u64() - 1u64
+    if bit < 64u64 { (s.low >> bit) & 1u64 == 1u64 } else { (s.high >> (bit - 64u64)) & 1u64 == 1u64 }
+}
+
+/// The rules of one address family. Rules that add nothing to those around them are left out.
+@derive(Eq, Show)
+pub struct PrefixIndex<P> {
+    keys: Vec<P> = [],
+    lens: Vec<LenSet> = [],
+    /// The next longer block that contains the entry, or [[NO_ENTRY]].
+    up: Vec<u32> = [],
+    /// Whether the default route itself is in the set.
+    default_route: bool = false,
+    /// `false` if the set has no rules of this family at all.
+    any: bool = false,
+}
+
+fn PrefixIndex.build<P: IndexKey>(move rules: Vec<(P, u8, u8)>) -> PrefixIndex<P> {
+    let out: PrefixIndex<P> = PrefixIndex<P> { any: !rules.is_empty() }
+    rules.sort_by { a, b =>
+        if IndexKey.after(b.0, a.0) { Ordering.Less } else if IndexKey.after(a.0, b.0) { Ordering.Greater } else { Ordering.Equal }
+    }
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let key: P = IndexKey.own(rules[i].0)
+        let lens: LenSet = LenSet {}
+        while i < rules.len() && !IndexKey.after(rules[i].0, key) {
+            let (_, min, max) = rules[i]
+            let from: u8 = std.num.max(min, IndexKey.bits(key))
+            out.default_route = out.default_route || (from == 0u8 && IndexKey.bits(key) == 0u8)
+            lens = lens.union(LenSet.range(from, max))
+            i += 1u64
+        }
+        let at: u32 = if out.keys.is_empty() { NO_ENTRY } else { out.keys.len().to_u32() - 1u32 }
+        while at != NO_ENTRY && !IndexKey.covers(out.keys[at.to_u64()], key) { at = out.up[at.to_u64()] }
+        if at != NO_ENTRY {
+            let around: LenSet = out.lens[at.to_u64()]
+            lens = lens.union(around)
+            if lens == around { continue }
+        }
+        out.keys.push(IndexKey.own(key))
+        out.lens.push(lens)
+        out.up.push(at)
+    }
+    out
+}
+
+/// Whether some rule of the set matches `p`.
+pub fn PrefixIndex.contains<P: IndexKey>(t: PrefixIndex<P>, p: P) -> bool {
+    if IndexKey.bits(p) == 0u8 { return t.default_route }
+    let lo: u64 = 0u64
+    let n: u64 = t.keys.len()
+    while n > 0u64 {
+        let half: u64 = n / 2u64
+        if IndexKey.after(t.keys[lo + half], p) {
+            n = half
+        } else {
+            lo += half + 1u64
+            n -= half + 1u64
+        }
+    }
+    // The entry before `p` is the one to find, or lies within it.
+    let at: u32 = if lo == 0u64 { NO_ENTRY } else { lo.to_u32() - 1u32 }
+    while at != NO_ENTRY {
+        if IndexKey.covers(t.keys[at.to_u64()], p) { return t.lens[at.to_u64()].has(IndexKey.bits(p)) }
+        at = t.up[at.to_u64()]
+    }
+    false
+}
+
+/// A prefix set as a policy uses it. The name and the version tell which contents it was made from.
+@derive(Eq, Show)
+pub struct CompiledPrefixSet {
+    name: str = "",
+    version: u64 = 0u64,
+    pub v4: PrefixIndex<Prefix> = PrefixIndex<Prefix> {},
+    pub v6: PrefixIndex<Ipv6Prefix> = PrefixIndex<Ipv6Prefix> {},
+}
+
+pub fn CompiledPrefixSet.new(v4: Vec<PrefixRule>, v6: Vec<Ipv6PrefixRule>) -> CompiledPrefixSet {
+    let r4: Vec<(Prefix, u8, u8)> = Vec.with_capacity<(Prefix, u8, u8)>(v4.len())
+    for r in v4 { r4.push((r.prefix, r.min_len, r.max_len)) }
+    let r6: Vec<(Ipv6Prefix, u8, u8)> = Vec.with_capacity<(Ipv6Prefix, u8, u8)>(v6.len())
+    for r in v6 { r6.push((r.prefix, r.min_len, r.max_len)) }
+    CompiledPrefixSet { v4: PrefixIndex.build<Prefix>(move r4), v6: PrefixIndex.build<Ipv6Prefix>(move r6) }
+}

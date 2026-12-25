@@ -207,7 +207,7 @@ test "unnumbered: settings that cannot work are refused" {
     let ok: AddPeerRequest = AddPeerRequest { interface: "eth0" }
     let got: Result<PeerConfig, (str, str)> = peer_config_from_request(ok)
     if std.os.target() is .Linux {
-        assert got is .Ok(c) && c.is_unnumbered() && c.wants_ext_next_hop() && !c.extended_next_hop
+        assert got is .Ok(c) && c.is_unnumbered() && c.wants_ext_next_hop() && c.extended_next_hop is .None
         assert got is .Ok(c2) && peer_config_to_request(c2).peer_ip.is_empty() && peer_config_to_request(c2).interface == "eth0"
     } else {
         assert got is .Err((code, why)) && code == "invalid_interface" && why.contains("Linux")

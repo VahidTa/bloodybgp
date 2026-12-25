@@ -271,6 +271,10 @@ pub fn grpc_watch_close(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, w: 
     })
 }
 
+/// The initial tables go on while fewer messages than this wait, so that changes cannot hold them up.
+/// They are read when they are sent, so a route is never older than the changes before it.
+const GRPC_WATCH_INIT_ROOM: u64 = 64u64
+
 fn GrpcWatch.push(mut w: GrpcWatch, move msg: Vec<u8>) {
     w.queued_bytes += msg.len()
     w.queue.push(move msg)
@@ -286,8 +290,19 @@ pub fn GrpcWatch.pop(mut w: GrpcWatch) -> Option<Vec<u8>> {
     if w.queue_at == w.queue.len() {
         w.queue = []
         w.queue_at = 0u64
+    } else if w.queue_at >= 1_024u64 && w.queue_at * 2u64 >= w.queue.len() {
+        // A queue that never runs empty must not keep the slots of what was sent.
+        let rest: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(w.queue.len() - w.queue_at)
+        for i in w.queue_at..w.queue.len() { rest.push(std.mem.replace<Vec<u8>>(mut w.queue[i], [])) }
+        w.queue = rest
+        w.queue_at = 0u64
     }
     .Some(msg)
+}
+
+/// Messages that were not taken yet.
+fn GrpcWatch.waiting(w: GrpcWatch) -> u64 {
+    w.queue.len() - w.queue_at
 }
 
 fn grpc_filter_hit(filters: Vec<GrpcWatchFilter>, kind: GrpcWatchKind, neighbor: str) -> bool {
