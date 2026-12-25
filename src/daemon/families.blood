@@ -212,6 +212,8 @@ fn DaemonState.gr_sweep_unicast(mut d: DaemonState, idx: u64, mask: u16) {
     if d.peers[idx].gr_unicast_mask == 0u16 {
         d.peers[idx].gr_active = false
         d.peers[idx].gr_deadline_ms = 0u64
+        d.rib.stale_received_gone(peer_ip)
+        d.rs_rib.stale_received_gone(peer_ip)
     }
     d.long_lived_done(idx, due)
     if !d.peers[idx].config.vrf.is_empty() { d.drop_family_mask(peer_ip, d.customer_bits(idx, due), true) }

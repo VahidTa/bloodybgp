@@ -113,7 +113,7 @@ The default is 86400 seconds (one day). This time is the same for all families i
 ### What occurs
 
 1. The session stops, and the restart time ends. If the restart time is zero, this step occurs immediately.
-2. BloodyBGP adds the community `LLGR_STALE` (`65535:6`) to the routes. It removes the routes with the community `NO_LLGR` (`65535:7`).
+2. BloodyBGP adds the community `LLGR_STALE` (`65535:6`) to the routes. It removes the routes with the community `NO_LLGR` (`65535:7`). The peer or an import policy can add this community.
 3. All other usable routes for the same prefix are better than these routes.
 4. BloodyBGP sends these routes only to peers that have Long-Lived Graceful Restart. For other peers, it withdraws them.
 5. The peer comes back, sends its routes, and sends End-of-RIB. BloodyBGP then removes the old routes.

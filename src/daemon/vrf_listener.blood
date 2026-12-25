@@ -130,8 +130,9 @@ fn DaemonState.note_vrf_listener_error(mut d: DaemonState, table: u32, why: str)
 
 /// Give the listeners the TCP MD5 keys of their neighbors.
 fn sync_vrf_listener_keys(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, mut listeners: Vec<VrfListener>) needs { std.sys.Net, std.os.Libc, SockOptBytes } {
-    for i in 0u64..std.Vec.len_linear<VrfListener>(listeners) {
-        let l: VrfListener = std.Vec.swap_remove<VrfListener>(mut listeners, 0u64) catch { std.NotFound => break, }
+    let done: Vec<VrfListener> = std.Vec.new_linear<VrfListener>()
+    while !std.Vec.is_empty_linear<VrfListener>(listeners) {
+        let l: VrfListener = std.Vec.pop_linear<VrfListener>(mut listeners) catch { std.NotFound => break, }
         let table: u32 = l.table
         let (want, gtsm): (Vec<Md5Key>, bool) = std.sync.Shared.with_mutex(store, { d => (d.neighbor_md5_keys(table), d.table_uses_ttl_security(table)) })
         set_listener_ttl(l.fd, gtsm)
@@ -143,8 +144,10 @@ fn sync_vrf_listener_keys(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, m
                 }
             })
         }
-        std.Vec.push_linear<VrfListener>(mut listeners, move l)
+        std.Vec.push_linear<VrfListener>(mut done, move l)
     }
+    std.Vec.drain_with<VrfListener>(move listeners) { move l => close_vrf_listener(move l) }
+    listeners = move done
 }
 
 fn DaemonState.table_uses_ttl_security(d: DaemonState, table: u32) -> bool {

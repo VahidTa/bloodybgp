@@ -260,12 +260,12 @@ test "RFC 4271 section 6.3: the IPv4 next hop of an IPv6 session is an address o
         KernelAddr { index: 4u32, addr: IpKey.v6(parse_ipv6("2001:db8:4::1")?), len: 64u8 },
     ]
     let rid: u32 = 0x0101_0101u32
-    assert pick_session_v4(addrs, .V6(ours), rid) == SessionV4 { interface: 0xC000_0201u32, router_id_ok: true }
-    assert pick_session_v4(addrs, .V6(ours), 9u32) == SessionV4 { interface: 0xC000_0201u32, router_id_ok: false }
-    assert pick_session_v4(addrs, .V6(parse_ipv6("2001:db8:4::1")?), rid) == SessionV4 { interface: 0u32, router_id_ok: true }
-    assert pick_session_v4(addrs, .V6(Ipv6Addr { hi: 0u64, lo: 1u64 }), rid).interface == 0u32
-    assert pick_session_v4(addrs, .V6Link { ip: parse_ipv6("fe80::1")?, ifindex: 3u32 }, rid).interface == 0xC000_0201u32
-    assert pick_session_v4([], .V6(ours), rid) == SessionV4 {}
+    assert pick_session_v4(addrs, [], .V6(ours), rid, 0u32) == SessionV4 { interface: 0xC000_0201u32, router_id_ok: true }
+    assert pick_session_v4(addrs, [], .V6(ours), 9u32, 0u32) == SessionV4 { interface: 0xC000_0201u32, router_id_ok: false }
+    assert pick_session_v4(addrs, [], .V6(parse_ipv6("2001:db8:4::1")?), rid, 0u32) == SessionV4 { interface: 0u32, router_id_ok: true }
+    assert pick_session_v4(addrs, [], .V6(Ipv6Addr { hi: 0u64, lo: 1u64 }), rid, 0u32).interface == 0u32
+    assert pick_session_v4(addrs, [], .V6Link { ip: parse_ipv6("fe80::1")?, ifindex: 3u32 }, rid, 0u32).interface == 0xC000_0201u32
+    assert pick_session_v4([], [], .V6(ours), rid, 0u32) == SessionV4 {}
 
     let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
     let ip: u32 = parse_ipv4("192.0.2.2")?

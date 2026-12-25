@@ -178,6 +178,7 @@ fn DaemonState.process_customer_update(mut d: DaemonState, idx: u64, upd: Update
         local_router_id: d.local.router_id,
         cluster_id: d.local.router_id,
         peer_ip: d.peers[idx].config.peer_ip,
+        peer_v4: d.peers[idx].config.vrf_ip,
         peer_bgp_id: d.peers[idx].fsm.remote_bgp_id,
         is_ibgp: false,
         from_rr_client: false,

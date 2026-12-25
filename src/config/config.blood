@@ -270,6 +270,10 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         let addr: str = p.config.addr_str()
         if !p.dynamic || seen_peers.contains(addr) { continue }
         let at: RemotePeerAddr = if p.config.peer_ip_v6 is .Some(v6) { .V6(v6) } else { .V4(p.config.peer_ip) }
+        // A configured neighbor takes its place, also one in a VRF that shares the main routing table.
+        let taken: bool = false
+        for (c, _, _, _) in parsed_peers { taken = taken || (c.remote_addr() == at && !c.is_unnumbered() && table_of_vrf(next_vrfs, c.vrf) == 0u32) }
+        if taken { continue }
         let .Some(rule) = longest_prefix(next_dynamic.prefixes, at) else { continue }
         let own: UpdatePeerRequest = p.own.clone()
         if rule.peer_group != p.config.peer_group {
@@ -340,6 +344,7 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     d.gr_deferral_s = cfg.global.gr_deferral_time
     d.gr_stale_time_s = cfg.global.gr_stale_time
     d.set_policy_engine(move next_engine)
+    d.api_policy.prune(d.policy)
     d.global_import = PolicyAssignment {
         default_action: if cfg.default_import_accept { .Accept } else { .Reject },
         policy_names: cfg.global_import_policies.clone(),
@@ -418,7 +423,6 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         }
     }
 
-    d.drop_routes_without_policy()
     d.on_policies_changed(policies_before)
 
     // Reconcile static ROAs and revalidate RIB (preserving RTR-learned VRPs).

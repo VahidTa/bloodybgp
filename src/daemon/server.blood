@@ -1169,6 +1169,10 @@ pub fn DaemonState.add_peer_with_retry(mut d: DaemonState, move cfg: PeerConfig,
     }
     if !cfg.vrf.is_empty() {
         let .Some(at) = d.vrf_index(cfg.vrf) else { return false }
+        // A VRF without a routing table shares the addresses of the main one.
+        if d.find_peer_in(d.vrfs[at].id, cfg.remote_addr()) is .Some(old) && d.peers[old].dynamic {
+            let _ = d.remove_peer(d.peers[old].config.peer_ip)
+        }
         if d.find_peer_in(d.vrfs[at].id, cfg.remote_addr()) is .Some(_) { return false }
         cfg.peer_ip = d.alloc_v6_peer_key(unnumbered_key_seed(cfg.addr_str()))
         // The VRF needs a listener.
@@ -1243,6 +1247,8 @@ pub fn DaemonState.remove_peer(mut d: DaemonState, peer_ip: u32) -> bool {
     let _ = try d.peers.remove(idx)
     d.drop_unicast_routes(peer_ip)
     d.drop_family_routes(peer_ip)
+    d.rib.forget_peer(peer_ip)
+    d.rs_rib.forget_peer(peer_ip)
     true
 }
 
@@ -1381,6 +1387,7 @@ pub fn DaemonState.snapshot_policies(d: DaemonState) -> Vec<PeerPolicySnapshot> 
 /// Re-apply policy to established peers whose effective chain differs from `before`, whether the
 /// assignment, a policy body, a prefix set or a global default changed.
 pub fn DaemonState.on_policies_changed(mut d: DaemonState, before: Vec<PeerPolicySnapshot>) {
+    d.drop_routes_without_policy()
     for snap in before {
         if d.find_peer_index(snap.peer_ip) is .Some(idx) {
             let import_changed: bool = d.outline_policy(idx, false) != snap.import_chain
@@ -2165,8 +2172,7 @@ fn DaemonState.apply_fsm_actions(mut d: DaemonState, peer_idx: u64, now_ms: u64,
                     }
                 }
                 let limit: u64 = d.peers[peer_idx].config.max_prefixes
-                // Routes that policy rejects need memory too when they are kept (RFC 9324 §5).
-                if limit > 0u64 && std.num.max(d.peer_route_count(peer_ip), d.received_count(peer_ip)) > limit {
+                if limit > 0u64 && d.stored_route_count(peer_ip) > limit {
                     let mp_actions: Vec<FsmAction> = d.peers[peer_idx].fsm.step(.MaxPrefixesExceeded, now_ms)
                     let mp_outs: Vec<BgpMessage> = d.apply_fsm_actions(peer_idx, now_ms, move mp_actions)
                     for mo in move mp_outs {
@@ -2486,7 +2492,8 @@ pub fn DaemonState.on_dial_failed(mut d: DaemonState, peer_ip: u32, now_ms: u64)
     let .Some(idx) = d.find_peer_index(peer_ip) else {
         return
     }
-    if d.peers[idx].connected {
+    // Without `dialing` the attempt was given up already, for example because the address is another one.
+    if d.peers[idx].connected || !d.peers[idx].dialing {
         return
     }
     d.peers[idx].dialing = false
@@ -2768,7 +2775,8 @@ fn peer_session(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, peer_ip: u3
     std.sync.Shared.with_mutex(store, { d => d.current_session(peer_ip) })
 }
 
-/// Close outbound dials to `peer_ip` that are still connecting, once an inbound connection has won.
+/// Close outbound dials to `peer_ip` that are still connecting, once an inbound connection has won or
+/// a new dial replaces them.
 fn drop_connecting_conns(
     mut conns: Vec<BgpConn>,
     mut poller: std.sys.Poller,
@@ -2880,7 +2888,7 @@ fn promote_candidate(
     supersede_other_conns(mut conns, mut poller, pip, now_ms, restarted)
     let local: Option<(RemotePeerAddr, u16)> = socket_endpoint(conn.fd, false)
     let remote: Option<(RemotePeerAddr, u16)> = socket_endpoint(conn.fd, true)
-    let own_v4: SessionV4 = session_v4(local, router_id_of(store))
+    let own_v4: SessionV4 = session_v4(local, router_id_of(store), table_of_peer(store, pip))
     let (replies, eopts, dopts, still_conn, sid): (Vec<BgpMessage>, WireOpts, WireOpts, bool, u64) = std.sync.Shared.with_mutex(store, { mut d =>
         let .Some(pi) = d.find_peer_index(pip) else {
             return ([], WireOpts {}, WireOpts {}, false, 0u64)
@@ -3081,7 +3089,7 @@ pub fn run_bgp_engine(
                                     }
                                 }
                                 let ends: (Option<(RemotePeerAddr, u16)>, Option<(RemotePeerAddr, u16)>) = (socket_endpoint(fd, false), socket_endpoint(fd, true))
-                                let own_v4: SessionV4 = session_v4(ends.0, router_id_of(store))
+                                let own_v4: SessionV4 = session_v4(ends.0, router_id_of(store), table)
                                 let decision: IncomingPeerDecision = std.sync.Shared.with_mutex(store, { mut d =>
                                     let res: IncomingPeerDecision = d.accept_incoming_in(table, remote_addr, now_ms)
                                     if res is .Accepted { peer_key, .. } {
@@ -3222,7 +3230,7 @@ pub fn run_bgp_engine(
                             if attached is .Some(init_msgs) {
                                 conn.session_id = peer_session(store, pip)
                                 let ends: (Option<(RemotePeerAddr, u16)>, Option<(RemotePeerAddr, u16)>) = (socket_endpoint(conn.fd, false), socket_endpoint(conn.fd, true))
-                                let own_v4: SessionV4 = session_v4(ends.0, router_id_of(store))
+                                let own_v4: SessionV4 = session_v4(ends.0, router_id_of(store), table_of_peer(store, pip))
                                 std.sync.Shared.with_mutex(store, { mut d =>
                                     d.set_session_endpoints(pip, ends.0, ends.1)
                                     d.set_session_v4(pip, own_v4)
@@ -3350,6 +3358,8 @@ pub fn run_bgp_engine(
                                                 }
                                                 let (replies, eopts): (Vec<BgpMessage>, WireOpts) = std.sync.Shared.with_mutex(store, { mut d =>
                                                     let outs: Vec<BgpMessage> = d.on_peer_decode_error(pip, move err, now_ms)
+                                                    // The session has ended already: what waits is the NOTIFICATION that says why.
+                                                    if outs.is_empty() { for q in d.drain_peer_outbox_opts(pip).0 { outs.push(q.clone()) } }
                                                     let eo: WireOpts = match d.find_peer_index(pip) {
                                                         .Some(pi) => d.peers[pi].fsm.encode_opts(),
                                                         .None => WireOpts {},
@@ -3516,6 +3526,8 @@ pub fn run_bgp_engine(
                 let .Some((peer_ip, addr)) = cand else {
                     break
                 }
+                // An attempt that was given up may go to an old address or an old VRF.
+                drop_connecting_conns(mut conns, mut poller, peer_ip)
                 let pol: PeerSocketPolicy = std.sync.Shared.with_mutex(store, { d => d.peer_socket_policy(peer_ip) })
                 match (try dial_peer(addr, pol)) {
                     .Ok(.Connected { fd }) => {
@@ -3530,7 +3542,7 @@ pub fn run_bgp_engine(
                             continue
                         }
                         let ends: (Option<(RemotePeerAddr, u16)>, Option<(RemotePeerAddr, u16)>) = (socket_endpoint(fd, false), socket_endpoint(fd, true))
-                        let own_v4: SessionV4 = session_v4(ends.0, router_id_of(store))
+                        let own_v4: SessionV4 = session_v4(ends.0, router_id_of(store), table_of_peer(store, peer_ip))
                         std.sync.Shared.with_mutex(store, { mut d =>
                             d.set_session_endpoints(peer_ip, ends.0, ends.1)
                             d.set_session_v4(peer_ip, own_v4)

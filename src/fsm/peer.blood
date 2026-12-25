@@ -426,7 +426,7 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
     let actions: Vec<FsmAction> = []
     // What a peer still sends on a connection that is about to close changes nothing (RFC 4271 §8.2.2,
     // Idle: events 9-12 and 15-28). An answer would go out before the NOTIFICATION that says why.
-    if f.state is .Idle && (ev is .RecvOpen(_) || ev is .RecvKeepalive || ev is .RecvUpdate(_) || ev is .RecvNotification(_) || ev is .RecvRouteRefresh(_)) {
+    if f.state is .Idle && (ev is .RecvOpen(_) || ev is .RecvKeepalive || ev is .RecvUpdate(_) || ev is .RecvNotification(_) || ev is .RecvRouteRefresh(_) || ev is .DecodeFailed(_)) {
         f.msg_in += 1u64
         return actions
     }

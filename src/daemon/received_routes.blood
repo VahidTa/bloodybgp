@@ -17,17 +17,24 @@ fn DaemonState.has_all_received(d: DaemonState, idx: u64) -> bool {
     if d.peers[idx].config.route_server_client { d.rs_rib.has_all_received(ip) } else { d.rib.has_all_received(ip) }
 }
 
+fn DaemonState.has_session_received(d: DaemonState, idx: u64) -> bool {
+    let ip: u32 = d.peers[idx].config.peer_ip
+    if d.peers[idx].config.route_server_client { d.rs_rib.has_session_received(ip) } else { d.rib.has_session_received(ip) }
+}
+
 fn DaemonState.received_count(d: DaemonState, peer_ip: u32) -> u64 {
     d.rib.received_count(peer_ip) + d.rs_rib.received_count(peer_ip)
 }
 
-/// Decide it for a session that has just started, before its first route.
+/// Decide it for a session that has just started, before its first route. Routes may be left from before
+/// a restart of the peer. If they were not kept then, not everything is here until its End-of-RIB.
 fn DaemonState.received_session_up(mut d: DaemonState, idx: u64) {
     let ip: u32 = d.peers[idx].config.peer_ip
     let rs: bool = d.peers[idx].config.route_server_client
     let on: bool = d.wants_received(idx)
-    d.rib.keep_received(ip, on && !rs, true)
-    d.rs_rib.keep_received(ip, on && rs, true)
+    let what: KeptRoutes = if d.peers[idx].gr_unicast_mask == 0u16 || d.has_all_received(idx) { .All } else { .Session }
+    d.rib.keep_received(ip, on && !rs, what)
+    d.rs_rib.keep_received(ip, on && rs, what)
 }
 
 /// Run the import policy of a peer over the routes that are kept for it.
@@ -37,8 +44,12 @@ fn DaemonState.reapply_received(mut d: DaemonState, idx: u64, only_changed: bool
     let imp: Option<CompiledPolicyChain> = d.lend_policy(idx, false)
     let roas: Option<RoaTable> = if d.roas.is_empty() { .None } else { .Some(std.mem.replace<RoaTable>(mut d.roas, RoaTable.new())) }
     let rs: bool = d.peers[idx].config.route_server_client
-    let v4: RouteChanges<Prefix> = if rs { d.rs_rib.reapply_v4(ip, own_as, imp, roas, only_changed) } else { d.rib.reapply_v4(ip, own_as, imp, roas, only_changed) }
-    let v6: RouteChanges<Ipv6Prefix> = if rs { d.rs_rib.reapply_v6(ip, own_as, imp, roas, only_changed) } else { d.rib.reapply_v6(ip, own_as, imp, roas, only_changed) }
+    let phase: u16 = d.peers[idx].long_lived.phase
+    let how: Reapply = Reapply { only_changed, long_lived: (phase & GR_V4_UNICAST) != 0u16, list: d.bmp_wants_post(idx) }
+    let how6: Reapply = Reapply { only_changed, long_lived: (phase & GR_V6_UNICAST) != 0u16, list: how.list }
+    let (seen4, seen6): (Vec<(Prefix, u32)>, Vec<(Ipv6Prefix, u32)>) = ([], [])
+    let v4: RouteChanges<Prefix> = if rs { d.rs_rib.reapply_v4(ip, own_as, imp, roas, how, mut seen4) } else { d.rib.reapply_v4(ip, own_as, imp, roas, how, mut seen4) }
+    let v6: RouteChanges<Ipv6Prefix> = if rs { d.rs_rib.reapply_v6(ip, own_as, imp, roas, how6, mut seen6) } else { d.rib.reapply_v6(ip, own_as, imp, roas, how6, mut seen6) }
     if move roas is .Some(table) { d.roas = table }
     d.return_policy(idx, false, move imp)
     if rs {
@@ -48,6 +59,7 @@ fn DaemonState.reapply_received(mut d: DaemonState, idx: u64, only_changed: bool
         d.broadcast_v4_changes(v4)
         d.broadcast_v6_changes(v6)
     }
+    if how.list { for u in withdrawals_of(seen4, seen6) { d.bmp_note_post(idx, u, d.last_tick_ms) } }
     d.unicast_changed()
 }
 
@@ -58,9 +70,10 @@ fn DaemonState.import_policy_changed(mut d: DaemonState, idx: u64) {
     let rs: bool = d.peers[idx].config.route_server_client
     let complete: bool = d.has_all_received(idx)
     let on: bool = d.wants_received(idx)
-    if complete { d.reapply_received(idx, false) }
-    d.rib.keep_received(ip, on && !rs, complete)
-    d.rs_rib.keep_received(ip, on && rs, complete)
+    let what: KeptRoutes = if complete { .All } else if d.has_session_received(idx) { .Session } else { .Part }
+    if !(what is .Part) { d.reapply_received(idx, false) }
+    d.rib.keep_received(ip, on && !rs, what)
+    d.rs_rib.keep_received(ip, on && rs, what)
     if !complete { d.ask_unicast_again(idx) }
     d.request_family_refresh(ip)
 }

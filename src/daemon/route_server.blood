@@ -81,6 +81,31 @@ fn DaemonState.drop_unicast_routes(mut d: DaemonState, peer_ip: u32) {
     d.rs_broadcast_v6(d.rs_rib.withdraw_v6_peer_changes(peer_ip), peer_ip)
 }
 
+/// Drop the unicast routes in use from `peer_ip`, but not the ones that are kept as they came.
+fn DaemonState.drop_accepted_unicast(mut d: DaemonState, peer_ip: u32) {
+    let v4: RouteChanges<Prefix> = RouteChanges { changed: [], withdrawn: [] }
+    let v6: RouteChanges<Ipv6Prefix> = RouteChanges { changed: [], withdrawn: [] }
+    if d.is_rs_client(peer_ip) {
+        d.rs_rib.v4.withdraw_peer(peer_ip, false, mut v4)
+        d.rs_rib.v6.withdraw_peer(peer_ip, false, mut v6)
+        d.rs_broadcast_v4(v4, peer_ip)
+        d.rs_broadcast_v6(v6, peer_ip)
+    } else {
+        d.rib.v4.withdraw_peer(peer_ip, false, mut v4)
+        d.rib.v6.withdraw_peer(peer_ip, false, mut v6)
+        d.broadcast_v4_changes(v4)
+        d.broadcast_v6_changes(v6)
+    }
+    d.unicast_changed()
+}
+
+/// Number of routes that count for `max_prefixes`. Routes that policy rejects need memory too when they
+/// are kept (RFC 9324 §5), so for unicast it is the larger number of the two tables.
+fn DaemonState.stored_route_count(d: DaemonState, peer_ip: u32) -> u64 {
+    std.num.max(d.rib.peer_prefix_count(peer_ip) + d.rs_rib.peer_prefix_count(peer_ip), d.received_count(peer_ip))
+        + d.fam_rib.peer_path_count(peer_ip) + d.rs_fam.peer_path_count(peer_ip)
+}
+
 /// Routes stored for a peer, over all families.
 fn DaemonState.peer_route_count(d: DaemonState, peer_ip: u32) -> u64 {
     d.rib.peer_prefix_count(peer_ip) + d.fam_rib.peer_path_count(peer_ip)

@@ -96,6 +96,7 @@ bldctl kernel enable --redistribute connect,static
 | `dhcp`, `ospf`, `isis`, `rip`, `eigrp`, `babel`, `bird` | Routes of this protocol or program |
 
 - Only routes in the main table apply. Link-local and loopback addresses do not apply.
+- Interfaces in a VRF and the VRF devices do not apply.
 - The metric of the kernel route becomes the MED.
 - A route that you added for the same prefix has priority.
 - To stop, use `--redistribute none`.
@@ -139,6 +140,7 @@ BloodyBGP does these steps for you:
 - It sends the received traffic with the label of the VRF to the VRF device.
 - It installs the routes from the [peers in the VRF](vrf.md#connect-a-customer-router) without a label.
 - When you remove the VRF, it removes the device, but only if the same process created it.
+- If Linux cannot remove the device, the route that rejects traffic stays. BloodyBGP tries again after 5 seconds.
 - When you change the `id` of the VRF, it removes the device and creates it again. Then you must do step 4 again.
 - When the daemon stops, the device stays, because the interfaces of customers are connected to it.
 

@@ -113,7 +113,7 @@ fn v4_path_as_sent(
         own.relay_v4(mut w)
     }
     if export_policy is .Some(chain) {
-        let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut w, peer_ip)
+        let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut w, own.policy_address(peer_ip))
         if disp is .Reject {
             return false
         }
@@ -150,7 +150,7 @@ fn v6_path_as_sent(
         own.relay_v6(mut w)
     }
     if export_policy is .Some(chain) {
-        let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut w, peer_ip)
+        let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut w, own.policy_address(peer_ip))
         if disp is .Reject {
             return false
         }

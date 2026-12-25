@@ -46,7 +46,7 @@ fn DaemonState.delete_policy(mut d: DaemonState, name: str) -> Result<bool, str>
 }
 
 fn DaemonState.delete_prefix_set(mut d: DaemonState, name: str) -> Result<bool, str> {
-    if d.prefix_set_user(name) is .Some(user) { return .Err(user) }
+    if d.policy.has_prefix_set(name) && d.prefix_set_user(name) is .Some(user) { return .Err(user) }
     let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
     let removed: bool = d.policy.remove_prefix_set(name)
     if removed { d.on_policies_changed(before) }

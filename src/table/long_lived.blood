@@ -53,6 +53,37 @@ fn UniTable.begin_long_lived<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTa
     out
 }
 
+/// The stale routes of a peer with NO_LLGR.
+fn UniTable.stale_without_llgr<P: UniKey + Eq + Hash, A: UniKey + Eq>(t: UniTable<P, A>, peer_ip: u32) -> Vec<(P, u32)> {
+    let out: Vec<(P, u32)> = []
+    for at in t.routes_from(peer_ip) {
+        let r: UniRoute = t.routes[at.to_u64()]
+        if r.stale && contains_u32(t.attrs[r.attrs.to_u64()].communities, COMMUNITY_NO_LLGR) { out.push((t.prefix_at(r.dest.to_u64()), r.path_id)) }
+    }
+    out
+}
+
+/// [[UniTable.begin_long_lived]] for the IPv4 routes, also for those kept as they came. One that import
+/// policy has marked with NO_LLGR goes there too, or it would come back when the ROAs change.
+fn RibTable.begin_long_lived_v4(mut t: RibTable, peer_ip: u32) -> RouteChanges<Prefix> {
+    if t.raw.keeps(peer_ip) {
+        let unused: RouteChanges<Prefix> = RouteChanges { changed: [], withdrawn: [] }
+        for (prefix, path_id) in t.v4.stale_without_llgr(peer_ip) { let _ = t.raw.v4.withdraw(prefix, peer_ip, path_id, mut unused) }
+        let _ = t.raw.v4.begin_long_lived(peer_ip)
+    }
+    t.v4.begin_long_lived(peer_ip)
+}
+
+/// [[RibTable.begin_long_lived_v4]] for IPv6.
+fn RibTable.begin_long_lived_v6(mut t: RibTable, peer_ip: u32) -> RouteChanges<Ipv6Prefix> {
+    if t.raw.keeps(peer_ip) {
+        let unused: RouteChanges<Ipv6Prefix> = RouteChanges { changed: [], withdrawn: [] }
+        for (prefix, path_id) in t.v6.stale_without_llgr(peer_ip) { let _ = t.raw.v6.withdraw(prefix, peer_ip, path_id, mut unused) }
+        let _ = t.raw.v6.begin_long_lived(peer_ip)
+    }
+    t.v6.begin_long_lived(peer_ip)
+}
+
 fn UniAttrs.copy_of<A: UniKey + Eq>(a: UniAttrs<A>) -> UniAttrs<A> {
     UniAttrs {
         origin: a.origin, is_ibgp: a.is_ibgp, as_path: a.as_path.clone(),

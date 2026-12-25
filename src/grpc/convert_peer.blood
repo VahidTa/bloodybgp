@@ -476,6 +476,13 @@ pub fn DaemonState.grpc_peer_rows(d: DaemonState, only: Option<u32>, advertised:
             row.accepted_fam.push(ok)
             row.advertised_fam.push(0u64)
         }
+        if !d.peers[i].config.vrf.is_empty() {
+            // Its unicast routes are kept as VPN routes.
+            row.received_v4 = std.mem.replace<u64>(mut row.received_fam[FAM_VPNV4.to_u64()], 0u64)
+            row.received_v6 = std.mem.replace<u64>(mut row.received_fam[FAM_VPNV6.to_u64()], 0u64)
+            row.accepted_fam[FAM_VPNV4.to_u64()] = 0u64
+            row.accepted_fam[FAM_VPNV6.to_u64()] = 0u64
+        }
         if advertised {
             d.peers[i].adj_rib_out_fam.for_each { k, _n =>
                 row.advertised_fam[k[0u64].to_u64()] += 1u64

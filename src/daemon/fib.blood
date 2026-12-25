@@ -21,6 +21,7 @@ const LABEL_IMPLICIT_NULL: u32 = 3u32
 
 const ERRNO_PERM: i32 = 1
 const ERRNO_SRCH: i32 = 3
+const ERRNO_NODEV: i32 = 19
 
 /// Section `kernel` of the configuration file.
 @derive(std.Json, Eq, Show)
@@ -141,6 +142,10 @@ pub struct FibState {
     undone: Vec<FibOp> = [],
     undone_at_ms: u64 = 0u64,
     vrf_removed: Vec<str> = [],
+    /// What comes after a VRF device was made or removed, once the kernel has said so.
+    follow: Vec<FibOp> = [],
+    /// When to try again to remove a VRF device, or 0.
+    vrf_retry_ms: u64 = 0u64,
     /// Label routes in the kernel, and the VRF device each one leads to.
     labels: Map<u32, u32> = Map.new(),
 }
@@ -252,12 +257,17 @@ fn DaemonState.fib_mark_refused(mut d: DaemonState) {
 
 // Next hops --------------------------------------------------------------------------------------
 
-/// Table of the VRF that an interface belongs to, or 0.
-fn FibState.table_of_link(f: FibState, index: u32) -> u32 {
+/// Table of the VRF that an interface belongs to, or 0. The VRF device itself is part of the VRF: it
+/// often has the loopback address of the VRF.
+fn table_of_link(links: Vec<KernelLink>, index: u32) -> u32 {
     let master: u32 = 0u32
-    for l in f.links { if l.index == index { master = l.master } }
+    for l in links {
+        if l.index != index { continue }
+        if l.vrf_table is .Some(own) { return own }
+        master = l.master
+    }
     if master == 0u32 { return 0u32 }
-    for l in f.links { if l.index == master { return l.vrf_table ?? 0u32 } }
+    for l in links { if l.index == master { return l.vrf_table ?? 0u32 } }
     0u32
 }
 
@@ -266,7 +276,7 @@ fn FibState.resolve(f: FibState, ip: IpKey) -> Option<FibHop> {
     if ip.is_unspecified() || ip.is_loopback() { return .None }
     // Our own address cannot be a next hop (RFC 4271 §6.3).
     for a in f.addrs {
-        if a.addr.hi == ip.hi && a.addr.lo == ip.lo && a.addr.v6 == ip.v6 && (ip.scope == 0u32 || a.index == ip.scope) && f.table_of_link(a.index) == ip.table { return .None }
+        if a.addr.hi == ip.hi && a.addr.lo == ip.lo && a.addr.v6 == ip.v6 && (ip.scope == 0u32 || a.index == ip.scope) && table_of_link(f.links, a.index) == ip.table { return .None }
     }
     let len: u8 = ip.bits()
     let table: u32 = if ip.table == 0u32 { RT_TABLE_MAIN } else { ip.table }
@@ -578,6 +588,8 @@ pub fn DaemonState.fib_take_work(mut d: DaemonState, max: u64) -> Vec<FibOp> {
             if op is .Remove { key, metric } && !(d.fib.installed.get_view(key) is .Some(e) && e.metric == metric) { out.push(op.clone()) }
         }
     }
+    for op in std.mem.take(mut d.fib.follow) { out.push(op.clone()) }
+    if d.fib.vrf_retry_ms != 0u64 && d.last_tick_ms >= d.fib.vrf_retry_ms { d.fib.vrf_dirty = true }
     if d.fib.vrf_dirty { d.fib_vrf_ops(mut out) }
     while out.len() < max {
         let .Ok(key) = (try d.fib.dirty.pop()) else { break }
@@ -604,30 +616,20 @@ pub fn DaemonState.fib_take_work(mut d: DaemonState, max: u64) -> Vec<FibOp> {
 /// Wait before a refused removal is tried again.
 const FIB_UNDONE_MS: u64 = 5_000u64
 
-fn add_vrf_ops(v: FibVrf, mut out: Vec<FibOp>) {
-    out.push(.AddVrf { name: v.name.clone(), table: v.table })
-    for v6 in [false, true] { out.push(.GuardVrf { name: v.name.clone(), table: v.table, v6 }) }
-}
-
-fn remove_vrf_ops(index: u32, table: u32, mut out: Vec<FibOp>) {
-    out.push(.RemoveVrf { index, table })
-    if table == 0u32 { return }
-    for v6 in [false, true] { out.push(.UnguardVrf { table, v6 }) }
-}
-
 fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
     d.fib.vrf_dirty = false
+    d.fib.vrf_retry_ms = 0u64
     let used: Set<u32> = Set.new<u32>()
     for v in d.fib.vrfs {
         let _ = used.insert(v.label)
         let link: Option<KernelLink> = .None
         for l in d.fib.links { if l.name == v.name { link = .Some(l.clone()) } }
         match link {
-            .None => add_vrf_ops(v, mut out),
+            .None => out.push(.AddVrf { name: v.name.clone(), table: v.table }),
             .Some(l) if !(l.vrf_table is .None) && l.vrf_table != .Some(v.table) && d.fib.vrf_created.contains(v.name) => {
                 // Our own device, for the table that the VRF had before.
-                remove_vrf_ops(l.index, l.vrf_table ?? 0u32, mut out)
-                add_vrf_ops(v, mut out)
+                out.push(.RemoveVrf { index: l.index, table: l.vrf_table ?? 0u32 })
+                out.push(.AddVrf { name: v.name.clone(), table: v.table })
                 d.log("VRF ${v.name}: a new device for table ${v.table}; add its interfaces to the VRF again")
             },
             .Some(l) if l.vrf_table != .Some(v.table) => {
@@ -646,7 +648,7 @@ fn DaemonState.fib_vrf_ops(mut d: DaemonState, mut out: Vec<FibOp>) {
         let back: bool = false
         for v in d.fib.vrfs { back = back || v.name == name }
         if back || !d.fib.vrf_created.contains(name) { continue }
-        for l in d.fib.links { if l.name == name { remove_vrf_ops(l.index, l.vrf_table ?? 0u32, mut out) } }
+        for l in d.fib.links { if l.name == name { out.push(.RemoveVrf { index: l.index, table: l.vrf_table ?? 0u32 }) } }
         let _ = d.fib.vrf_created.remove(name)
     }
 }
@@ -683,8 +685,9 @@ pub fn DaemonState.fib_done(mut d: DaemonState, results: Vec<(FibOp, i32)>) {
                     d.fib.undone_at_ms = d.last_tick_ms + FIB_UNDONE_MS
                 }
             },
-            .AddVrf { name, .. } => {
+            .AddVrf { name, table } => {
                 if code == 0 {
+                    for v6 in [false, true] { d.fib.follow.push(.GuardVrf { name: name.clone(), table, v6 }) }
                     let _ = d.fib.vrf_created.insert(name.clone())
                     let _ = d.fib.vrf_errors.remove(name)
                     d.fib.resync = true
@@ -714,10 +717,27 @@ pub fn DaemonState.fib_done(mut d: DaemonState, results: Vec<(FibOp, i32)>) {
                 }
             },
             .RemoveLabel { label } => { let _ = d.fib.labels.remove(label) },
-            .RemoveVrf { .. } => if code == 0 { d.fib.resync = true },
+            .RemoveVrf { index, table } => d.vrf_device_removed(index, table, code),
             .UnguardVrf { .. } | .LinkUp { .. } => (),
         }
     }
+}
+
+/// The end of the table may only go when the device is gone: until then packets still use the table.
+fn DaemonState.vrf_device_removed(mut d: DaemonState, index: u32, table: u32, code: i32) {
+    if code == 0 || code == ERRNO_NODEV {
+        if table != 0u32 { for v6 in [false, true] { d.fib.follow.push(.UnguardVrf { table, v6 }) } }
+        d.fib.resync = true
+        return
+    }
+    // It is still ours, and still has to go.
+    for l in d.fib.links {
+        if l.index != index { continue }
+        let _ = d.fib.vrf_created.insert(l.name.clone())
+        if !d.fib.vrf_removed.contains(l.name) { d.fib.vrf_removed.push(l.name.clone()) }
+        d.log("cannot remove the VRF device ${l.name}: ${errno_text(code)}")
+    }
+    d.fib.vrf_retry_ms = d.last_tick_ms + FIB_UNDONE_MS
 }
 
 /// Stop, and return what has to be removed from the kernel.
@@ -725,6 +745,7 @@ pub fn DaemonState.fib_stop(mut d: DaemonState) -> Vec<FibOp> {
     // Routes of an earlier run that were not removed yet go too. A VRF device stays: it can have
     // interfaces of customers in it.
     let out: Vec<FibOp> = std.mem.take(mut d.fib.strays)
+    for op in std.mem.take(mut d.fib.follow) { out.push(op.clone()) }
     for op in std.mem.take(mut d.fib.undone) { out.push(op.clone()) }
     d.fib.installed.for_each { key, e => out.push(.Remove { key, metric: e.metric }) }
     d.fib.labels.for_each { label, _i => out.push(.RemoveLabel { label }) }
@@ -784,17 +805,8 @@ fn FibState.address_on(f: FibState, index: u32, v6: bool) -> Option<IpKey> {
 
 /// Interface is up and not part of a VRF.
 fn FibState.is_main_link(f: FibState, index: u32) -> bool {
-    let master: u32 = 0u32
-    let up: bool = false
-    for l in f.links { 
-        if l.index == index {
-            master = l.master
-            up = l.up
-        }
-    }
-    if !up { return false }
-    for l in f.links { if l.index == master && !(l.vrf_table is .None) { return false } }
-    true
+    for l in f.links { if l.index == index { return l.up && table_of_link(f.links, index) == 0u32 } }
+    false
 }
 
 /// Prefix, next hop, and MED of every kernel route to announce. As in GoBGP and RustyBGP the kernel

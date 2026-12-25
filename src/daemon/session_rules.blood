@@ -53,8 +53,16 @@ fn DaemonState.drop_routes_without_policy(mut d: DaemonState) {
     for i in 0u64..d.peers.len() {
         if d.import_blocked_by_rfc8212(i) {
             let ip: u32 = d.peers[i].config.peer_ip
-            if d.has_all_received(i) { d.reapply_received(i, false) } else { d.drop_unicast_routes(ip) }
+            let told: Vec<UpdateMessage> = d.bmp_withdrawals(i)
+            if d.has_session_received(i) {
+                d.reapply_received(i, false)
+                // Those that are only kept from before a restart of the peer.
+                if !d.has_all_received(i) { d.drop_accepted_unicast(ip) }
+            } else {
+                d.drop_unicast_routes(ip)
+            }
             d.drop_family_routes(ip)
+            for u in told { d.enqueue_bmp_for(d.bmp_monitor_frame(i, true, u, d.last_tick_ms), .Some(true)) }
         }
     }
 }
@@ -209,17 +217,18 @@ pub struct SessionV4 {
     pub router_id_ok: bool = false,
 }
 
-/// Pick them from the addresses of this host.
-fn pick_session_v4(addrs: Vec<KernelAddr>, local: RemotePeerAddr, router_id: u32) -> SessionV4 {
+/// Pick them from the addresses of this host that belong to the routing table of the session: 0 is the
+/// main one. A VRF can have the same addresses as another, and the peer cannot reach those of others.
+fn pick_session_v4(addrs: Vec<KernelAddr>, links: Vec<KernelLink>, local: RemotePeerAddr, router_id: u32, table: u32) -> SessionV4 {
     let out: SessionV4 = SessionV4 {}
     let index: u32 = 0u32
     match local {
         .V4(_) => return out,
         .V6Link { ifindex, .. } => index = ifindex,
-        .V6(ip) => for a in addrs { if a.addr.v6 && a.addr.hi == ip.hi && a.addr.lo == ip.lo { index = a.index } },
+        .V6(ip) => for a in addrs { if a.addr.v6 && a.addr.hi == ip.hi && a.addr.lo == ip.lo && table_of_link(links, a.index) == table { index = a.index } },
     }
     for a in addrs {
-        if a.addr.v6 || a.addr.is_loopback() { continue }
+        if a.addr.v6 || a.addr.is_loopback() || table_of_link(links, a.index) != table { continue }
         let ip: u32 = a.addr.lo.to_u32()
         out.router_id_ok = out.router_id_ok || ip == router_id
         if a.index == index && index != 0u32 && out.interface == 0u32 { out.interface = ip }
@@ -228,20 +237,26 @@ fn pick_session_v4(addrs: Vec<KernelAddr>, local: RemotePeerAddr, router_id: u32
 }
 
 /// Read them for a connection. Only Linux tells; elsewhere there are none.
-fn session_v4(local: Option<(RemotePeerAddr, u16)>, router_id: u32) -> SessionV4 needs { std.os.Libc, SockOptBytes, std.sys.Net, std.tasks.Tasks } {
+fn session_v4(local: Option<(RemotePeerAddr, u16)>, router_id: u32, table: u32) -> SessionV4 needs { std.os.Libc, SockOptBytes, std.sys.Net, std.tasks.Tasks } {
     let .Some((addr, _)) = local else { return SessionV4 {} }
     if !addr.is_v6() { return SessionV4 {} }
     let s: KernelSnapshot = KernelSnapshot {}
     let _ = try {
         let q: NlRequests = NlRequests { fd: open_netlink([])?, seq: 0u32 }
         defer close_requests(move q)
+        q.dump(RTM_GETLINK, AF_UNSPEC, mut s)?
         q.dump(RTM_GETADDR, AF_UNSPEC, mut s)?
     }
-    pick_session_v4(s.addrs, addr, router_id)
+    pick_session_v4(s.addrs, s.links, addr, router_id, table)
 }
 
 fn router_id_of(store: std.sync.Shared<std.sync.Mutex<DaemonState>>) -> u32 {
     std.sync.Shared.with_mutex(store, { d => d.local.router_id })
+}
+
+/// Linux table that the connection of a neighbor uses.
+fn table_of_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, peer_ip: u32) -> u32 {
+    std.sync.Shared.with_mutex(store, { d => if d.find_peer_index(peer_ip) is .Some(i) { d.address_table(i) } else { 0u32 } })
 }
 
 fn DaemonState.set_session_v4(mut d: DaemonState, peer_ip: u32, own: SessionV4) {

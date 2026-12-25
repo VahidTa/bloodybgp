@@ -38,6 +38,9 @@ test "UPDATE: AS4_PATH with wrong flags withdraws the routes (RFC 7606 section 3
 test "FSM: messages in Idle are ignored (RFC 4271 section 8.2.2)" {
     let f: PeerFsm = PeerFsm.new(65001u32, parse_ipv4("1.1.1.1")?, 65002u32, 90u16)
     assert f.step(.RecvKeepalive, 5u64).is_empty()
+    // Nor does damaged input get an answer, or end the routes that are kept for a restart.
+    assert f.step(.DecodeFailed(.BadMarker), 5u64).is_empty() && f.step(.DecodeFailed(.Truncated), 5u64).is_empty()
+    assert !f.hard_reset
     assert f.state is .Idle
 }
 
@@ -116,6 +119,7 @@ test "kernel routes: a refused removal is tried again, unless the route is back"
     let pe: u32 = parse_ipv4("10.0.0.2")?
     let _ = d.on_peer_message(pe, .Update(tv_reach("65001:9", "10.1.0.0/16", 77u32, ["65001:1"], 100u32)?), 10u64)
     let _ = ft_vpn_step(mut d)
+    let _ = ft_vpn_step(mut d)
     let _ = d.on_peer_message(pe, .Update(tv_unreach("65001:9", "10.1.0.0/16")?), 11u64)
     let work: Vec<FibOp> = d.fib_take_work(1_000u64)
     assert work.len() == 1u64
@@ -130,6 +134,7 @@ test "kernel routes: our VRF device is made again for another table" {
     let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
     let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
     let _ = ft_vpn_step(mut d)
+    let _ = ft_vpn_step(mut d)
     let s: KernelSnapshot = KernelSnapshot { links: [KernelLink { index: 7u32, name: "red", up: true, vrf_table: .Some(100u32) }] }
     d.fib_load(s.clone())
     let _ = ft_vpn_step(mut d)
@@ -137,7 +142,8 @@ test "kernel routes: our VRF device is made again for another table" {
     let _ = tv_add(mut d, "red", 101u32, "65001:1", ["65001:1"], [])?
     d.fib_load(move s)
     let ops: Vec<str> = ft_vpn_step(mut d)
-    assert ops.contains("unvrf 7") && ops.contains("vrf red 101") && ops.contains("guard 101 false")
+    assert ops.contains("unvrf 7") && ops.contains("vrf red 101")
+    assert ft_vpn_step(mut d) == ["guard 101 false", "guard 101 true", "unguard 100 false", "unguard 100 true"]
 }
 
 test "unnumbered: a renamed interface or a connection attempt to an old address ends" {

@@ -37,15 +37,18 @@ pub struct GrpcPolicyTxn {
     pub eng: PolicyEngine,
 }
 
+/// Forget the policies that something else has replaced or removed, and the statements whose prefix set
+/// has gone with them: with one of those, nothing could be compiled any more.
+fn ApiPolicyCatalog.prune(mut cat: ApiPolicyCatalog, eng: PolicyEngine) {
+    cat.policies.retain { p => eng.get_policy(p.name) == .Some(p.compiled.clone()) }
+    cat.statements.retain { s =>
+        !(s.conditions is .Some(c) && c.prefix_set is .Some(m) && !m.name.is_empty() && !eng.has_prefix_set(m.name))
+    }
+}
+
 pub fn DaemonState.grpc_policy_begin(d: DaemonState) -> GrpcPolicyTxn {
     let cat: ApiPolicyCatalog = d.api_policy.clone()
-    let kept: Vec<ApiPolicyDef> = []
-    for p in cat.policies {
-        if d.policy.get_policy(p.name) == .Some(p.compiled.clone()) {
-            kept.push(p.clone())
-        }
-    }
-    cat.policies = kept
+    cat.prune(d.policy)
     GrpcPolicyTxn { cat, eng: d.policy.clone() }
 }
 
@@ -1483,11 +1486,18 @@ pub fn DaemonState.grpc_set_policies(mut d: DaemonState, req: api.SetPoliciesReq
     d.api_policy = t.cat.clone()
     d.global_import = global_in
     d.global_export = global_out
+    // A neighbor that is not in the request has no policies of its own any more: a member of a peer
+    // group gets those of the group.
     for i in 0u64..d.peers.len() {
-        d.peers[i].config.import_policies = []
-        d.peers[i].config.export_policies = []
-        d.peers[i].config.default_import_accept = true
-        d.peers[i].config.default_export_accept = true
+        let group: UpdatePeerRequest = find_group(d.peer_groups, d.peers[i].config.peer_group) ?? UpdatePeerRequest {}
+        d.peers[i].config.import_policies = group.import_policies ?? []
+        d.peers[i].config.export_policies = group.export_policies ?? []
+        d.peers[i].config.default_import_accept = group.default_import_accept ?? true
+        d.peers[i].config.default_export_accept = group.default_export_accept ?? true
+        d.peers[i].own.import_policies = .None
+        d.peers[i].own.export_policies = .None
+        d.peers[i].own.default_import_accept = .None
+        d.peers[i].own.default_export_accept = .None
     }
     for (i, side, pa) in peer_sets {
         if side {
@@ -1497,10 +1507,7 @@ pub fn DaemonState.grpc_set_policies(mut d: DaemonState, req: api.SetPoliciesReq
             d.peers[i].config.export_policies = pa.policy_names.clone()
             d.peers[i].config.default_export_accept = pa.default_action is .Accept
         }
-    }
-    for i in 0u64..d.peers.len() {
-        d.own_policies(i, true)
-        d.own_policies(i, false)
+        d.own_policies(i, side)
     }
     d.on_policies_changed(before)
 }

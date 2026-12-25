@@ -227,6 +227,8 @@ BloodyBGP reads a table in small parts so that BGP can continue. Thus, routes ca
 - A neighbor condition has one IPv4 address.
 - A policy of a peer replaces the global policy.
 - You can list, assign, and remove a policy that comes from the configuration file or the HTTP API. You cannot change it through gRPC.
+- `SetPolicies` replaces all policies, sets, and assignments. A peer that is not in the request has no policy of its own. If the peer is a member of a peer group, it uses the policies of the group.
+- If a different interface removes a prefix set, BloodyBGP also removes the statements that use it, but only if no policy uses these statements.
 - If `afi_safi_in` has some families, but not all eight, BloodyBGP makes one statement for each family.
 
 ## Events
@@ -239,6 +241,8 @@ BloodyBGP reads a table in small parts so that BGP can continue. Thus, routes ca
 - End-of-RIB
 
 `init` operates only for best routes and for routes after the policy.
+
+To receive only the routes of one peer, set `peer_address` in the filter. For a peer in a VRF, use its full name `<ip>@<vrf>`.
 
 - BloodyBGP can send the same best route again.
 - A withdrawal has no attributes.

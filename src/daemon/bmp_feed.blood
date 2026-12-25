@@ -2,6 +2,9 @@
 /// resulting routes after policy (L flag set), and a snapshot of each peer when a station connects.
 namespace bloodybgp
 
+/// Routes in one UPDATE that only withdraws: with path IDs, 100 IPv6 prefixes take 2100 octets.
+const BMP_WITHDRAW_MAX: u64 = 100u64
+
 /// UNIX time in ms for a monotonic time, or `0` ("not available", RFC 7854 §4.2) if unknown.
 fn DaemonState.bmp_time(d: DaemonState, mono_ms: u64) -> u64 {
     if d.wall_offset_ms == 0u64 { 0u64 } else { d.wall_offset_ms + mono_ms }
@@ -96,6 +99,58 @@ fn DaemonState.bmp_note_eor(mut d: DaemonState, idx: u64, eor: UpdateMessage, no
     for post in [false, true] { d.enqueue_bmp_for(d.bmp_monitor_frame(idx, post, eor, now_ms), .Some(post)) }
 }
 
+/// A station watches the routes of this neighbor after policy. Without a session there is nothing to tell:
+/// the Peer Down has ended them (RFC 7854 §4.9).
+fn DaemonState.bmp_wants_post(d: DaemonState, idx: u64) -> bool {
+    if !d.peers[idx].session_up { return false }
+    for c in d.bmp_collectors { if bmp_wants(c.policy, true) { return true } }
+    false
+}
+
+/// UPDATEs that withdraw these unicast routes, small enough for a message each.
+fn withdrawals_of(v4: Vec<(Prefix, u32)>, v6: Vec<(Ipv6Prefix, u32)>) -> Vec<UpdateMessage> {
+    let out: Vec<UpdateMessage> = []
+    let at: u64 = 0u64
+    while at < v4.len() {
+        let u: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [], nlri: [] }
+        for i in at..std.num.min(at + BMP_WITHDRAW_MAX, v4.len()) {
+            u.withdrawn.push(v4[i].0)
+            u.withdrawn_path_ids.push(v4[i].1)
+        }
+        out.push(u)
+        at += BMP_WITHDRAW_MAX
+    }
+    at = 0u64
+    while at < v6.len() {
+        let u: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [], nlri: [] }
+        let gone: Vec<Ipv6Prefix> = []
+        for i in at..std.num.min(at + BMP_WITHDRAW_MAX, v6.len()) {
+            gone.push(v6[i].0)
+            u.mp_unreach_path_ids.push(v6[i].1)
+        }
+        u.attrs.push(.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: gone })
+        out.push(u)
+        at += BMP_WITHDRAW_MAX
+    }
+    out
+}
+
+/// What takes back every route of a neighbor in the view after policy.
+fn DaemonState.bmp_withdrawals(d: DaemonState, idx: u64) -> Vec<UpdateMessage> {
+    if !d.bmp_wants_post(idx) { return [] }
+    let ip: u32 = d.peers[idx].config.peer_ip
+    let out: Vec<UpdateMessage> = withdrawals_of(d.received_v4(ip).map({ p => (p.prefix, p.path_id) }), d.received_v6(ip).map({ p => (p.prefix, p.path_id) }))
+    for f in 1u8..=FAM_COUNT {
+        if (d.peers[idx].fsm.neg_families & family_bit(f)) == 0u16 { continue }
+        for k in if d.is_rs_client(ip) { d.rs_fam.peer_keys(ip, family_bit(f), false) } else { d.fam_rib.peer_keys(ip, family_bit(f), false) } {
+            if d.stored_family(k, ip) is .Some(p) {
+                out.push(UpdateMessage { withdrawn: [], attrs: [.MpUnreachFamily { family: f, withdrawn: [p.nlri.for_withdraw()] }], nlri: [] })
+            }
+        }
+    }
+    out
+}
+
 /// Mirror one received UPDATE, already applied to the RIB, to every station.
 fn DaemonState.bmp_note_update(mut d: DaemonState, idx: u64, received: UpdateMessage, now_ms: u64) {
     if received.eor_family_of() != FAM_NONE {
@@ -103,9 +158,11 @@ fn DaemonState.bmp_note_update(mut d: DaemonState, idx: u64, received: UpdateMes
         return
     }
     d.enqueue_bmp_for(d.bmp_monitor_frame(idx, false, received, now_ms), .Some(false))
-    let post_wanted: bool = false
-    for c in d.bmp_collectors { post_wanted = post_wanted || bmp_wants(c.policy, true) }
-    if !post_wanted { return }
+    if d.bmp_wants_post(idx) { d.bmp_note_post(idx, received, now_ms) }
+}
+
+/// Say what became of the routes that `received` names: announced as they are stored now, or gone.
+fn DaemonState.bmp_note_post(mut d: DaemonState, idx: u64, received: UpdateMessage, now_ms: u64) {
     let ip: u32 = d.peers[idx].config.peer_ip
     let gone: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [], nlri: [] }
     let gone6: Vec<Ipv6Prefix> = []

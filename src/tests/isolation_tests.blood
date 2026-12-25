@@ -1,0 +1,327 @@
+/// What must stay apart: the routes and addresses of a VRF, the routes from before and after a restart of
+/// a peer, and settings that a neighbor has of its own.
+namespace bloodybgp
+
+fn is_listener(token: u64, table: u32) -> VrfListener needs { std.sys.Net } fails { std.sys.IoError } {
+    VrfListener { token, fd: std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?, table, device: "v$table", applied: [] }
+}
+
+test "VRF listeners: every one of them gets the keys of its neighbors" {
+    let d: DaemonState = tv_daemon()?
+    let names: Vec<str> = ["a", "b", "c", "e"]
+    for i in 0u64..4u64 {
+        let n: str = "${i + 1u64}"
+        let _ = tv_add(mut d, names[i], 101u32 + i.to_u32(), "65001:$n", ["65001:$n"], ["65001:$n"])?
+        let c: PeerConfig = vp_config(names[i], 65010u32)?
+        c.auth = PeerSecret.new("secret")
+        assert d.add_peer(c)
+    }
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+    defer release_daemon_store(move store)
+    provide { std.sys.Host, std.os.Libc, SockOptBytes } {
+        let l: Vec<VrfListener> = std.Vec.new_linear<VrfListener>()
+        for i in 0u64..4u64 {
+            let made: Result<VrfListener, std.sys.IoError> = try is_listener(i + 1u64, 101u32 + i.to_u32())
+            match move made {
+                .Ok(x) => std.Vec.push_linear<VrfListener>(mut l, move x),
+                .Err(_) => (),
+            }
+        }
+        sync_vrf_listener_keys(store, mut l)
+        assert std.Vec.len_linear<VrfListener>(l) == 4u64
+        for x in std.Vec.view_linear<VrfListener>(l) {
+            // Without TCP MD5 in the system, the neighbor of the listener says so.
+            let table: u32 = x.table
+            let told: bool = std.sync.Shared.with_mutex(store, { d =>
+                for i in 0u64..d.peers.len() { if d.address_table(i) == table && d.peers[i].fsm.last_error.contains("TCP MD5") { return true } }
+                false
+            })
+            assert told || x.applied.len() == 1u64
+        }
+        std.Vec.drain_with<VrfListener>(move l) { move x => close_vrf_listener(move x) }
+    }
+}
+
+test "interfaces: a VRF device belongs to its own table" {
+    let links: Vec<KernelLink> = [
+        KernelLink { index: 2u32, name: "eth0", up: true }, KernelLink { index: 3u32, name: "eth1", up: true, master: 7u32 },
+        KernelLink { index: 7u32, name: "red", up: true, vrf_table: .Some(100u32) },
+    ]
+    assert table_of_link(links, 2u32) == 0u32 && table_of_link(links, 3u32) == 100u32 && table_of_link(links, 7u32) == 100u32
+    let d: DaemonState = tv_daemon()?
+    d.set_kernel_settings(KernelConfigDto { enabled: true, redistribute: ["connect"] })
+    let own: IpKey = ft_v4("10.255.0.1")?
+    d.fib_load(KernelSnapshot {
+        links,
+        addrs: [KernelAddr { index: 7u32, addr: own, len: 32u8 }, KernelAddr { index: 2u32, addr: ft_v4("192.0.2.77")?, len: 24u8 }],
+        routes: [ft_route("10.0.0.0/8", RTPROT_STATIC, 0u32, .Some("192.0.2.1"), 2u32)?],
+    })
+    // The loopback address of the VRF does not get into the global table.
+    assert d.rib.best_path(parse_prefix("10.255.0.1/32")?) is .None && d.rib.best_path(parse_prefix("192.0.2.0/24")?) is .Some(_)
+    // It is ours in the VRF only. Another router can have it in the main table.
+    assert d.fib.resolve(own) is .Some(_)
+    let inside: IpKey = own
+    inside.table = 100u32
+    assert d.fib.resolve(inside) is .None
+}
+
+test "next hops: an IPv6 session in a VRF takes the IPv4 address of that VRF" {
+    let ours: Ipv6Addr = parse_ipv6("2001:db8::1")?
+    let links: Vec<KernelLink> = [
+        KernelLink { index: 2u32, name: "a0", up: true, master: 7u32 }, KernelLink { index: 3u32, name: "b0", up: true, master: 8u32 }, KernelLink { index: 4u32, name: "lo", up: true },
+        KernelLink { index: 7u32, name: "a", up: true, vrf_table: .Some(100u32) }, KernelLink { index: 8u32, name: "b", up: true, vrf_table: .Some(200u32) },
+    ]
+    let addrs: Vec<KernelAddr> = [
+        KernelAddr { index: 2u32, addr: IpKey.v6(ours), len: 64u8 }, KernelAddr { index: 2u32, addr: IpKey.v4(0x0A00_0001u32), len: 24u8 },
+        KernelAddr { index: 3u32, addr: IpKey.v6(ours), len: 64u8 }, KernelAddr { index: 3u32, addr: IpKey.v4(0x0B00_0001u32), len: 24u8 },
+        KernelAddr { index: 4u32, addr: IpKey.v4(9u32), len: 32u8 },
+    ]
+    assert pick_session_v4(addrs, links, .V6(ours), 9u32, 100u32) == SessionV4 { interface: 0x0A00_0001u32 }
+    assert pick_session_v4(addrs, links, .V6(ours), 9u32, 200u32) == SessionV4 { interface: 0x0B00_0001u32 }
+    // The router ID is an address in the main table, which only a session there can use.
+    assert pick_session_v4(addrs, links, .V6(ours), 9u32, 0u32) == SessionV4 { router_id_ok: true }
+}
+
+test "kernel routes: the end of a VRF table stays until the device is gone" {
+    let d: DaemonState = ft_vpn_daemon("192.0.2.0/24", .None, [])?
+    let _ = tv_add(mut d, "red", 100u32, "65001:1", ["65001:1"], [])?
+    // Without a device there is nothing to end.
+    let made: Vec<FibOp> = d.fib_take_work(1_000u64)
+    d.fib_done([(made[0u64].clone(), 1)])
+    assert made.len() == 1u64 && ft_vpn_step(mut d) == []
+    d.fib.vrf_dirty = true
+    assert ft_vpn_step(mut d) == ["vrf red 100"]
+    let _ = ft_vpn_step(mut d)
+    d.fib_load(KernelSnapshot { links: [KernelLink { index: 7u32, name: "red", up: true, vrf_table: .Some(100u32) }] })
+    let _ = ft_vpn_step(mut d)
+    assert d.delete_vrf("red")
+    let done: Vec<(FibOp, i32)> = []
+    for op in d.fib_take_work(1_000u64) { done.push((op.clone(), if op is .RemoveVrf { .. } { 16 } else { 0 })) }
+    d.fib_done(done)
+    assert ft_vpn_step(mut d) == []
+    d.last_tick_ms = 60_000u64
+    assert ft_vpn_step(mut d) == ["unvrf 7"]
+    assert ft_vpn_step(mut d) == ["unguard 100 false", "unguard 100 true"]
+}
+
+/// 10.0.0.2 with Graceful Restart, whose routes from before a restart were not kept as they came.
+fn is_restarted() -> (DaemonState, u32) fails { std.Malformed, std.NotFound } {
+    let (d, a): (DaemonState, u32) = gr_daemon()?
+    d.policy.upsert_policy(RoutePolicy {
+        name: "rov", statements: [PolicyStatement { name: "bad", conditions: [.Rpki(.Invalid)], actions: PolicyActions {}, disposition: .Reject }],
+    }) catch { _ => fail std.NotFound {} }
+    d.on_peer_disconnected(a, 2_000u64)
+    assert d.set_peer_policy(a, ["rov"], [], true, true) is .Ok(true)
+    gr_connect(mut d, a, gr_open(a, GR_UNICAST), 3_000u64)
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("198.51.100.0/24")?, [65002u32], a), 3_010u64)
+    assert gr_counts(d) == (2u64, 1u64)
+    (d, a)
+}
+
+test "RFC 4724: stale routes from before a restart do not count as kept" {
+    let (d, a): (DaemonState, u32) = is_restarted()?
+    assert !d.has_all_received(0u64) && d.has_session_received(0u64) && d.rib.received_count(a) == 1u64
+    // Without a policy (RFC 8212) nothing may stay, also not the stale routes.
+    d.ebgp_requires_policy = true
+    let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    d.peers[0u64].config.import_policies = []
+    d.on_policies_changed(before)
+    assert gr_counts(d) == (0u64, 0u64)
+
+    let (e, b): (DaemonState, u32) = is_restarted()?
+    for eor in [UpdateMessage.eor_v4(), UpdateMessage.eor_v6()] { let _ = e.on_peer_message(b, .Update(eor.clone()), 3_020u64) }
+    // Now everything that the peer has announced is there.
+    assert gr_counts(e) == (1u64, 0u64) && e.has_all_received(0u64)
+}
+
+test "RFC 9494 section 4.2: a route that policy marked with NO_LLGR does not come back" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    let mark: PolicyActions = PolicyActions { community_actions: [CommunityAction { kind: .Add, communities: [COMMUNITY_NO_LLGR] }] }
+    assert (try d.policy.upsert_policy(RoutePolicy { name: "p", statements: [
+        PolicyStatement { name: "one", conditions: [.Rpki(.Valid)], actions: mark.clone(), disposition: .Accept },
+        PolicyStatement { name: "all", conditions: [.Community { values: [7u32], option: .Any }], actions: mark, disposition: .Accept },
+        PolicyStatement { name: "wipe", conditions: [], actions: PolicyActions { community_actions: [CommunityAction { kind: .Replace, communities: [5u32] }] }, disposition: .Accept },
+    ] })) is .Ok(_)
+    d.on_peer_disconnected(a, 1_020u64)
+    d.forget_peer(0u64, 1_021u64)
+    assert d.set_peer_policy(a, ["p"], [], true, true) is .Ok(true)
+    gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, LL_HOUR_S, 0u16), 2_000u64)
+    ll_send(mut d, a, "203.0.113.0/24", [.Communities([7u32])], 2_010u64)?
+    ll_send(mut d, a, "198.51.100.0/24", [], 2_010u64)?
+    ll_send(mut d, a, "192.0.2.0/24", [], 2_010u64)?
+    d.on_peer_disconnected(a, 3_000u64)
+    d.sweep_expired_gr(63_001u64)
+    assert d.rib.prefix_count() == 2u64 && d.rib.received_count(a) == 2u64
+
+    // One route is valid now, so policy marks it. The other keeps the mark of its age.
+    assert d.add_static_roa(rcv_roa("192.0.2.0/24", 65002u32)) is .Ok(_)
+    assert d.add_static_roa(rcv_roa("203.0.113.0/24", 65009u32)) is .Ok(_) && d.add_static_roa(rcv_roa("198.51.100.0/24", 65009u32)) is .Ok(_)
+    assert d.rib.prefix_count() == 1u64 && d.rib.received_count(a) == 1u64
+    let left: Path = ll_best(d, "198.51.100.0/24")?
+    assert left.least_preferred && left.communities == [5u32, COMMUNITY_LLGR_STALE]
+    assert rcv_tables_ok(d.rib)
+}
+
+test "max_prefixes: rejected unicast routes and the routes of other families count together" {
+    let d: DaemonState = tv_daemon()?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    d.peers[0u64].config.max_prefixes = 2u64
+    d.rib.keep_received(a, true, .All)
+    d.peers[0u64].config.default_import_accept = false
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("203.0.113.0/24")?, [], a), 10u64)
+    let _ = d.on_peer_message(a, regr_upd(parse_prefix("198.51.100.0/24")?, [], a), 10u64)
+    assert d.peers[0u64].fsm.state is .Established && d.rib.path_count() == 0u64 && d.stored_route_count(a) == 2u64
+    d.peers[0u64].config.default_import_accept = true
+    let _ = d.on_peer_message(a, .Update(tv_reach("65001:9", "10.1.0.0/16", 77u32, ["65001:1"], 100u32)?), 11u64)
+    assert !(d.peers[0u64].fsm.state is .Established)
+}
+
+test "peers: a removed one leaves nothing behind" {
+    let (d, a, _): (DaemonState, u32, u32) = rcv_daemon()?
+    let _ = d.rib.llgr_peers.insert(a)
+    assert d.rib.raw.peers.contains(a) && d.remove_peer(a)
+    assert !d.rib.raw.peers.contains(a) && !d.rib.llgr_peers.contains(a)
+}
+
+test "BMP: a policy change tells the stations what is left after policy (RFC 7854 section 5)" {
+    let (d, a, _): (DaemonState, u32, u32) = rcv_daemon()?
+    assert d.add_bmp_collector(AddBmpRequest { address: "127.0.0.1", port: 11019u16, policy: "post" }) is .Ok(_)
+    let p: Prefix = parse_prefix("203.0.113.0/24")?
+    let _ = d.on_peer_message(a, regr_upd(p, [65002u32], a), 20u64)
+    for (asn, gone) in [(64999u32, true), (65002u32, false)] {
+        d.bmp_collectors[0u64].outbox.clear()
+        assert d.add_static_roa(rcv_roa("203.0.113.0/24", asn)) is .Ok(_)
+        assert d.bmp_collectors[0u64].outbox.len() == 1u64
+        let f: Vec<u8> = d.bmp_collectors[0u64].outbox[0u64].clone()
+        let got: Option<(BgpMessage, u64)> = try decode_message(f.view_of()[48u64..f.len()], true)
+        assert got is .Some((m, _)) && m is .Update(u) && (u.withdrawn == [p]) == gone && (u.nlri == [p]) != gone
+    }
+    // RFC 8212 takes the routes of a peer that were never kept.
+    d.ebgp_requires_policy = true
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    d.peers[1u64].config.import_policies = ["rov"]
+    let _ = d.on_peer_message(b, regr_upd(parse_prefix("198.51.100.0/24")?, [65003u32], b), 21u64)
+    assert d.bmp_collectors[0u64].outbox.len() == 2u64 && d.rib.path_count() == 2u64
+    d.bmp_collectors[0u64].outbox.clear()
+    let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
+    d.peers[1u64].config.import_policies = []
+    d.on_policies_changed(before)
+    assert d.bmp_collectors[0u64].outbox.len() == 1u64
+}
+
+test "dialing: an attempt that was given up does not delay the next one" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let c: PeerConfig = fam_peer_cfg(a, 65002u32)
+    c.passive = false
+    assert d.add_peer(c) && d.take_dial_candidate_addr(1u64) is .Some(_)
+    assert d.reset_peer(a, 2u64)
+    d.on_dial_failed(a, 3u64)
+    assert d.on_dial_connected(a, 3u64) is .None && d.take_dial_candidate_addr(4u64) is .Some(_)
+}
+
+test "neighbor update: routes kept for a restart do not survive a change of their attributes" {
+    let d: DaemonState = vp_daemon()?
+    let red: u32 = vp_key(d, "red")
+    let i: u64 = d.find_peer_index(red) ?? 9u64
+    let _ = d.on_peer_message(red, .Update(vp_reach("10.1.0.0/16", [65010u32], [])?), 20u64)
+    d.on_peer_disconnected(red, 30u64)
+    assert d.peers[i].gr_active && tv_best(d, 100u32, "10.1.0.0/16")? != ""
+    let next: PeerConfig = d.peers[i].config.clone()
+    next.site_of_origin = .Some(ExtCommunity { raw: 0x0003_fde9_0000_0007u64 })
+    let _ = d.update_peer(i, next, false, 40u64)
+    assert !d.peers[i].gr_active && d.peers[i].gr_unicast_mask == 0u16 && tv_best(d, 100u32, "10.1.0.0/16")? == ""
+}
+
+test "VRF neighbor: a neighbor condition of a policy means its address" {
+    let d: DaemonState = vp_daemon()?
+    assert (try d.policy.upsert_policy(RoutePolicy { name: "p", statements: [
+        PolicyStatement { name: "it", conditions: [.Neighbor(parse_ipv4(VP_CE)?)], actions: PolicyActions { local_pref: .Some(300u32), as_prepend_asn: .Some(65001u32), as_prepend_count: 2u8 }, disposition: .Accept },
+    ] })) is .Ok(_)
+    let red: u32 = vp_key(d, "red")
+    assert d.set_peer_policy(red, ["p"], ["p"], false, false) is .Ok(true)
+    let _ = vp_sent(mut d, "red")
+    let _ = d.on_peer_message(red, .Update(vp_reach("10.1.0.0/16", [65010u32], [])?), 20u64)
+    assert d.fam_rib.path_of_peer(fam_vpn_nlri("65001:1", "10.1.0.0/16", 0u32)?.table_key(), red) is .Some(r) && r.local_pref == 300u32
+    let _ = d.on_peer_message(parse_ipv4("10.0.0.2")?, .Update(tv_reach("65001:9", "10.2.0.0/16", 77u32, ["65001:1"], 100u32)?), 21u64)
+    let sent: Vec<str> = vp_sent(mut d, "red")
+    assert sent.len() == 1u64 && sent[0u64].contains("+10.2.0.0/16") && sent[0u64].contains("[65001, 65001, 65001")
+}
+
+test "VRF neighbor: the gRPC API counts its routes, and can watch it" {
+    let d: DaemonState = vp_daemon()?
+    let red: u32 = vp_key(d, "red")
+    let _ = d.on_peer_message(red, .Update(vp_reach("10.1.0.0/16", [65010u32], [])?), 20u64)
+    let rows: Vec<GrpcPeerRow> = d.grpc_peer_rows(.Some(red), false)
+    assert rows.len() == 1u64 && rows[0u64].received_v4 == 1u64 && rows[0u64].received_v6 == 0u64
+    assert grpc_watch_peer("192.168.1.2@red")? == "192.168.1.2@red" && grpc_watch_peer("2001:DB8:0::2@a")? == "2001:db8::2@a"
+    assert (try grpc_watch_peer("192.168.1.2@")) is .Err(_) && (try grpc_watch_peer("x@red")) is .Err(_)
+}
+
+const IS_DYNAMIC: str = r#"{
+  "global": {"local_as": 65001, "router_id": "1.1.1.1"},
+  "peer_groups": [{"name": "g", "remote_as": 65002, "import_policies": ["p"], "default_import_accept": false}],
+  "policies": [{"name": "p", "statements": []}],
+  "vrfs": [{"name": "red", "rd": "65001:1", "import_rt": ["65001:1"], "export_rt": ["65001:1"]}],
+  "dynamic_neighbors": [{"prefix": "10.0.0.0/8", "peer_group": "g"}],
+  "peers": [PEERS]
+}"#
+
+test "reload: a neighbor in a VRF takes the place of a dynamic one with its address" {
+    let d: DaemonState = pg_daemon(IS_DYNAMIC.replace("PEERS", ""))?
+    assert dn_connect(mut d, "10.0.0.2", 1u64) == "" && d.peers.len() == 1u64 && d.peers[0u64].dynamic
+    assert pg_reload(mut d, IS_DYNAMIC.replace("PEERS", r#"{"peer_ip": "10.0.0.2", "vrf": "red", "remote_as": 65010}"#))? is .Ok(s) && s.peers_added == 1u64
+    assert d.peers.len() == 1u64 && !d.peers[0u64].dynamic && d.peers[0u64].config.vrf == "red"
+}
+
+test "SetPolicies: a member of a peer group falls back to the policies of the group" {
+    let d: DaemonState = pg_daemon(IS_DYNAMIC.replace("PEERS", r#"{"peer_ip": "10.9.0.2", "peer_group": "g"}, {"peer_ip": "10.9.0.3", "peer_group": "g"}"#))?
+    assert d.set_peer_policy(d.peers[0u64].config.peer_ip, [], [], true, true) is .Ok(true)
+    let req: api.SetPoliciesRequest = api.SetPoliciesRequest {
+        policies: [api.Policy { name: "p" }, api.Policy { name: "q" }],
+        assignments: [api.PolicyAssignment { name: "10.9.0.3", direction: .Import, policies: [api.Policy { name: "q" }] }],
+    }
+    assert (try d.grpc_set_policies(req)) is .Ok(_)
+    assert d.peers[0u64].config.import_policies == ["p"] && !d.peers[0u64].config.default_import_accept && d.peers[0u64].own.import_policies is .None
+    assert d.peers[1u64].config.import_policies == ["q"] && d.peers[1u64].config.default_import_accept && d.peers[1u64].own.import_policies == .Some(["q"])
+    // What the configuration says is what is in use.
+    let text: str = std.json.encode<DaemonConfig>(export_daemon_config(d))
+    let same: Vec<PeerConfig> = d.peers.map({ p => p.config.clone() })
+    assert pg_reload(mut d, text)? is .Ok(_)
+    assert d.peers.map({ p => p.config.clone() }) == same
+}
+
+test "gRPC policies: a removed assignment takes the routes with it where RFC 8212 applies" {
+    let d: DaemonState = tv_daemon()?
+    let a: u32 = parse_ipv4("10.0.0.4")?
+    assert d.add_peer(fam_peer_cfg(a, 65004u32))
+    d.ebgp_requires_policy = true
+    assert (try d.policy.upsert_policy(RoutePolicy { name: "p", statements: [] })) is .Ok(_)
+    assert d.set_peer_policy(a, ["p"], [], true, true) is .Ok(true)
+    let _ = fam_up(mut d, a, 65004u32, ALL_FAMILIES, 1u64)
+    // It cannot send its routes again.
+    let i: u64 = d.find_peer_index(a) ?? 9u64
+    d.peers[i].fsm.supports_route_refresh = false
+    let vpn: UpdateMessage = tv_reach("65001:9", "10.1.0.0/16", 77u32, ["65001:1"], 100u32)?
+    vpn.attrs.push(.AsPath([AsPathSegment { is_set: false, asns: [65004u32] }]))
+    let _ = d.on_peer_message(a, .Update(vpn), 10u64)
+    let held: u64 = d.fam_rib.peer_path_count(a)
+    assert (try d.grpc_assign(.Some(api.PolicyAssignment { name: "10.0.0.4", direction: .Import, policies: [api.Policy { name: "p" }] }), .Remove)) is .Ok(_)
+    assert held == 1u64 && d.fam_rib.peer_path_count(a) == 0u64
+}
+
+test "reload: gRPC statements whose prefix set has gone do not block the policies" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let t: GrpcPolicyTxn = d.grpc_policy_begin()
+    t.add_set(api.DefinedSet { defined_type: .Prefix, name: "s", prefixes: [api.Prefix { ip_prefix: "10.0.0.0/8", mask_length_min: 8u32, mask_length_max: 24u32 }] }, false)?
+    t.add_statement(api.Statement { name: "st", conditions: .Some(api.Conditions { prefix_set: .Some(api.MatchSet { name: "s", r#type: .Any }) }) })?
+    d.grpc_policy_commit(mut t)?
+    assert d.delete_prefix_set("s") is .Err(_)
+    let c: DaemonConfig = export_daemon_config(d)
+    c.prefix_sets = []
+    assert apply_daemon_config(mut d, c, 5u64) is .Ok(_)
+    assert d.api_policy.statements.is_empty() && d.delete_prefix_set("s") == .Ok(false)
+    let u: GrpcPolicyTxn = d.grpc_policy_begin()
+    u.add_policy(api.Policy { name: "new" }, false)?
+    assert (try d.grpc_policy_commit(mut u)) is .Ok(_)
+}

@@ -46,6 +46,8 @@ pub struct FamilyPeerCtx {
     pub local_router_id: u32,
     pub cluster_id: u32,
     pub peer_ip: u32,
+    /// IPv4 address of the peer for the `neighbor` condition of a policy, if `peer_ip` is not that, or 0.
+    pub peer_v4: u32 = 0u32,
     pub peer_bgp_id: u32,
     pub is_ibgp: bool,
     pub from_rr_client: bool,
@@ -626,7 +628,7 @@ fn FamilyRib.apply_update_of(
             p.nlri = n.clone()
             let refused: bool = refuse_all || evpn_route_unusable(n, base.ext_communities)
             if !refused && import_policy is .Some(chain) {
-                refused = chain.eval_family_as(mut p, ctx.peer_ip, policy_family) is .Reject
+                refused = chain.eval_family_as(mut p, if ctx.peer_v4 != 0u32 { ctx.peer_v4 } else { ctx.peer_ip }, policy_family) is .Reject
             }
             if site is .Some(s) { s.mark(mut p) }
             if refused {

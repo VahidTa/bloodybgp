@@ -129,16 +129,12 @@ fn DaemonState.begin_long_lived(mut d: DaemonState, idx: u64, mask: u16, now_ms:
 
     let peer_ip: u32 = d.peers[idx].config.peer_ip
     if (begun & GR_V4_UNICAST) != 0u16 {
-        let _ = d.rib.raw.v4.begin_long_lived(peer_ip)
-        let _ = d.rs_rib.raw.v4.begin_long_lived(peer_ip)
-        d.broadcast_v4_changes(d.rib.v4.begin_long_lived(peer_ip))
-        d.rs_broadcast_v4(d.rs_rib.v4.begin_long_lived(peer_ip), peer_ip)
+        d.broadcast_v4_changes(d.rib.begin_long_lived_v4(peer_ip))
+        d.rs_broadcast_v4(d.rs_rib.begin_long_lived_v4(peer_ip), peer_ip)
     }
     if (begun & GR_V6_UNICAST) != 0u16 {
-        let _ = d.rib.raw.v6.begin_long_lived(peer_ip)
-        let _ = d.rs_rib.raw.v6.begin_long_lived(peer_ip)
-        d.broadcast_v6_changes(d.rib.v6.begin_long_lived(peer_ip))
-        d.rs_broadcast_v6(d.rs_rib.v6.begin_long_lived(peer_ip), peer_ip)
+        d.broadcast_v6_changes(d.rib.begin_long_lived_v6(peer_ip))
+        d.rs_broadcast_v6(d.rs_rib.begin_long_lived_v6(peer_ip), peer_ip)
     }
     d.unicast_changed()
     d.broadcast_family_keys(d.fam_rib.begin_long_lived(peer_ip, begun | d.customer_bits(idx, begun)))

@@ -111,6 +111,7 @@ pub fn DaemonState.session_hops(d: DaemonState, idx: u64) -> OwnHops {
     if d.peers[idx].link is .Some(l) && d.peers[idx].local_addr is .Some(.V6Link { ip, ifindex }) {
         own.link = .Some(Hop6 { global: l.own_global, link: ip, ifindex })
     }
+    if !d.peers[idx].config.vrf.is_empty() { own.peer_v4 = d.peers[idx].config.vrf_ip }
     own
 }
 

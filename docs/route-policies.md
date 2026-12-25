@@ -115,7 +115,7 @@ For example, `10.0.0.0/8` with `min_len` 24 and `max_len` 24 agrees with `10.1.2
 | `kind` | Field | Applies when |
 |---|---|---|
 | `prefix_set` | `prefix_set`, `option` | the prefix is in the set |
-| `neighbor` | `neighbor` | the peer has this IPv4 address |
+| `neighbor` | `neighbor` | the peer has this IPv4 address, in all VRFs |
 | `family` | `family` | the route is in this address family |
 | `as_contains` | `asn` | the AS path contains the AS number |
 | `as_leftmost` | `asn` | the first AS number in the path is this number |
@@ -214,5 +214,6 @@ These rules apply to the kept routes:
 - BloodyBGP also keeps the routes that the policy rejects.
 - The kept routes use more memory. The quantity is approximately equal to the memory for the routes of the peer.
 - `max_prefixes` includes the rejected routes.
+- After a restart of a peer, there can be old routes that BloodyBGP did not keep as received. A new policy applies to them when the peer sends them again. At End-of-RIB, BloodyBGP removes the other old routes.
 - If you assign the first policy with an `rpki` condition during a session, BloodyBGP asks the peer one time for its routes.
 - BloodyBGP keeps only IPv4 and IPv6 unicast routes. If a peer with other families does not support Route Refresh, reset the session to apply a new import policy.

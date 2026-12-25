@@ -248,11 +248,8 @@ pub fn DaemonState.update_peer(mut d: DaemonState, i: u64, new: PeerConfig, soft
         || old.llgr_stale_time != new.llgr_stale_time || old.llgr_families != new.llgr_families
         || old.site_of_origin != new.site_of_origin || old.as_override != new.as_override
     let restart: bool = socket || negotiated || old.remote_as != new.remote_as
-    if old.route_server_client != new.route_server_client {
-        // Its routes go to another table, also the ones kept for a restart.
-        d.drop_unicast_routes(key)
-        d.drop_family_routes(key)
-    }
+    // Its routes go to another table or get other attributes, also the ones kept for a restart.
+    if old.stores_routes_unlike(new) { d.forget_peer(i, now_ms) }
 
     d.set_peer_remote_as(key, new.remote_as, now_ms)
     let next: PeerConfig = new.clone()

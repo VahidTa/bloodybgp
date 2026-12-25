@@ -98,6 +98,14 @@ pub struct OwnHops {
     pub link: Option<Hop6> = .None,
     /// The peer accepts IPv4 routes with an IPv6 next hop.
     pub ext_v4: bool = false,
+    /// IPv4 address of the peer for the `neighbor` condition of a policy, if its number in the route
+    /// table is not that, or 0.
+    pub peer_v4: u32 = 0u32,
+}
+
+/// The address that the `neighbor` condition of an export policy compares.
+fn OwnHops.policy_address(o: OwnHops, peer_ip: u32) -> u32 {
+    if o.peer_v4 != 0u32 { o.peer_v4 } else { peer_ip }
 }
 
 /// Our IPv6 next hop for IPv4 routes, if one belongs there: RFC 8950 §5 keeps to the IP version of

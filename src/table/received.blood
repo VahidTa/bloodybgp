@@ -6,9 +6,31 @@
 /// could not send them again (RFC 4271 §3). Other peers are asked, which saves the memory.
 namespace bloodybgp
 
+/// What is kept of the routes of a peer.
+@derive(Copy, Eq, Show)
+pub enum KeptRoutes {
+    /// Every route that the peer has announced.
+    All,
+    /// Every route of this session. Stale ones from before a restart of the peer are missing.
+    Session,
+    /// It started during the session, so older routes may be missing.
+    Part,
+}
+
+/// How to repeat an import policy.
+@derive(Copy, Eq, Show)
+pub struct Reapply {
+    /// Only the routes with another RPKI state than before.
+    pub only_changed: bool = false,
+    /// The stale routes of the peer are in the long-lived phase (RFC 9494 §4.2).
+    pub long_lived: bool = false,
+    /// Fill the list of the routes that were looked at.
+    pub list: bool = false,
+}
+
 pub struct ReceivedRoutes {
-    /// The peers it is done for, and whether it was done since their session started.
-    peers: Map<u32, bool>,
+    /// The peers it is done for.
+    peers: Map<u32, KeptRoutes>,
     v4: UniTable<Prefix, u32>,
     v6: UniTable<Ipv6Prefix, Ipv6Addr>,
 }
@@ -22,11 +44,10 @@ fn ReceivedRoutes.keeps(r: ReceivedRoutes, peer_ip: u32) -> bool {
     !r.peers.is_empty() && r.peers.contains(peer_ip)
 }
 
-/// Start or stop keeping the routes of a peer. `complete`: none of them has arrived yet, or all that did
-/// are here.
-pub fn RibTable.keep_received(mut t: RibTable, peer_ip: u32, on: bool, complete: bool) {
+/// Start or stop keeping the routes of a peer.
+pub fn RibTable.keep_received(mut t: RibTable, peer_ip: u32, on: bool, what: KeptRoutes) {
     if on {
-        t.raw.peers.insert(peer_ip, complete)
+        t.raw.peers.insert(peer_ip, what)
     } else if t.raw.keeps(peer_ip) {
         let _ = t.raw.peers.remove(peer_ip)
         t.drop_received_v4(peer_ip, false)
@@ -36,7 +57,26 @@ pub fn RibTable.keep_received(mut t: RibTable, peer_ip: u32, on: bool, complete:
 
 /// Every route that the peer has announced is here.
 pub fn RibTable.has_all_received(t: RibTable, peer_ip: u32) -> bool {
-    t.raw.peers.lookup(peer_ip) == .Some(true)
+    t.raw.peers.lookup(peer_ip) == .Some(.All)
+}
+
+/// Every route that the peer has announced on this session is here.
+pub fn RibTable.has_session_received(t: RibTable, peer_ip: u32) -> bool {
+    match t.raw.peers.lookup(peer_ip) {
+        .Some(.All) | .Some(.Session) => true,
+        _ => false,
+    }
+}
+
+/// The peer has no stale routes any more, so what it sent on this session is everything.
+fn RibTable.stale_received_gone(mut t: RibTable, peer_ip: u32) {
+    if t.raw.peers.lookup(peer_ip) == .Some(.Session) { t.raw.peers.insert(peer_ip, .All) }
+}
+
+/// The peer was removed. Its routes are gone already.
+fn RibTable.forget_peer(mut t: RibTable, peer_ip: u32) {
+    t.keep_received(peer_ip, false, .Part)
+    let _ = t.llgr_peers.remove(peer_ip)
 }
 
 /// Number of routes kept for a peer, whether policy accepts them or not.
@@ -75,9 +115,9 @@ fn UniTable.keep_batch<P: UniKey + Eq + Hash, A: UniKey + Eq>(
 }
 
 /// Run the import policy over the kept IPv4 routes of a peer and store the result, as if the peer had
-/// sent them again. With `only_changed`, just those with another RPKI state than before.
+/// sent them again. `seen` gets the prefix and path ID of each one if `how` asks for it.
 pub fn RibTable.reapply_v4(
-    mut t: RibTable, peer_ip: u32, local_as: u32, import_policy: Option<CompiledPolicyChain>, roas: Option<RoaTable>, only_changed: bool,
+    mut t: RibTable, peer_ip: u32, local_as: u32, import_policy: Option<CompiledPolicyChain>, roas: Option<RoaTable>, how: Reapply, mut seen: Vec<(Prefix, u32)>,
 ) -> RouteChanges<Prefix> {
     let out: RouteChanges<Prefix> = RouteChanges { changed: [], withdrawn: [] }
     // Routes with the same attributes stay together, so they share them again.
@@ -88,8 +128,9 @@ pub fn RibTable.reapply_v4(
         let ai: u64 = kept.attrs.to_u64()
         let pfx: Prefix = t.raw.v4.prefix_at(kept.dest.to_u64())
         let state: RpkiState = if roas is .Some(table) { table.validate_v4(pfx, as_path_origin(t.raw.v4.attrs[ai].as_path, local_as)) } else { .NotFound }
-        if only_changed && state == kept.rpki_state { continue }
+        if how.only_changed && state == kept.rpki_state { continue }
         t.raw.v4.routes[at.to_u64()].rpki_state = state
+        if how.list { seen.push((pfx, kept.path_id)) }
         if kept.attrs != from || batch is .None {
             if batch is .Some(done) { t.v4.end_batch(done) }
             batch = .Some(t.v4.start_batch(kept, t.raw.v4.attrs[ai].copy_of()))
@@ -106,6 +147,16 @@ pub fn RibTable.reapply_v4(
                 let _ = t.v4.withdraw(pfx, peer_ip, r.path_id, mut out)
                 continue
             }
+            if how.long_lived && r.stale {
+                // Policy can mark a route too, and cannot take the other mark away (RFC 9494 §4.2).
+                if contains_u32(p.communities, COMMUNITY_NO_LLGR) {
+                    let _ = t.v4.withdraw(pfx, peer_ip, r.path_id, mut out)
+                    let unused: RouteChanges<Prefix> = RouteChanges { changed: [], withdrawn: [] }
+                    let _ = t.raw.v4.withdraw(pfx, peer_ip, r.path_id, mut unused)
+                    continue
+                }
+                attach_llgr_stale(mut p.communities)
+            }
             t.v4.set_batch_attrs(mut b, mut r, v4_split_path(move p))
             batch = .Some(b)
         }
@@ -118,7 +169,7 @@ pub fn RibTable.reapply_v4(
 
 /// [[RibTable.reapply_v4]] for IPv6.
 pub fn RibTable.reapply_v6(
-    mut t: RibTable, peer_ip: u32, local_as: u32, import_policy: Option<CompiledPolicyChain>, roas: Option<RoaTable>, only_changed: bool,
+    mut t: RibTable, peer_ip: u32, local_as: u32, import_policy: Option<CompiledPolicyChain>, roas: Option<RoaTable>, how: Reapply, mut seen: Vec<(Ipv6Prefix, u32)>,
 ) -> RouteChanges<Ipv6Prefix> {
     let out: RouteChanges<Ipv6Prefix> = RouteChanges { changed: [], withdrawn: [] }
     let from: u32 = NO_ROUTE
@@ -128,8 +179,9 @@ pub fn RibTable.reapply_v6(
         let ai: u64 = kept.attrs.to_u64()
         let pfx: Ipv6Prefix = t.raw.v6.prefix_at(kept.dest.to_u64())
         let state: RpkiState = if roas is .Some(table) { table.validate_v6(pfx, as_path_origin(t.raw.v6.attrs[ai].as_path, local_as)) } else { .NotFound }
-        if only_changed && state == kept.rpki_state { continue }
+        if how.only_changed && state == kept.rpki_state { continue }
         t.raw.v6.routes[at.to_u64()].rpki_state = state
+        if how.list { seen.push((pfx, kept.path_id)) }
         if kept.attrs != from || batch is .None {
             if batch is .Some(done) { t.v6.end_batch(done) }
             batch = .Some(t.v6.start_batch(kept, t.raw.v6.attrs[ai].copy_of()))
@@ -145,6 +197,16 @@ pub fn RibTable.reapply_v6(
             if chain.eval_v6(mut p, peer_ip).0 is .Reject {
                 let _ = t.v6.withdraw(pfx, peer_ip, r.path_id, mut out)
                 continue
+            }
+            if how.long_lived && r.stale {
+                // Policy can mark a route too, and cannot take the other mark away (RFC 9494 §4.2).
+                if contains_u32(p.communities, COMMUNITY_NO_LLGR) {
+                    let _ = t.v6.withdraw(pfx, peer_ip, r.path_id, mut out)
+                    let unused: RouteChanges<Ipv6Prefix> = RouteChanges { changed: [], withdrawn: [] }
+                    let _ = t.raw.v6.withdraw(pfx, peer_ip, r.path_id, mut unused)
+                    continue
+                }
+                attach_llgr_stale(mut p.communities)
             }
             t.v6.set_batch_attrs(mut b, mut r, v6_split_path(move p))
             batch = .Some(b)

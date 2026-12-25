@@ -102,4 +102,6 @@ When a collector connects, it first receives the current routes of all address f
 
 A peer in a [VRF](vrf.md#connect-a-customer-router) has the peer type 1 and the RD of the VRF. Thus, the collector can tell two peers with the same address apart.
 
+When a change of a policy or of the ROAs changes the result for received routes, BloodyBGP sends the new result to the collectors that receive the routes after the policy.
+
 BloodyBGP does not send BMP statistics messages.

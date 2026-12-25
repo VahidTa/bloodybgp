@@ -172,6 +172,19 @@ fn DaemonState.watch_marks(d: DaemonState) -> Vec<WatchPeerMark> {
     out
 }
 
+/// A neighbor as events name it: an address, in a VRF followed by `@` and the VRF.
+fn grpc_watch_peer(name: str) -> str fails { grpc.Status } {
+    let ip: str = name.split("@")[0u64].clone()
+    let vrf: str = name[ip.len()..name.len()].clone()
+    if vrf == "@" { fail grpc.Status.invalid_argument("table.filters.peer_address: the VRF after @ is missing") }
+    let shown: str = if ip.contains(":") {
+        format_ipv6(grpc_ip6(ip, "table.filters.peer_address")?)
+    } else {
+        format_ipv4(grpc_ip4(ip, "table.filters.peer_address")?)
+    }
+    "$shown$vrf"
+}
+
 /// Check a `WatchEvent` request and subscribe. Pair with [[grpc_watch_close]].
 pub fn grpc_watch_open(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.WatchEventRequest, now_ms: u64, wall_s: i64) -> GrpcWatch fails { grpc.Status } {
     let w: GrpcWatch = GrpcWatch {}
@@ -198,11 +211,7 @@ pub fn grpc_watch_open(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req:
             }
             let peer: str = ""
             if !f.peer_address.is_empty() {
-                peer = if f.peer_address.contains(":") {
-                    format_ipv6(grpc_ip6(f.peer_address, "table.filters.peer_address")?)
-                } else {
-                    format_ipv4(grpc_ip4(f.peer_address, "table.filters.peer_address")?)
-                }
+                peer = grpc_watch_peer(f.peer_address)?
             }
             let filter: GrpcWatchFilter = GrpcWatchFilter { kind, peer }
             if f.init {
