@@ -1,0 +1,308 @@
+/// The route server (RFC 7947): transparency, separation from other peers, and one selection per client.
+namespace bloodybgp
+
+fn rs_cfg(ip: u32, asn: u32, client: bool) -> PeerConfig {
+    let c: PeerConfig = fam_peer_cfg(ip, asn)
+    c.route_server_client = client
+    c
+}
+
+fn rs_ip(n: u32) -> u32 { 0x0A00_0000u32 + n }
+
+/// Route server AS 65001 with clients .2 (AS 65002), .3 (AS 65003), .4 (AS 65004) and the ordinary
+/// external peer .9 (AS 65009), all up.
+fn rs_daemon() -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    for n in [2u32, 3u32, 4u32, 9u32] {
+        assert d.add_peer(rs_cfg(rs_ip(n), 65000u32 + n, n != 9u32))
+        let _ = fam_up(mut d, rs_ip(n), 65000u32 + n, ALL_FAMILIES, 1u64)
+    }
+    d
+}
+
+fn rs_route(prefix: str, as_path: Vec<u32>, next_hop: str, extra: Vec<PathAttr>) -> UpdateMessage fails { std.Malformed } {
+    let attrs: Vec<PathAttr> = [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: as_path.clone() }]), .NextHop(parse_ipv4(next_hop)?)]
+    for a in extra { attrs.push(a.clone()) }
+    UpdateMessage { withdrawn: [], attrs, nlri: [parse_prefix(prefix)?] }
+}
+
+/// UPDATEs that wait for a peer, as they look after a trip over the wire.
+fn rs_got(mut d: DaemonState, n: u32) -> Vec<UpdateMessage> fails { DecodeError } {
+    let (msgs, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(n))
+    let out: Vec<UpdateMessage> = []
+    for m in msgs {
+        if m is .Update(u) { out.push(fam_round_trip(u)?) }
+    }
+    out
+}
+
+fn rs_as_path(u: UpdateMessage) -> str {
+    for a in u.attrs {
+        if a is .AsPath(p) { return format_as_path(p) }
+    }
+    "none"
+}
+
+test "RFC 7947 section 2.2: a client gets the route of another client as it came" {
+    let d: DaemonState = rs_daemon()?
+    let extra: Vec<PathAttr> = [
+        .Med(77u32),
+        // NO_EXPORT and NO_ADVERTISE are for the clients, not for the route server (2.2.4).
+        .Communities([0xFFFF_FF01u32, 0xFFFF_FF02u32, 65002u32]),
+        // The second one is non-transitive.
+        .ExtCommunities([ExtCommunity { raw: 0x0002_FDEA_0000_0001u64 }, ExtCommunity { raw: 0x4004_FDEA_0000_0005u64 }]),
+        .Unknown { flags: 0x80u8, code: 200u8, data: [1u8, 2u8] },
+        .Unknown { flags: 0xC0u8, code: 201u8, data: [3u8] },
+    ]
+    let sent: UpdateMessage = rs_route("192.0.2.0/24", [65002u32, 65100u32], "10.0.0.77", extra)?
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(fam_round_trip(sent)?), 10u64)
+    for n in [3u32, 4u32] {
+        let got: Vec<UpdateMessage> = rs_got(mut d, n)?
+        assert got.len() == 1u64
+        assert got[0u64].nlri == sent.nlri
+        assert got[0u64].attrs.len() == sent.attrs.len()
+        for a in sent.attrs { assert got[0u64].attrs.contains(a) }
+    }
+    // Not back to the sender, and not to a peer that is no client.
+    assert rs_got(mut d, 2u32)?.is_empty()
+    assert rs_got(mut d, 9u32)?.is_empty()
+    assert d.rib.prefix_count() == 0u64
+    assert d.rs_rib.prefix_count() == 1u64
+}
+
+test "route server: IPv6 routes keep their next hop and AS_PATH" {
+    let d: DaemonState = rs_daemon()?
+    let nh: Ipv6Addr = parse_ipv6("2001:db8:1::77")?
+    let sent: UpdateMessage = UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .Med(5u32),
+        .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: nh.to_bytes(), nlri: [parse_ipv6_prefix("2001:db8:5::/48")?] },
+    ] }
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(sent.clone()), 10u64)
+    let got: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+    assert got.len() == 1u64
+    for a in sent.attrs { assert got[0u64].attrs.contains(a) }
+    assert rs_got(mut d, 9u32)?.is_empty()
+    // The withdrawal follows the route.
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: [parse_ipv6_prefix("2001:db8:5::/48")?] },
+    ] }), 11u64)
+    let gone: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+    assert gone.len() == 1u64
+    assert gone[0u64].attrs == [PathAttr.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: [parse_ipv6_prefix("2001:db8:5::/48")?] }]
+}
+
+test "route server: local routes and routes of other peers stay away from the clients" {
+    let d: DaemonState = rs_daemon()?
+    d.inject_route(Path {
+        prefix: parse_prefix("198.51.100.0/24")?, peer_ip: d.local.router_id, peer_bgp_id: d.local.router_id, is_ibgp: true, origin: .Igp, as_path: [],
+        next_hop: 0u32, med: .None, local_pref: 100u32, communities: [], received_at_ms: 1u64,
+    })
+    let _ = d.on_peer_message(rs_ip(9u32), .Update(rs_route("203.0.113.0/24", [65009u32], "10.0.0.9", [])?), 10u64)
+    for n in [2u32, 3u32, 4u32] { assert rs_got(mut d, n)?.is_empty() }
+    assert rs_got(mut d, 9u32)?.len() == 1u64
+}
+
+/// Reject routes with community `c` towards client .3.
+fn rs_filter(mut d: DaemonState, c: u32) fails { std.Malformed } {
+    d.policy.upsert_policy(RoutePolicy { name: "no-tag", statements: [PolicyStatement {
+        name: "s", conditions: [.Community { values: [c], option: .Any }], actions: PolicyActions {}, disposition: .Reject,
+    }] })?
+    let .Some(i) = d.find_peer_index(rs_ip(3u32)) else { return }
+    d.peers[i].config.export_policies = ["no-tag"]
+}
+
+test "RFC 7947 section 2.3: a route that policy keeps back does not hide the next best one" {
+    let d: DaemonState = rs_daemon()?
+    rs_filter(mut d, 7u32)?
+    // The best route is the short one of AS 65002, which client .3 may not have.
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [.Communities([7u32])])?), 10u64)
+    assert rs_got(mut d, 3u32)?.is_empty()
+    let _ = d.on_peer_message(rs_ip(4u32), .Update(rs_route("192.0.2.0/24", [65004u32, 65100u32], "10.0.0.4", [])?), 11u64)
+    let got: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+    assert got.len() == 1u64
+    assert rs_as_path(got[0u64]) == "65004 65100"
+    // The other clients got the best route that is not their own, once.
+    let two: Vec<UpdateMessage> = rs_got(mut d, 2u32)?
+    assert two.len() == 1u64 && rs_as_path(two[0u64]) == "65004 65100"
+    let four: Vec<UpdateMessage> = rs_got(mut d, 4u32)?
+    assert four.len() == 1u64 && rs_as_path(four[0u64]) == "65002"
+    // Without the second route client .3 has none.
+    let _ = d.on_peer_message(rs_ip(4u32), .Update(UpdateMessage { withdrawn: [parse_prefix("192.0.2.0/24")?], attrs: [], nlri: [] }), 12u64)
+    let gone: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+    assert gone.len() == 1u64 && gone[0u64].withdrawn.len() == 1u64
+}
+
+test "route server: a change that does not touch a client's route costs no message" {
+    let d: DaemonState = rs_daemon()?
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 10u64)
+    assert rs_got(mut d, 3u32)?.len() == 1u64
+    let _ = d.on_peer_message(rs_ip(4u32), .Update(rs_route("192.0.2.0/24", [65004u32, 65100u32], "10.0.0.4", [])?), 11u64)
+    assert rs_got(mut d, 3u32)?.is_empty()
+    assert rs_got(mut d, 2u32)?.len() == 1u64
+    // The same route again changes nothing for anyone.
+    let _ = d.on_peer_message(rs_ip(4u32), .Update(rs_route("192.0.2.0/24", [65004u32, 65100u32], "10.0.0.4", [])?), 12u64)
+    assert rs_got(mut d, 2u32)?.is_empty()
+    // New attributes of the route in use do.
+    let _ = d.on_peer_message(rs_ip(4u32), .Update(rs_route("192.0.2.0/24", [65004u32, 65100u32], "10.0.0.4", [.Med(9u32)])?), 13u64)
+    assert rs_got(mut d, 2u32)?.len() == 1u64
+    assert rs_got(mut d, 3u32)?.is_empty()
+    // The best route goes: the next one replaces it, with no withdrawal.
+    d.on_peer_disconnected(rs_ip(2u32), 14u64)
+    let _ = d.sweep_expired_gr(1_000_000u64)
+    let got: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+    assert got.len() == 1u64 && got[0u64].withdrawn.is_empty() && rs_as_path(got[0u64]) == "65004 65100"
+}
+
+test "route server: a route with the client's AS in its path does not take the place of a usable one" {
+    let d: DaemonState = rs_daemon()?
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32, 65003u32], "10.0.0.2", [])?), 10u64)
+    assert rs_got(mut d, 3u32)?.is_empty()
+    let _ = d.on_peer_message(rs_ip(4u32), .Update(rs_route("192.0.2.0/24", [65004u32, 65100u32, 65101u32], "10.0.0.4", [])?), 11u64)
+    let got: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+    assert got.len() == 1u64 && rs_as_path(got[0u64]) == "65004 65100 65101"
+}
+
+test "route server: global policies do not apply to clients" {
+    let d: DaemonState = rs_daemon()?
+    d.global_import = PolicyAssignment { default_action: .Reject }
+    d.global_export = PolicyAssignment { default_action: .Reject }
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 10u64)
+    assert rs_got(mut d, 3u32)?.len() == 1u64
+    // RFC 8212 still does: a client is an external peer.
+    d.ebgp_requires_policy = true
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.3.0/24", [65002u32], "10.0.0.2", [])?), 11u64)
+    assert rs_got(mut d, 4u32)?.len() == 1u64
+    assert rs_got(mut d, 3u32)?.is_empty()
+}
+
+test "route server: other families pass unchanged, PREFIX_SID only where it is configured" {
+    for sid in [false, true] {
+        let d: DaemonState = rs_daemon()?
+        for i in 0u64..d.peers.len() { d.peers[i].config.prefix_sid = sid }
+        let extra: Vec<PathAttr> = [
+            .Med(3u32), .Communities([0xFFFF_FF01u32]), .ExtCommunities([ExtCommunity { raw: 0x4004_FDEA_0000_0005u64 }]),
+            .Unknown { flags: 0xC0u8, code: ATTR_PREFIX_SID, data: parse_hex_bytes("0100070000000000000a")? },
+        ]
+        let sent: UpdateMessage = fam_round_trip(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, extra)?)?
+        let _ = d.on_peer_message(rs_ip(2u32), .Update(sent.clone()), 10u64)
+        let got: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+        assert got.len() == 1u64
+        for a in sent.attrs {
+            let kept: bool = match a {
+                .LocalPref(_) => false,
+                .Unknown { .. } => sid,
+                _ => true,
+            }
+            assert got[0u64].attrs.contains(a) == kept
+        }
+        assert rs_got(mut d, 9u32)?.is_empty()
+        assert d.fam_rib.is_empty()
+        // A client that leaves takes its routes with it.
+        assert d.remove_peer(rs_ip(2u32))
+        assert rs_got(mut d, 3u32)?.len() == 1u64
+        assert d.rs_fam.is_empty()
+    }
+}
+
+test "route server: settings that do not fit are refused" {
+    let d: DaemonState = rs_daemon()?
+    let c: PeerConfig = rs_cfg(rs_ip(20u32), 65020u32, true)
+    assert route_server_error(c, 65001u32) is .None
+    let same: PeerConfig = c.clone()
+    same.remote_as = 65001u32
+    let rr: PeerConfig = c.clone()
+    rr.rr_client = true
+    let own: PeerConfig = c.clone()
+    own.next_hop = .SelfAddress
+    let link: PeerConfig = c.clone()
+    link.interface = "eth0"
+    for bad in [same, rr, own, link] {
+        assert route_server_error(bad, 65001u32) is .Some(_)
+        let plain: PeerConfig = bad.clone()
+        plain.route_server_client = false
+        assert route_server_error(plain, 65001u32) is .None
+    }
+    // The same check guards changes of a neighbor.
+    assert d.merge_peer_update(d.peers[0u64].config, UpdatePeerRequest { remote_as: .Some(65001u32) }) is .Err(_)
+}
+
+test "route server: a neighbor that stops being a client leaves nothing in the clients' table" {
+    let d: DaemonState = rs_daemon()?
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 10u64)
+    assert rs_got(mut d, 3u32)?.len() == 1u64
+    let next: PeerConfig = d.peers[0u64].config.clone()
+    next.route_server_client = false
+    let (reset, _): (bool, bool) = d.update_peer(0u64, next, false, 11u64)
+    assert reset
+    assert d.rs_rib.prefix_count() == 0u64
+    let got: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+    assert got.len() == 1u64 && got[0u64].withdrawn.len() == 1u64
+}
+
+test "route server: a client with ADD-PATH gets every permitted route" {
+    let d: DaemonState = rs_daemon()?
+    let c: PeerConfig = rs_cfg(rs_ip(5u32), 65005u32, true)
+    c.add_path_send = true
+    assert d.add_peer(c)
+    let _ = d.on_peer_connected(rs_ip(5u32), 1u64)
+    let _ = d.on_peer_message(rs_ip(5u32), .Open(OpenMessage.new_with_caps(65005u32, 90u16, rs_ip(5u32), .None, false, true)), 2u64)
+    let _ = d.on_peer_message(rs_ip(5u32), .Keepalive, 3u64)
+    let _ = d.drain_peer_outbox(rs_ip(5u32))
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 10u64)
+    let _ = d.on_peer_message(rs_ip(3u32), .Update(rs_route("192.0.2.0/24", [65003u32, 1u32], "10.0.0.3", [])?), 11u64)
+    // This one has the client's AS in its path.
+    let _ = d.on_peer_message(rs_ip(4u32), .Update(rs_route("192.0.2.0/24", [65004u32, 65005u32], "10.0.0.4", [])?), 12u64)
+    let key: u64 = parse_prefix("192.0.2.0/24")?.to_key()
+    assert d.peers[4u64].adj_rib_out_v4.lookup(key) == .Some([1u32, 2u32])
+    let _ = d.drain_peer_outbox(rs_ip(5u32))
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(UpdateMessage { withdrawn: [parse_prefix("192.0.2.0/24")?], attrs: [], nlri: [] }), 13u64)
+    assert d.peers[4u64].adj_rib_out_v4.lookup(key) == .Some([1u32])
+    let (msgs, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(5u32))
+    let gone: Vec<u32> = []
+    for m in msgs {
+        if m is .Update(u) { gone.append_copy(u.withdrawn_path_ids) }
+    }
+    assert gone == [2u32]
+}
+
+test "route server: a restarting client keeps its routes, and the others hear nothing" {
+    let d: DaemonState = rs_daemon()?
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 10u64)
+    assert rs_got(mut d, 3u32)?.len() == 1u64
+    d.on_peer_disconnected(rs_ip(2u32), 20u64)
+    assert rs_got(mut d, 3u32)?.is_empty()
+    assert d.rs_rib.prefix_count() == 1u64
+    let _ = d.sweep_expired_gr(20u64 + 61_000u64)
+    assert d.rs_rib.prefix_count() == 0u64
+    assert rs_got(mut d, 3u32)?.len() == 1u64
+}
+
+test "route server over gRPC: the LOCAL table of a client, and neighbor settings" {
+    provide { std.sys.Host } {
+        let d: DaemonState = rs_daemon()?
+        rs_filter(mut d, 7u32)?
+        let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [.Communities([7u32])])?), 10u64)
+        let _ = d.on_peer_message(rs_ip(3u32), .Update(rs_route("192.0.2.0/24", [65003u32, 1u32], "10.0.0.3", [])?), 10u64)
+        let _ = d.on_peer_message(rs_ip(4u32), .Update(rs_route("192.0.2.0/24", [65004u32, 2u32, 3u32], "10.0.0.4", [])?), 11u64)
+        let c: TgClient = tg_open(move d, ApiAuth.open())
+        defer tg_close(move c)
+        let v4: api.Family = api.Family { afi: .Ip, safi: .Unicast }
+        // Client .3 can choose from two routes; its export policy leaves the second one.
+        let local: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .Local, name: "10.0.0.3", family: .Some(v4.clone()) })?
+        assert local.len() == 1u64 && local[0u64].paths.len() == 2u64
+        assert local[0u64].paths[0u64].best && !local[0u64].paths[1u64].best
+        let out: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .AdjOut, name: "10.0.0.3", family: .Some(v4.clone()) })?
+        assert out.len() == 1u64 && out[0u64].paths.len() == 1u64
+        let into: Vec<api.Destination> = tg_list_paths(mut c, api.ListPathRequest { table_type: .AdjIn, name: "10.0.0.2", family: .Some(v4.clone()) })?
+        assert into.len() == 1u64
+        assert tg_list_paths(mut c, api.ListPathRequest { table_type: .Global, family: .Some(v4.clone()) })?.is_empty()
+        assert tg_code(mut c, .ListPath, api.ListPathRequest.encode(api.ListPathRequest { table_type: .Local, name: "10.0.0.9", family: .Some(v4.clone()) }))? == "9"
+    }
+    let p: api.Peer = api.Peer {
+        conf: .Some(api.PeerConf { neighbor_address: "10.0.0.8", peer_asn: 65008u32 }), route_server: .Some(api.RouteServer { route_server_client: true }),
+    }
+    assert grpc_peer_from_api(.Some(p.clone()), 65001u32, 0x0101_0101u32, .None)?.cfg.route_server_client
+    let same: api.Peer = p.clone()
+    same.conf = .Some(api.PeerConf { neighbor_address: "10.0.0.8", peer_asn: 65001u32 })
+    assert (try grpc_peer_from_api(.Some(same.clone()), 65001u32, 0x0101_0101u32, .None)) is .Err(_)
+}

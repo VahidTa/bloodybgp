@@ -53,8 +53,7 @@ fn DaemonState.drop_routes_without_policy(mut d: DaemonState) {
     for i in 0u64..d.peers.len() {
         if d.import_blocked_by_rfc8212(i) {
             let ip: u32 = d.peers[i].config.peer_ip
-            d.broadcast_v4_changes(d.rib.withdraw_peer_changes(ip))
-            d.broadcast_v6_changes(d.rib.withdraw_v6_peer_changes(ip))
+            d.drop_unicast_routes(ip)
             d.drop_family_routes(ip)
         }
     }
@@ -115,8 +114,10 @@ pub enum CandidateVerdict {
 }
 
 /// Graceful Restart is in force on the current session, for at least one address family (RFC 4724 §5).
+/// A peer can leave a family to the Long-Lived capability alone (RFC 9494 §4.1).
 fn DaemonState.gr_negotiated(d: DaemonState, idx: u64) -> bool {
-    d.peers[idx].fsm.adv_gr_restart_time is .Some(_) && d.peers[idx].fsm.peer_gr_families != 0u16
+    d.peers[idx].fsm.adv_gr_restart_time is .Some(_)
+        && (d.peers[idx].fsm.peer_gr_families != 0u16 || !d.peers[idx].long_lived_agreed().is_empty())
 }
 
 /// Session the candidate may replace although it is Established, because the peer has restarted
@@ -129,7 +130,7 @@ pub fn DaemonState.restartable_session(d: DaemonState, peer_ip: u32) -> u64 {
 }
 
 /// Decide between the current connection and a second, inbound one that has sent a valid OPEN with
-/// `remote_id`. `restart_of` comes from [[DaemonState.restartable_session]] when it was accepted.
+/// `remote_id` and `remote_as`. `restart_of` comes from [[DaemonState.restartable_session]] when it was accepted.
 pub fn DaemonState.judge_candidate(d: DaemonState, peer_ip: u32, remote_id: u32, restart_of: u64, waited_ms: u64) -> CandidateVerdict {
     let .Some(i) = d.find_peer_index(peer_ip) else { return .Reject }
     if d.peers[i].config.admin_down {
@@ -138,7 +139,7 @@ pub fn DaemonState.judge_candidate(d: DaemonState, peer_ip: u32, remote_id: u32,
     if !d.peers[i].connected {
         return .Promote
     }
-    let ours_wins: bool = outbound_wins_collision(d.local.router_id, d.local.local_as, remote_id, d.peers[i].config.remote_as)
+    let ours_wins: bool = outbound_wins_collision(d.local.router_id, d.local.local_as, remote_id, d.peers[i].peer_as())
     match d.peers[i].fsm.state {
         .Established => if restart_of != 0u64 && restart_of == d.peers[i].session_id { .Promote } else { .Reject },
         // Two connections opened by the peer: IDs cannot tell them apart, so the one further along stays.
@@ -172,6 +173,9 @@ fn socket_endpoint(fd: std.os.Fd, remote: bool) -> Option<(RemotePeerAddr, u16)>
     }
     match (try std.os.sockaddr_decode(sin, slen.len)) {
         .Ok(.V4 { ip, port }) => .Some((.V4(ip.bits()), port)),
+        .Ok(.V6 { ip, port, scope_id }) if scope_id != 0u32 && octets_to_v6(ip.octets()).is_link_local() => {
+            .Some((.V6Link { ip: octets_to_v6(ip.octets()), ifindex: scope_id }, port))
+        },
         .Ok(.V6 { ip, port, .. }) => {
             let v6: Ipv6Addr = octets_to_v6(ip.octets())
             if v6.hi == 0u64 && (v6.lo >> 32u64) == 0xFFFFu64 {
@@ -209,7 +213,7 @@ pub fn DaemonState.session_self_v4(d: DaemonState, idx: u64) -> u32 {
 /// GoBGP and RustyBGP send it.
 pub fn DaemonState.session_self_v6(d: DaemonState, idx: u64) -> Option<Ipv6Addr> {
     match d.peers[idx].local_addr {
-        .Some(.V6(ip)) => .Some(ip),
+        .Some(.V6(ip)) | .Some(.V6Link { ip, .. }) => .Some(ip),
         .Some(.V4(ip)) => .Some(v4_mapped_v6(ip)),
         .None => .None,
     }
@@ -232,23 +236,44 @@ fn v6_next_hop_unusable(nh: Ipv6Addr, own: Option<Ipv6Addr>, peer_loopback: bool
     nh == V6_UNSPECIFIED || loopback || nh.hi >> 56u64 == 0xFFu64 || own == .Some(nh)
 }
 
+/// [[v6_next_hop_unusable]] for both addresses of a next hop. `::` in front of a link-local address
+/// only says that there is no global one.
+fn hop6_unusable(h: Hop6, own: OwnHops, peer_loopback: bool) -> bool {
+    let (mine, mine_link): (Option<Ipv6Addr>, Option<Ipv6Addr>) = match own.link {
+        .Some(l) => (.Some(l.global), .Some(l.link)),
+        .None => (own.v6, own.v6),
+    }
+    if h.link != V6_UNSPECIFIED && v6_next_hop_unusable(h.link, mine_link, peer_loopback) { return true }
+    (h.link == V6_UNSPECIFIED || h.global != V6_UNSPECIFIED) && v6_next_hop_unusable(h.global, mine, peer_loopback)
+}
+
 /// Apply the session's rules to a received UPDATE: drop families that were not negotiated, and turn
 /// routes with an unusable next hop into withdrawals. `None` when nothing has to change.
 fn DaemonState.screen_update(d: DaemonState, idx: u64, u: UpdateMessage) -> Option<UpdateMessage> {
     let no_v4: bool = !d.peers[idx].fsm.supports_ipv4 && !(u.nlri.is_empty() && u.withdrawn.is_empty())
     let own4: Option<u32> = if d.peers[idx].local_addr is .Some(.V4(ip)) { .Some(ip) } else { .None }
     let own6: Option<Ipv6Addr> = if d.peers[idx].local_addr is .Some(.V6(ip)) { .Some(ip) } else { .None }
-    let peer4: u32 = if d.peers[idx].config.peer_ip_v6 is .None { d.peers[idx].config.peer_ip } else { 0u32 }
+    let ifindex: u32 = d.session_ifindex(idx)
+    let peer4: u32 = if d.peers[idx].config.peer_ip_v6 is .None && !d.peers[idx].config.is_unnumbered() { d.peers[idx].config.peer_ip } else { 0u32 }
     let peer_loopback: bool = peer4 >> 24u32 == 127u32 || d.peers[idx].config.peer_ip_v6 == .Some(Ipv6Addr { hi: 0u64, lo: 1u64 })
     let bad4: bool = false
     let bad6: bool = false
     let no_v6: bool = false
     for a in u.attrs {
         match a {
-            .NextHop(nh) => bad4 = !u.nlri.is_empty() && v4_next_hop_unusable(nh, own4, d.local.router_id, peer4),
+            .MpNextHopV4(raw) => {
+                let (ip, far): (u32, Option<Box<Hop6>>) = v4_hop_from_wire(raw.view_of(), ifindex)
+                bad4 = match unbox_hop6(far) {
+                    .Some(h) => hop6_unusable(h, d.session_hops(idx), peer_loopback),
+                    .None => v4_next_hop_unusable(ip, own4, d.local.router_id, peer4),
+                }
+            },
+            .NextHop(nh) if u.mp_v4 == 0u64 => bad4 = !u.nlri.is_empty() && v4_next_hop_unusable(nh, own4, d.local.router_id, peer4),
             .MpReachNlri { afi, safi, next_hop, nlri } if afi == AFI_IPV6 && safi == SAFI_UNICAST && !nlri.is_empty() => {
                 no_v6 = !d.peers[idx].fsm.supports_ipv6
-                if (try Ipv6Addr.from_bytes(next_hop.view_of()[0u64..16u64])) is .Ok(nh) {
+                if ifindex != 0u32 {
+                    bad6 = Hop6.from_wire(next_hop.view_of(), ifindex) is .Some(h) && hop6_unusable(h, d.session_hops(idx), peer_loopback)
+                } else if (try Ipv6Addr.from_bytes(next_hop.view_of()[0u64..16u64])) is .Ok(nh) {
                     bad6 = v6_next_hop_unusable(nh, own6, peer_loopback)
                 }
             },
@@ -264,12 +289,14 @@ fn DaemonState.screen_update(d: DaemonState, idx: u64, u: UpdateMessage) -> Opti
     if no_v4 {
         out.nlri = []
         out.withdrawn = []
+        out.mp_v4 = 0u64
         out.nlri_path_ids = []
         out.withdrawn_path_ids = []
     } else if bad4 {
         for p in u.nlri { out.withdrawn.push(p) }
         for id in u.nlri_path_ids { out.withdrawn_path_ids.push(id) }
         out.nlri = []
+        out.mp_v4 = 0u64
         out.nlri_path_ids = []
     }
     if no_v6 || bad6 {
@@ -307,7 +334,7 @@ fn DaemonState.screen_update(d: DaemonState, idx: u64, u: UpdateMessage) -> Opti
 /// Count and log a route that was kept back because its UPDATE would exceed 4096 bytes.
 fn DaemonState.note_oversize(mut d: DaemonState, idx: u64, what: str) {
     d.tx_oversize_drops += 1u64
-    d.log("route $what is not sent to ${d.peers[idx].config.addr_str()}: its UPDATE would exceed 4096 bytes")
+    d.log("route $what is not sent to ${d.peers[idx].addr_text()}: its UPDATE would exceed 4096 bytes")
 }
 
 /// Queue a line for the daemon's log, printed by [[run_log_printer]]; a burst is cut short.

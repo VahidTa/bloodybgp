@@ -1,0 +1,50 @@
+/// The Long-Lived Graceful Restart capability in an OPEN message (RFC 9494 §3.1).
+namespace bloodybgp
+
+/// What the capability says about one address family.
+@derive(Copy, Eq, Show)
+pub struct LongLivedOffer {
+    /// Mask bit of the family, as in [[OpenMessage.gr_family_masks]].
+    pub family: u16,
+    /// The "F" bit: the sender preserved its state for the routes of this family.
+    pub forwarding: bool,
+    pub stale_s: u32,
+}
+
+/// The families in the capability, or `None` if it was not sent. Without a Graceful Restart
+/// capability it has to be ignored (RFC 9494 §4.5). Of several instances the last one counts, as for
+/// Graceful Restart.
+pub fn OpenMessage.long_lived_offers(m: OpenMessage) -> Option<Vec<LongLivedOffer>> {
+    if m.gr_restart_time() is .None {
+        return .None
+    }
+    let found: Option<Vec<LongLivedOffer>> = .None
+    for cap in m.capabilities {
+        if cap is .LongLivedGracefulRestart(entries) {
+            let list: Vec<LongLivedOffer> = []
+            for e in entries {
+                let family: u16 = gr_bit(GrAfiState { afi: e.afi, safi: e.safi, flags: e.flags })
+                if family != 0u16 {
+                    list.push(LongLivedOffer { family, forwarding: (e.flags & GR_FLAG_FORWARDING) != 0u8, stale_s: e.stale_time })
+                }
+            }
+            found = .Some(list)
+        }
+    }
+    found
+}
+
+/// Add the capability for those address families of the message that are in `families`. `forwarding` has the families whose
+/// "F" bit is set; the Graceful Restart capability has to say the same (RFC 9494 §5).
+pub fn OpenMessage.add_long_lived(mut m: OpenMessage, stale_s: u32, families: u16, forwarding: u16) {
+    let entries: Vec<LongLivedAfiState> = []
+    for cap in m.capabilities {
+        if cap is .MultiProtocol { afi, safi } {
+            let bit: u16 = gr_bit(GrAfiState { afi, safi, flags: 0u8 })
+            if (bit & families) == 0u16 { continue }
+            let flags: u8 = if (bit & forwarding) != 0u16 { GR_FLAG_FORWARDING } else { 0u8 }
+            entries.push(LongLivedAfiState { afi, safi, flags, stale_time: stale_s })
+        }
+    }
+    m.capabilities.push(.LongLivedGracefulRestart(entries))
+}

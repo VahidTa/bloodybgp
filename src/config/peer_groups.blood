@@ -1,0 +1,244 @@
+/// Peer groups in the configuration: which settings belong to a neighbor, which come from its group,
+/// and how both make its [[PeerConfig]].
+///
+/// A setting that is written on the neighbor belongs to the neighbor, even with the value 0, `false` or
+/// empty. The group supplies only what is left out, and the default applies when neither has it.
+namespace bloodybgp
+
+/// JSON form of [[AddPeerRequest]]. Every setting is optional here, so that the settings the text
+/// names can be told from those it leaves out.
+@derive(std.Json)
+struct PeerEntry {
+    peer_ip: str = "",
+    interface: str = "",
+    admin_down: bool = false,
+    auth_password_set: bool = false,
+    @std.Json(flatten)
+    settings: UpdatePeerRequest,
+}
+
+impl std.Json for AddPeerRequest {
+    fn to_json(r: AddPeerRequest, mut out: [u8], mut at: u64) {
+        PeerEntry.to_json(PeerEntry {
+            peer_ip: r.peer_ip.clone(),
+            interface: r.interface.clone(),
+            admin_down: r.admin_down,
+            auth_password_set: r.auth_password_set,
+            settings: if r.own is .Some(own) { own.clone() } else { settings_of(r, .None) },
+        }, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> AddPeerRequest fails { std.json.Bad } {
+        AddPeerRequest.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AddPeerRequest fails { std.json.Bad } {
+        let e: PeerEntry = PeerEntry.from_json_at(bytes, mut at, depth)?
+        let r: AddPeerRequest = AddPeerRequest {
+            peer_ip: e.peer_ip.clone(),
+            interface: e.interface.clone(),
+            admin_down: e.admin_down,
+            auth_password_set: e.auth_password_set,
+            own: .Some(e.settings.clone()),
+        }
+        overlay_peer_request(e.settings, mut r)
+        r
+    }
+
+    fn absent() -> AddPeerRequest fails { std.json.Bad } {
+        let _ = PeerEntry.absent()?
+        AddPeerRequest { peer_ip: "" }
+    }
+}
+
+/// A named set of neighbor settings, for `peer_groups` and `/peer-groups`.
+@derive(std.Json, Eq, Show)
+pub struct PeerGroup {
+    pub name: str,
+    /// The group has a password, which output leaves out. In a configuration without `auth_password`
+    /// it keeps the password that the group already has.
+    pub auth_password_set: bool = false,
+    @std.Json(flatten)
+    pub settings: UpdatePeerRequest,
+}
+
+/// The group without its password, as every output shows it.
+pub fn PeerGroup.public(g: PeerGroup) -> PeerGroup {
+    let (settings, auth_password_set): (UpdatePeerRequest, bool) = hide_password(g.settings)
+    PeerGroup { name: g.name.clone(), auth_password_set, settings }
+}
+
+/// Settings without the password, and whether there was one. An empty password is kept: it says that
+/// the neighbor does not use the password of its group.
+fn hide_password(s: UpdatePeerRequest) -> (UpdatePeerRequest, bool) {
+    let set: bool = !(s.auth_password ?? "").is_empty()
+    let out: UpdatePeerRequest = s.clone()
+    if set { out.auth_password = .None }
+    (out, set)
+}
+
+fn named<T: std.Eq + std.Clone>(all: bool, value: T, default: T) -> Option<T> {
+    if all || value != default { .Some(value.clone()) } else { .None }
+}
+
+/// The settings of a neighbor that differ from those of `plain`, or all of them without it.
+fn settings_of(r: AddPeerRequest, plain: Option<AddPeerRequest>) -> UpdatePeerRequest {
+    let all: bool = plain is .None
+    let base: AddPeerRequest = if plain is .Some(p) { p.clone() } else { AddPeerRequest { peer_ip: "" } }
+    UpdatePeerRequest {
+        remote_as: named(all, r.remote_as, base.remote_as),
+        peer_port: named(all, r.peer_port, base.peer_port),
+        hold_time: named(all, r.hold_time, base.hold_time),
+        passive: named(all, r.passive, base.passive),
+        rr_client: named(all, r.rr_client, base.rr_client),
+        description: named(all, r.description, base.description),
+        import_policies: named(all, r.import_policies, base.import_policies),
+        export_policies: named(all, r.export_policies, base.export_policies),
+        default_import_accept: named(all, r.default_import_accept, base.default_import_accept),
+        default_export_accept: named(all, r.default_export_accept, base.default_export_accept),
+        gr_enabled: named(all, r.gr_enabled, base.gr_enabled),
+        gr_restart_time: named(all, r.gr_restart_time, base.gr_restart_time),
+        add_path_send: named(all, r.add_path_send, base.add_path_send),
+        add_path_recv: named(all, r.add_path_recv, base.add_path_recv),
+        add_path_max_paths: named(all, r.add_path_max_paths, base.add_path_max_paths),
+        max_prefixes: named(all, r.max_prefixes, base.max_prefixes),
+        max_tx_bytes: named(all, r.max_tx_bytes, base.max_tx_bytes),
+        families: named(all, r.families, base.families),
+        flowspec_validate: named(all, r.flowspec_validate, base.flowspec_validate),
+        prefix_sid: named(all, r.prefix_sid, base.prefix_sid),
+        next_hop: named(all, r.next_hop, base.next_hop),
+        auth_password: named(all, r.auth_password, base.auth_password),
+        multihop_ttl: named(all, r.multihop_ttl, base.multihop_ttl),
+        ttl_security: named(all, r.ttl_security, base.ttl_security),
+        peer_group: named(all, r.peer_group, base.peer_group),
+        extended_next_hop: named(all, r.extended_next_hop, base.extended_next_hop),
+        route_server_client: named(all, r.route_server_client, base.route_server_client),
+        gr_notification: named(all, r.gr_notification, base.gr_notification),
+        llgr_enabled: named(all, r.llgr_enabled, base.llgr_enabled),
+        llgr_families: named(all, r.llgr_families, base.llgr_families),
+        llgr_stale_time: named(all, r.llgr_stale_time, base.llgr_stale_time),
+        bfd: named(all, r.bfd, base.bfd),
+        bfd_min_tx_ms: named(all, r.bfd_min_tx_ms, base.bfd_min_tx_ms),
+        bfd_min_rx_ms: named(all, r.bfd_min_rx_ms, base.bfd_min_rx_ms),
+        bfd_multiplier: named(all, r.bfd_multiplier, base.bfd_multiplier),
+        bfd_multihop: named(all, r.bfd_multihop, base.bfd_multihop),
+    }
+}
+
+fn first_of<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> {
+    if a is .Some(_) { a.clone() } else { b.clone() }
+}
+
+/// What `own` names, and what `group` names where `own` does not.
+fn merge_settings(own: UpdatePeerRequest, group: UpdatePeerRequest) -> UpdatePeerRequest {
+    UpdatePeerRequest {
+        remote_as: first_of(own.remote_as, group.remote_as),
+        peer_port: first_of(own.peer_port, group.peer_port),
+        hold_time: first_of(own.hold_time, group.hold_time),
+        passive: first_of(own.passive, group.passive),
+        rr_client: first_of(own.rr_client, group.rr_client),
+        description: first_of(own.description, group.description),
+        import_policies: first_of(own.import_policies, group.import_policies),
+        export_policies: first_of(own.export_policies, group.export_policies),
+        default_import_accept: first_of(own.default_import_accept, group.default_import_accept),
+        default_export_accept: first_of(own.default_export_accept, group.default_export_accept),
+        gr_enabled: first_of(own.gr_enabled, group.gr_enabled),
+        gr_restart_time: first_of(own.gr_restart_time, group.gr_restart_time),
+        add_path_send: first_of(own.add_path_send, group.add_path_send),
+        add_path_recv: first_of(own.add_path_recv, group.add_path_recv),
+        add_path_max_paths: first_of(own.add_path_max_paths, group.add_path_max_paths),
+        max_prefixes: first_of(own.max_prefixes, group.max_prefixes),
+        max_tx_bytes: first_of(own.max_tx_bytes, group.max_tx_bytes),
+        families: first_of(own.families, group.families),
+        flowspec_validate: first_of(own.flowspec_validate, group.flowspec_validate),
+        prefix_sid: first_of(own.prefix_sid, group.prefix_sid),
+        next_hop: first_of(own.next_hop, group.next_hop),
+        auth_password: first_of(own.auth_password, group.auth_password),
+        multihop_ttl: first_of(own.multihop_ttl, group.multihop_ttl),
+        ttl_security: first_of(own.ttl_security, group.ttl_security),
+        peer_group: first_of(own.peer_group, group.peer_group),
+        extended_next_hop: first_of(own.extended_next_hop, group.extended_next_hop),
+        route_server_client: first_of(own.route_server_client, group.route_server_client),
+        gr_notification: first_of(own.gr_notification, group.gr_notification),
+        llgr_enabled: first_of(own.llgr_enabled, group.llgr_enabled),
+        llgr_families: first_of(own.llgr_families, group.llgr_families),
+        llgr_stale_time: first_of(own.llgr_stale_time, group.llgr_stale_time),
+        bfd: first_of(own.bfd, group.bfd),
+        bfd_min_tx_ms: first_of(own.bfd_min_tx_ms, group.bfd_min_tx_ms),
+        bfd_min_rx_ms: first_of(own.bfd_min_rx_ms, group.bfd_min_rx_ms),
+        bfd_multiplier: first_of(own.bfd_multiplier, group.bfd_multiplier),
+        bfd_multihop: first_of(own.bfd_multihop, group.bfd_multihop),
+    }
+}
+
+/// The settings that belong to the neighbor itself.
+fn AddPeerRequest.own_settings(r: AddPeerRequest) -> UpdatePeerRequest {
+    if r.own is .Some(own) { own.clone() } else { settings_of(r, .Some(AddPeerRequest { peer_ip: "" })) }
+}
+
+/// The settings of a complete configuration that differ from those of `plain`.
+fn own_settings_of_config(c: PeerConfig, plain: AddPeerRequest) -> UpdatePeerRequest {
+    let r: AddPeerRequest = peer_config_to_request(c)
+    r.auth_password = c.auth.reveal()
+    settings_of(r, .Some(plain.clone()))
+}
+
+fn find_group(groups: Vec<PeerGroup>, name: str) -> Option<UpdatePeerRequest> {
+    for g in groups {
+        if g.name == name { return .Some(g.settings.clone()) }
+    }
+    .None
+}
+
+/// The configuration of a neighbor from the defaults, its group and its `own` settings, or an error
+/// code and message. Only the address, `interface` and `admin_down` of `at` are used. Policy names are
+/// not looked up here.
+///
+/// A `dynamic` neighbor waits for the other side to connect, and may have no AS number: it is then 0,
+/// and the OPEN message supplies it.
+fn member_config(groups: Vec<PeerGroup>, at: AddPeerRequest, own: UpdatePeerRequest, dynamic: bool) -> Result<PeerConfig, (str, str)> {
+    let r: AddPeerRequest = AddPeerRequest { peer_ip: at.peer_ip.clone(), interface: at.interface.clone(), admin_down: at.admin_down }
+    let name: str = own.peer_group ?? ""
+    if !name.is_empty() {
+        let .Some(group) = find_group(groups, name) else {
+            return .Err(("unknown_peer_group", "peer group not found: $name"))
+        }
+        overlay_peer_request(group, mut r)
+    }
+    overlay_peer_request(own, mut r)
+    let any_as: bool = dynamic && r.remote_as == 0u32
+    if any_as { r.remote_as = AS_TRANS.to_u32() }
+    match peer_config_from_request(r) {
+        .Ok(c) => {
+            let out: PeerConfig = c.clone()
+            if any_as { out.remote_as = 0u32 }
+            if dynamic { out.passive = true }
+            .Ok(out)
+        },
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+/// Why a peer group is not acceptable, whoever its members are: error code and message.
+fn peer_group_error(policy: PolicyEngine, g: PeerGroup) -> Option<(str, str)> {
+    if g.name.is_empty() {
+        return .Some(("invalid_name", "a peer group needs a name"))
+    }
+    if g.settings.peer_group is .Some(_) {
+        return .Some(("invalid_peer_group", "a peer group cannot belong to a peer group"))
+    }
+    match member_config([], AddPeerRequest { peer_ip: "::1" }, g.settings, true) {
+        .Ok(c) => unknown_policy_error(policy, c),
+        .Err(why) => .Some(why.clone()),
+    }
+}
+
+/// The first policy of `c` that does not exist, as an error code and message.
+fn unknown_policy_error(policy: PolicyEngine, c: PeerConfig) -> Option<(str, str)> {
+    for list in [c.import_policies.clone(), c.export_policies.clone()] {
+        for n in list {
+            if !policy.has_policy(n) { return .Some(("unknown_policy", "policy not found: $n")) }
+        }
+    }
+    .None
+}

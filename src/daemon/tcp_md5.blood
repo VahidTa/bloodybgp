@@ -10,6 +10,9 @@ pub const TCP_MD5_MAX_KEY: u64 = 80u64
 
 /// `TCP_MD5SIG` in `<linux/tcp.h>`.
 const TCP_MD5SIG: i32 = 14
+/// `TCP_MD5SIG_EXT`, which also looks at the flags, and the flag for a key that covers a prefix.
+const TCP_MD5SIG_EXT: i32 = 32
+const TCP_MD5SIG_FLAG_PREFIX: u8 = 1u8
 /// `sizeof(struct tcp_md5sig)`: address storage (128), flags, prefix length, key length, ifindex, key (80).
 const TCP_MD5SIG_LEN: u64 = 216u64
 
@@ -37,10 +40,17 @@ pub fn PeerSecret.is_set(s: PeerSecret) -> bool {
     !s.value.is_empty()
 }
 
-/// A key the kernel should hold on the listening socket for one neighbor.
+/// The password itself, to build another configuration from it. It must not reach any output.
+fn PeerSecret.reveal(s: PeerSecret) -> str {
+    s.value.clone()
+}
+
+/// A key the kernel should hold on the listening socket for one neighbor, or for every address in a
+/// prefix (dynamic neighbors). The kernel uses the key with the longest prefix.
 @derive(Eq)
 pub struct Md5Key {
     pub addr: std.sys.SocketAddr,
+    pub prefix_len: Option<u8> = .None,
     pub secret: PeerSecret,
 }
 
@@ -99,6 +109,15 @@ pub fn encode_tcp_md5sig(addr: std.sys.SocketAddr, secret: PeerSecret, v6_socket
     out
 }
 
+/// The same for every address in a prefix, for `TCP_MD5SIG_EXT`. An IPv4 prefix keeps its own length on
+/// an IPv6 socket: Linux files the key under IPv4.
+pub fn encode_tcp_md5sig_prefix(net: std.sys.SocketAddr, len: u8, secret: PeerSecret, v6_socket: bool) -> Vec<u8> {
+    let out: Vec<u8> = encode_tcp_md5sig(net, secret, v6_socket)
+    out[128u64] = TCP_MD5SIG_FLAG_PREFIX
+    out[129u64] = len
+    out
+}
+
 fn is_v6_socket(raw: i32) -> bool needs { std.os.Libc } {
     let sin: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
     let slen: std.os.SockLen = std.os.SockLen { len: 128u32 }
@@ -118,6 +137,14 @@ pub fn set_tcp_md5(fd: std.os.Fd, addr: std.sys.SocketAddr, secret: PeerSecret) 
     let _ = SockOptBytes.set(raw, std.os.IPPROTO_TCP, TCP_MD5SIG, opt.view_of())?
 }
 
+/// The same for a listening socket's key.
+fn set_listener_key(fd: std.os.Fd, key: Md5Key, secret: PeerSecret) needs { std.os.Libc, SockOptBytes } fails { std.os.Errno } {
+    let .Some(len) = key.prefix_len else { return set_tcp_md5(fd, key.addr, secret)? }
+    let raw: i32 = fd.borrow().raw_fd()
+    let opt: Vec<u8> = encode_tcp_md5sig_prefix(key.addr, len, secret, is_v6_socket(raw))
+    let _ = SockOptBytes.set(raw, std.os.IPPROTO_TCP, TCP_MD5SIG_EXT, opt.view_of())?
+}
+
 /// Socket settings that depend on the neighbor.
 @derive(Eq, Show)
 pub struct PeerSocketPolicy {
@@ -129,11 +156,12 @@ pub struct PeerSocketPolicy {
 }
 
 /// Socket settings for a neighbor: 255 with TTL security, the multihop TTL or 1 for other external
-/// peers, and the system default for internal peers, which may be several hops away.
+/// peers, and the system default for internal peers, which may be several hops away. A peer that is
+/// found by its interface is one hop away in any case.
 pub fn PeerConfig.socket_policy(c: PeerConfig, local_as: u32) -> PeerSocketPolicy {
     let ttl: u8 = if c.ttl_security > 0u8 {
         255u8
-    } else if c.remote_as == local_as {
+    } else if c.remote_as == local_as && !c.is_unnumbered() {
         0u8
     } else if c.multihop_ttl > 0u8 {
         c.multihop_ttl
@@ -153,6 +181,9 @@ pub fn ttl_settings_error(multihop_ttl: u8, ttl_security: u8) -> Option<str> {
         .None
     }
 }
+
+/// The system's usual TTL.
+const DEFAULT_TTL: u8 = 64u8
 
 const IPPROTO_IP: i32 = 0
 const IPPROTO_IPV6: i32 = 41
@@ -201,10 +232,26 @@ fn apply_socket_policy(fd: std.os.Fd, addr: std.sys.SocketAddr, pol: PeerSocketP
     }
 }
 
+/// Whether the handshake of an accepted connection arrived with at least `min_ttl`. The kernel only
+/// checks the segments that arrive after `apply_socket_policy`. Without this, a distant sender could put
+/// a complete session into its first segment and have it accepted (RFC 5082 §3).
+fn handshake_ttl_ok(fd: std.os.Fd, v6: bool, min_ttl: u8) -> bool needs { std.os.Libc, SockOptBytes } {
+    // Linux keeps the TTL of the handshake and returns it as a control message: IP_RECVTTL and
+    // IP_PKTOPTIONS, or IPV6_RECVHOPLIMIT and IPV6_2292PKTOPTIONS.
+    let (level, ask, read): (i32, i32, i32) = if v6 { (IPPROTO_IPV6, 51, 6) } else { (IPPROTO_IP, 12, 9) }
+    if (try set_int_opt(fd, level, ask, 1u8)) is .Err(_) { return false }
+    let got: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let len: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    let res: Result<i32, std.os.Errno> = try std.os.Libc.getsockopt(fd.borrow().raw_fd(), level, read, mut got, mut len)
+    let _ = try set_int_opt(fd, level, ask, 0u8)
+    // struct cmsghdr (length 8 bytes, level 4, type 4), then the TTL as an int.
+    res is .Ok(_) && len.len >= 20u32 && got.load_u32_le(16u64) >= min_ttl.to_u32()
+}
+
 /// Send handshake replies with TTL 255 while a neighbor uses TTL security, which may check them too
 /// (RFC 5082 §3), and with the usual default of 64 otherwise.
 fn set_listener_ttl(listener: std.os.Fd, ttl_security: bool) needs { std.os.Libc, SockOptBytes } {
-    let ttl: u8 = if ttl_security { 255u8 } else { 64u8 }
+    let ttl: u8 = if ttl_security { 255u8 } else { DEFAULT_TTL }
     let _ = try set_send_ttl(listener, false, ttl)
     if is_v6_socket(listener.borrow().raw_fd()) {
         let _ = try set_send_ttl(listener, true, ttl)
@@ -247,16 +294,16 @@ fn sync_listener_md5(
     listener: std.os.Fd,
     want: Vec<Md5Key>,
     mut applied: Vec<Md5Key>,
-) -> Vec<(std.sys.SocketAddr, i32)> needs { std.os.Libc, SockOptBytes } {
-    let failed: Vec<(std.sys.SocketAddr, i32)> = []
+) -> Vec<(Md5Key, i32)> needs { std.os.Libc, SockOptBytes } {
+    let failed: Vec<(Md5Key, i32)> = []
     let next: Vec<Md5Key> = []
     for old in applied {
         let keep: bool = false
         for w in want {
-            if w.addr == old.addr { keep = true }
+            if w.addr == old.addr && w.prefix_len == old.prefix_len { keep = true }
         }
         if !keep {
-            let _ = try set_tcp_md5(listener, old.addr, PeerSecret {})
+            let _ = try set_listener_key(listener, old, PeerSecret {})
         }
     }
     for w in want {
@@ -268,9 +315,9 @@ fn sync_listener_md5(
             next.push(w.clone())
             continue
         }
-        match (try set_tcp_md5(listener, w.addr, w.secret)) {
+        match (try set_listener_key(listener, w, w.secret)) {
             .Ok(_) => next.push(w.clone()),
-            .Err(std.os.Errno { code }) => failed.push((w.addr, code)),
+            .Err(std.os.Errno { code }) => failed.push((w.clone(), code)),
         }
     }
     applied = next

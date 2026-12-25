@@ -1,0 +1,86 @@
+/// Long-Lived Graceful Restart in the route tables (RFC 9494 §4.2, §4.3): stale routes that outlive
+/// the restart time get the LLGR_STALE community and lose against every other route.
+namespace bloodybgp
+
+/// Add LLGR_STALE unless it is there already.
+fn attach_llgr_stale(mut communities: Vec<u32>) {
+    if !contains_u32(communities, COMMUNITY_LLGR_STALE) {
+        communities.push(COMMUNITY_LLGR_STALE)
+    }
+}
+
+/// Move the stale routes of `peer_ip` to the long-lived phase, and remove those with NO_LLGR. Routes
+/// that shared their attributes still do so afterwards.
+fn UniTable.begin_long_lived<P: UniKey + Eq + Hash, A: UniKey + Eq>(mut t: UniTable<P, A>, peer_ip: u32) -> RouteChanges<P> {
+    let out: RouteChanges<P> = RouteChanges { changed: [], withdrawn: [] }
+    let refused: Vec<(P, u32)> = []
+    let made: Map<u32, u32> = Map.new()
+    let at: u32 = match t.peers.lookup(peer_ip) {
+        .Some(p) => p.first,
+        .None => NO_ROUTE,
+    }
+    while at != NO_ROUTE {
+        let r: UniRoute = t.routes[at.to_u64()]
+        let ai: u64 = r.attrs.to_u64()
+        let here: u32 = at
+        at = r.peer_next
+        if !r.stale { continue }
+        let prefix: P = t.prefix_at(r.dest.to_u64())
+        if contains_u32(t.attrs[ai].communities, COMMUNITY_NO_LLGR) {
+            refused.push((prefix, r.path_id))
+            continue
+        }
+        if r.least_preferred && contains_u32(t.attrs[ai].communities, COMMUNITY_LLGR_STALE) { continue }
+        let id: u32 = match made.lookup(r.attrs) {
+            .Some(known) => known,
+            .None => {
+                let a: UniAttrs<A> = t.attrs[ai].copy_of()
+                attach_llgr_stale(mut a.communities)
+                let fresh: u32 = t.hold(move a)
+                made.insert(r.attrs, fresh)
+                fresh
+            },
+        }
+        t.attrs[id.to_u64()].refs = t.attrs[id.to_u64()].refs + 1u32
+        let old: u32 = r.attrs
+        r.attrs = id
+        r.least_preferred = true
+        if t.replace(r.dest.to_u64(), here, r, false) { out.changed.push(prefix) } else if t.every { out.others.push(prefix) }
+        t.release(old)
+    }
+    made.for_each { _old, id => t.release(id) }
+    for gone in refused { let _ = t.withdraw(gone.0, peer_ip, gone.1, mut out) }
+    out
+}
+
+fn UniAttrs.copy_of<A: UniKey + Eq>(a: UniAttrs<A>) -> UniAttrs<A> {
+    UniAttrs {
+        origin: a.origin, is_ibgp: a.is_ibgp, as_path: a.as_path.clone(),
+        next_hop: UniKey.own(a.next_hop), med: a.med, local_pref: a.local_pref, peer_bgp_id: a.peer_bgp_id,
+        communities: a.communities.clone(), rare: a.rare.clone(),
+    }
+}
+
+/// Whether a route received from `peer_ip` is least preferred: it is marked LLGR_STALE, and we told the
+/// peer that we support this (RFC 9494 §4.3).
+fn RibTable.received_llgr_stale(t: RibTable, peer_ip: u32, communities: Vec<u32>) -> bool {
+    !t.llgr_peers.is_empty() && t.llgr_peers.contains(peer_ip) && contains_u32(communities, COMMUNITY_LLGR_STALE)
+}
+
+/// [[UniTable.begin_long_lived]] for the families of `mask`. Returns the table keys whose best route
+/// changed.
+fn FamilyRib.begin_long_lived(mut t: FamilyRib, peer_ip: u32, mask: u16) -> Vec<Vec<u8>> {
+    let changed: Vec<Vec<u8>> = []
+    for k in t.peer_keys(peer_ip, mask, true) {
+        let .Some(p) = t.path_of_peer(k, peer_ip) else { continue }
+        let best: bool = if contains_u32(p.communities, COMMUNITY_NO_LLGR) {
+            t.withdraw_key(k, peer_ip)
+        } else {
+            p.least_preferred = true
+            attach_llgr_stale(mut p.communities)
+            t.insert_path(p)
+        }
+        if best { changed.push(k.clone()) }
+    }
+    changed
+}

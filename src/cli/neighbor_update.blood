@@ -2,15 +2,18 @@
 namespace bloodybgp
 
 fn print_neighbor_update_usage() needs { std.sys.Stdio } {
-    out_line("  neighbor update <ip> [as <asn>] [--port P] [--hold H] [--active|--passive]")
-    out_line("               [--[no-]rr-client] [--[no-]gr] [--gr-time T] [--[no-]add-path-send]")
-    out_line("               [--[no-]add-path-recv] [--max-prefix N] [--desc TEXT]")
-    out_line("               [--families F1,F2|--no-families] [--[no-]flowspec-validation]")
-    out_line("               [--[no-]prefix-sid] [--next-hop unchanged|self]")
-    out_line("               [--password-file PATH|--no-password] [--multihop TTL|--no-multihop]")
-    out_line("               [--ttl-security MIN|--no-ttl-security]")
-    out_line("               [--import p1,p2|--no-import] [--export p1,p2|--no-export]")
-    out_line("               [--default-import accept|reject] [--default-export accept|reject]")
+    out_line("  neighbor update <ip> [as <asn>] [options]")
+    out_line("    Options of add and update; '--no-' in front of a switch turns it off:")
+    out_line("      --port P  --hold H  --active|--passive  --desc TEXT  --rr-client  --route-server-client")
+    out_line("      --peer-group NAME|--no-peer-group")
+    out_line("      --families F1,F2|--no-families  --flowspec-validation  --prefix-sid")
+    out_line("      --next-hop unchanged|self  --extended-next-hop  --add-path-send  --add-path-recv")
+    out_line("      --gr  --gr-time T  --gr-notification  --llgr  --llgr-time T")
+    out_line("      --bfd  --bfd-tx MS  --bfd-rx MS  --bfd-multiplier N  --bfd-multihop")
+    out_line("      --password-file PATH|--no-password  --multihop TTL|--no-multihop")
+    out_line("      --ttl-security MIN|--no-ttl-security  --max-prefix N")
+    out_line("      --import p1,p2|--no-import  --export p1,p2|--no-export")
+    out_line("      --default-import accept|reject  --default-export accept|reject")
 }
 
 /// Options that take no value. Returns `false` for any other word.
@@ -34,6 +37,19 @@ fn neighbor_update_flag(a: str, mut r: UpdatePeerRequest) -> bool {
         "--no-password" => r.auth_password = .Some(""),
         "--no-multihop" => r.multihop_ttl = .Some(0u8),
         "--no-ttl-security" => r.ttl_security = .Some(0u8),
+        "--no-peer-group" => r.peer_group = .Some(""),
+        "--route-server-client" => r.route_server_client = .Some(true),
+        "--no-route-server-client" => r.route_server_client = .Some(false),
+        "--gr-notification" => r.gr_notification = .Some(true),
+        "--no-gr-notification" => r.gr_notification = .Some(false),
+        "--llgr" => r.llgr_enabled = .Some(true),
+        "--no-llgr" => r.llgr_enabled = .Some(false),
+        "--extended-next-hop" => r.extended_next_hop = .Some(true),
+        "--no-extended-next-hop" => r.extended_next_hop = .Some(false),
+        "--bfd" => r.bfd = .Some(true),
+        "--no-bfd" => r.bfd = .Some(false),
+        "--bfd-multihop" => r.bfd_multihop = .Some(true),
+        "--no-bfd-multihop" => r.bfd_multihop = .Some(false),
         "--no-import" => r.import_policies = .Some([]),
         "--no-export" => r.export_policies = .Some([]),
         _ => return false,
@@ -59,6 +75,10 @@ fn neighbor_update_value(a: str, v: str, mut r: UpdatePeerRequest) -> Option<str
         "--max-prefix" => (0u64, 4_294_967_295u64),
         "--multihop" => (1u64, 255u64),
         "--ttl-security" => (1u64, 255u64),
+        "--llgr-time" => (1u64, LLGR_STALE_TIME_MAX.to_u64()),
+        "--bfd-tx" => (1u64, BFD_INTERVAL_MAX_MS.to_u64()),
+        "--bfd-rx" => (1u64, BFD_INTERVAL_MAX_MS.to_u64()),
+        "--bfd-multiplier" => (1u64, 255u64),
         _ => (0u64, 0u64),
     }
     if max > 0u64 {
@@ -73,6 +93,10 @@ fn neighbor_update_value(a: str, v: str, mut r: UpdatePeerRequest) -> Option<str
             "--max-prefix" => r.max_prefixes = .Some(n),
             "--multihop" => r.multihop_ttl = .Some(n.to_u8()),
             "--ttl-security" => r.ttl_security = .Some(n.to_u8()),
+            "--llgr-time" => r.llgr_stale_time = .Some(n.to_u32()),
+            "--bfd-tx" => r.bfd_min_tx_ms = .Some(n.to_u32()),
+            "--bfd-rx" => r.bfd_min_rx_ms = .Some(n.to_u32()),
+            "--bfd-multiplier" => r.bfd_multiplier = .Some(n.to_u8()),
             _ => r.remote_as = .Some(n.to_u32()),
         }
         return .None
@@ -83,31 +107,29 @@ fn neighbor_update_value(a: str, v: str, mut r: UpdatePeerRequest) -> Option<str
         return .None
     }
     match a {
+        "--peer-group" => r.peer_group = .Some(v.clone()),
         "--desc" => r.description = .Some(v.clone()),
         "--families" => r.families = .Some(split_csv(v)),
+        "--llgr-families" => r.llgr_families = .Some(split_csv(v)),
         "--next-hop" => r.next_hop = .Some(v.clone()),
         "--import" => r.import_policies = .Some(split_csv(v)),
         "--export" => r.export_policies = .Some(split_csv(v)),
-        _ => return .Some("unknown neighbor update argument: $a"),
+        _ => return .Some("unknown neighbor argument: $a"),
     }
     .None
 }
 
-fn handle_neighbor_update(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } {
-    if args.len() < 2u64 {
-        err_line("usage: bldctl neighbor update <ip> [options]")
-        return 2u8
-    }
-    let peer_ip: str = args[0u64].clone()
+/// The options of `neighbor add` and `neighbor update`, or `None` after printing what is wrong.
+fn parse_neighbor_options(args: Vec<str>) -> Option<UpdatePeerRequest> needs { std.sys.Stdio, std.sys.Fs } {
     let r: UpdatePeerRequest = UpdatePeerRequest {}
-    let i: u64 = 1u64
+    let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
         i += 1u64
         if neighbor_update_flag(a, mut r) { continue }
         if i == args.len() {
             err_line("unknown argument, or its value is missing: $a")
-            return 2u8
+            return .None
         }
         let v: str = args[i].clone()
         i += 1u64
@@ -117,14 +139,24 @@ fn handle_neighbor_update(base: str, args: Vec<str>, json_mode: bool) -> u8 need
             let password: str = (read ?? "").trim_end().clone()
             if password.is_empty() {
                 err_line("cannot read password file, or it is empty: $v")
-                return 2u8
+                return .None
             }
             r.auth_password = .Some(password)
         } else if neighbor_update_value(a, v, mut r) is .Some(why) {
             err_line(why)
-            return 2u8
+            return .None
         }
     }
+    .Some(r)
+}
+
+fn handle_neighbor_update(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2u64 {
+        err_line("usage: bldctl neighbor update <ip> [options]")
+        return 2u8
+    }
+    let peer_ip: str = args[0u64].clone()
+    let .Some(r) = parse_neighbor_options(args[1u64..].to_vec()) else { return 2u8 }
     let req: http.ClientRequest = http.ClientRequest.patch("$base/peers/${url_encode_query(peer_ip)}").with_json<UpdatePeerRequest>(r)
     let (status, body): (u16, str) = match exec_req(req) {
         .Ok(v) => v,

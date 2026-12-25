@@ -1,0 +1,228 @@
+/// Core benchmark set: codec, table and policy. `bench/rust` and `bench/go` have the same workloads for
+/// RustyBGP and GoBGP; `bench/run.py` runs all of them.
+namespace bench_core
+
+fn report(name: str, ops: u64, mut v: Vec<u64>) needs { std.sys.Stdio } {
+    v.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let mid: u64 = v[v.len() / 2u64] * 10u64 / ops
+    let low: u64 = v[0u64] * 10u64 / ops
+    std.sys.Stdio.eprintln("$name|${mid / 10u64}.${mid % 10u64}|${low / 10u64}.${low % 10u64}")
+}
+
+fn unhex(s: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        let v: u8 = 0u8
+        for k in 0u64..2u64 {
+            let c: u8 = s.byte(i + k)
+            v = v * 16u8 + (if c >= 97u8 { c - 87u8 } else { c - 48u8 })
+        }
+        out.push_byte(v)
+        i += 2u64
+    }
+    out
+}
+
+fn asns() -> Vec<bloodybgp.AsPathSegment> {
+    [bloodybgp.AsPathSegment { is_set: false, asns: [65002u32, 4200000099u32, 65100u32] }]
+}
+
+fn pfx4(i: u64) -> bloodybgp.Prefix {
+    bloodybgp.Prefix { addr: 0x0A000000u32 + (i.to_u32() << 8u32), len: 24u8 }
+}
+
+fn pfx6(i: u64) -> bloodybgp.Ipv6Prefix {
+    bloodybgp.Ipv6Prefix { addr: bloodybgp.Ipv6Addr { hi: 0x20010DB800000000u64 + (i << 16u64), lo: 0u64 }, len: 48u8 }
+}
+
+fn wire(name: str, hex: str) needs { std.sys.Stdio } {
+    let frame: std.bytes.Bytes = unhex(hex)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msg: bloodybgp.BgpMessage = match (try bloodybgp.decode_message(frame.view_of(), true)) {
+        .Ok((m, _)) => m,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("DECODE FAILED")
+            return
+        },
+    }
+    bloodybgp.encode_message(msg, true, mut out)
+    std.sys.Stdio.eprintln("$name encoded ${out.len()} bytes, identical=${out.view_of() == frame.view_of()}")
+    let n: u64 = 500_000u64
+    let d: Vec<u64> = []
+    let e: Vec<u64> = []
+    for k in 0u64..4u64 {
+        let bad: u64 = 0u64
+        let t0: u64 = std.perf.now_ns()
+        for _ in 0u64..n {
+            match (try bloodybgp.decode_message(frame.view_of(), true)) {
+                .Ok((m, _)) => { let _ = (m is .Update(_)).black_box() },
+                .Err(_) => bad += 1u64,
+            }
+        }
+        let t1: u64 = std.perf.now_ns()
+        for _ in 0u64..n {
+            out.clear()
+            bloodybgp.encode_message(msg, true, mut out)
+            let _ = out.len().black_box()
+        }
+        let t2: u64 = std.perf.now_ns()
+        if bad > 0u64 { std.sys.Stdio.eprintln("DECODE ERRORS") }
+        if k > 0u64 {
+            d.push(t1 - t0)
+            e.push(t2 - t1)
+        }
+    }
+    report("$name decode", n, mut d)
+    report("$name encode", n, mut e)
+}
+
+fn rib4(name: str, chain: Option<bloodybgp.CompiledPolicyChain>) needs { std.sys.Stdio } {
+    let src: Vec<bloodybgp.Path> = []
+    for p in 2u32..=3u32 {
+        for i in 0u64..10_000u64 {
+            src.push(bloodybgp.Path {
+                prefix: pfx4(i), peer_ip: 0x0A000000u32 + p, peer_bgp_id: 0x0A000000u32 + p, is_ibgp: false, origin: .Igp,
+                as_path: asns(), next_hop: 0x0A000002u32, med: .Some(50u32), local_pref: 100u32,
+                communities: [0xFDEA0064u32, 0xFDEA00C8u32], received_at_ms: 0u64,
+            })
+        }
+    }
+    let ins: Vec<u64> = []
+    let wd: Vec<u64> = []
+    let dn: u64 = 0u64
+    let pn: u64 = 0u64
+    for k in 0u64..16u64 {
+        let work: Vec<bloodybgp.Path> = src.clone()
+        let t: bloodybgp.RibTable = bloodybgp.RibTable.new()
+        let t0: u64 = std.perf.now_ns()
+        for p in move work {
+            if chain is .Some(c) {
+                let peer: u32 = p.peer_ip
+                let (disp, _): (bloodybgp.PolicyDisposition, Option<u32>) = c.eval_v4(mut p, peer)
+                if disp is .Reject { continue }
+            }
+            let _ = t.insert_path(move p)
+        }
+        let t1: u64 = std.perf.now_ns()
+        dn = t.prefix_count()
+        pn = t.path_count()
+        let t2: u64 = std.perf.now_ns()
+        let _ = t.withdraw_peer(0x0A000002u32)
+        let _ = t.withdraw_peer(0x0A000003u32)
+        let t3: u64 = std.perf.now_ns()
+        if t.path_count() != 0u64 { std.sys.Stdio.eprintln("NOT EMPTY") }
+        if k > 0u64 {
+            ins.push(t1 - t0)
+            wd.push(t3 - t2)
+        }
+    }
+    std.sys.Stdio.eprintln("$name destinations=$dn paths=$pn")
+    report("$name insert", 20_000u64, mut ins)
+    if chain is .None { report("$name withdraw", 20_000u64, mut wd) }
+}
+
+fn rib6() needs { std.sys.Stdio } {
+    let src: Vec<bloodybgp.Ipv6Path> = []
+    for p in 2u32..=3u32 {
+        for i in 0u64..10_000u64 {
+            src.push(bloodybgp.Ipv6Path {
+                prefix: pfx6(i), peer_ip: 0x0A000000u32 + p, peer_bgp_id: 0x0A000000u32 + p, is_ibgp: false, origin: .Igp,
+                as_path: asns(), next_hop: pfx6(0u64).addr, med: .Some(50u32), local_pref: 100u32,
+                communities: [0xFDEA0064u32, 0xFDEA00C8u32], received_at_ms: 0u64,
+            })
+        }
+    }
+    let ins: Vec<u64> = []
+    let wd: Vec<u64> = []
+    let gone: u64 = 0u64
+    let dn: u64 = 0u64
+    let pn: u64 = 0u64
+    for k in 0u64..16u64 {
+        let work: Vec<bloodybgp.Ipv6Path> = src.clone()
+        let t: bloodybgp.RibTable = bloodybgp.RibTable.new()
+        let t0: u64 = std.perf.now_ns()
+        for p in move work { let _ = t.insert_v6_path(move p) }
+        let t1: u64 = std.perf.now_ns()
+        dn = t.v6_prefix_count()
+        pn = t.v6_path_count()
+        let t1b: u64 = std.perf.now_ns()
+        gone = t.withdraw_v6_peer(0x0A000002u32).len() + t.withdraw_v6_peer(0x0A000003u32).len()
+        let t2: u64 = std.perf.now_ns()
+        if k > 0u64 {
+            ins.push(t1 - t0)
+            wd.push(t2 - t1b)
+        }
+    }
+    std.sys.Stdio.eprintln("ipv6 rib destinations=$dn paths=$pn (withdraw changes=$gone)")
+    report("ipv6 rib insert", 20_000u64, mut ins)
+    report("ipv6 rib withdraw", 20_000u64, mut wd)
+}
+
+fn e2e() needs { std.sys.Stdio } {
+    let frames: Vec<std.bytes.Bytes> = []
+    for i in 0u64..10_000u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        bloodybgp.encode_message(.Update(bloodybgp.UpdateMessage {
+            withdrawn: [],
+            attrs: [.Origin(.Igp), .AsPath(asns()), .NextHop(0x0A000002u32), .Med(50u32), .LocalPref(200u32), .Communities([0xFDEA0064u32, 0xFDEA00C8u32])],
+            nlri: [pfx4(i)],
+        }), true, mut b)
+        frames.push(move b)
+    }
+    let v: Vec<u64> = []
+    let pn: u64 = 0u64
+    let bad: u64 = 0u64
+    for k in 0u64..16u64 {
+        let t: bloodybgp.RibTable = bloodybgp.RibTable.new()
+        let t0: u64 = std.perf.now_ns()
+        for p in 0x0A000002u32..=0x0A000003u32 {
+            for f in frames {
+                match (try bloodybgp.decode_message(f.view_of(), true)) {
+                    .Ok((.Update(u), _)) => { let _ = t.apply_update(65001u32, p, p, false, 1u64, u) },
+                    _ => bad += 1u64,
+                }
+            }
+        }
+        if k > 0u64 { v.push(std.perf.now_ns() - t0) }
+        pn = t.path_count()
+    }
+    std.sys.Stdio.eprintln("wire paths=$pn bad=$bad frame=${frames[0u64].len()}B")
+    report("ipv4 wire to table", 20_000u64, mut v)
+}
+
+fn chain() -> bloodybgp.CompiledPolicyChain {
+    bloodybgp.CompiledPolicyChain {
+        default_action: .Accept,
+        statements: [
+            bloodybgp.CompiledStatement {
+                conditions: [.PrefixSet { v4: [bloodybgp.PrefixRule { prefix: bloodybgp.Prefix { addr: 0x0A000000u32, len: 12u8 }, min_len: 24u8, max_len: 24u8 }], v6: [], option: .Any }],
+                actions: bloodybgp.PolicyActions {},
+                disposition: .Reject,
+            },
+            bloodybgp.CompiledStatement {
+                conditions: [
+                    .PrefixSet { v4: [bloodybgp.PrefixRule { prefix: bloodybgp.Prefix { addr: 0x0A000000u32, len: 8u8 }, min_len: 24u8, max_len: 24u8 }], v6: [], option: .Any },
+                    .Community { values: [0xFDEA0064u32], option: .Any },
+                ],
+                actions: bloodybgp.PolicyActions {
+                    local_pref: .Some(250u32),
+                    community_actions: [bloodybgp.CommunityAction { kind: .Add, communities: [0xFDE903E7u32] }],
+                },
+                disposition: .Accept,
+            },
+        ],
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        wire("ipv4", "ffffffffffffffffffffffffffffffff005b02000000354001010040020e02030000fdeafa56ea630000fe4c4003040a00000280040400000032400504000000c8c00808fdea0064fdea00c8180a0100180a0101180a0102100a02")
+        wire("ipv6", "ffffffffffffffffffffffffffffffff0083020000006c4001010040020e02030000fdeafa56ea630000fe4c80040400000032400504000000c8c00808fdea0064fdea00c8800e3b0002011020010db8000000000000000000000001002020010db83020010db800014020010db8000100028020010db8000000000000000000000005")
+        rib4("ipv4 rib", .None)
+        rib6()
+        rib4("ipv4 policy", .Some(chain()))
+        e2e()
+        0u8
+    }
+}

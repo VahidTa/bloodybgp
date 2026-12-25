@@ -1,0 +1,82 @@
+/// Compiled import and export policies of the neighbors, kept until something they are made of changes.
+/// To compile one copies whole prefix sets, which is far too slow for every UPDATE.
+namespace bloodybgp
+
+/// A compiled chain and what it was made of. A neighbor has two: import, then export.
+pub struct PolicyCache {
+    revision: u64 = 0u64,
+    assignment: PolicyAssignment = PolicyAssignment {},
+    chain: Option<CompiledPolicyChain> = .None,
+}
+
+/// The policies in force for a neighbor in one direction, or `None` if all routes pass unchanged. A
+/// neighbor without settings of its own uses the global ones. A route server client does not: only its
+/// own policy decides about its routes, as in GoBGP.
+fn DaemonState.assigned_policy(d: DaemonState, idx: u64, export: bool) -> Option<PolicyAssignment> {
+    if if export { d.export_blocked_by_rfc8212(idx) } else { d.import_blocked_by_rfc8212(idx) } {
+        return .Some(PolicyAssignment { default_action: .Reject })
+    }
+    let names: Vec<str> = if export { d.peers[idx].config.export_policies } else { d.peers[idx].config.import_policies }
+    let accept: bool = if export { d.peers[idx].config.default_export_accept } else { d.peers[idx].config.default_import_accept }
+    if !names.is_empty() || !accept {
+        return .Some(PolicyAssignment { default_action: if accept { .Accept } else { .Reject }, policy_names: names.clone() })
+    }
+    let global: PolicyAssignment = if export { d.global_export } else { d.global_import }
+    if d.peers[idx].config.route_server_client || (global.policy_names.is_empty() && global.default_action is .Accept) {
+        return .None
+    }
+    .Some(global.clone())
+}
+
+/// A policy or prefix set that no longer exists rejects everything (fail closed), rather than let the
+/// session run unfiltered.
+fn DaemonState.compile_or_reject(d: DaemonState, a: PolicyAssignment) -> CompiledPolicyChain {
+    match (try d.policy.compile(a)) {
+        .Ok(c) => move c,
+        .Err(_) => CompiledPolicyChain { default_action: .Reject, statements: [] },
+    }
+}
+
+fn DaemonState.compile_peer_import(d: DaemonState, idx: u64) -> Option<CompiledPolicyChain> {
+    match d.assigned_policy(idx, false) {
+        .Some(a) => .Some(d.compile_or_reject(a)),
+        .None => .None,
+    }
+}
+
+fn DaemonState.compile_peer_export(d: DaemonState, idx: u64) -> Option<CompiledPolicyChain> {
+    match d.assigned_policy(idx, true) {
+        .Some(a) => .Some(d.compile_or_reject(a)),
+        .None => .None,
+    }
+}
+
+/// Borrow the compiled policy of a neighbor. Give it back with [[DaemonState.return_policy]]; without
+/// that the next caller compiles again.
+fn DaemonState.lend_policy(mut d: DaemonState, idx: u64, export: bool) -> Option<CompiledPolicyChain> {
+    let .Some(want) = d.assigned_policy(idx, export) else { return .None }
+    let slot: u64 = if export { 1u64 } else { 0u64 }
+    let c: PolicyCache = std.mem.replace<PolicyCache>(mut d.peers[idx].policy_cache[slot], PolicyCache {})
+    let PolicyCache { revision, assignment, chain } = move c
+    let fresh: bool = revision == d.policy.revision && assignment == want
+    let out: CompiledPolicyChain = match move chain {
+        .Some(ready) if fresh => move ready,
+        _ => {
+            d.policy_compilations += 1u64
+            d.compile_or_reject(want)
+        },
+    }
+    d.peers[idx].policy_cache[slot] = PolicyCache { revision: d.policy.revision, assignment: want.clone() }
+    .Some(move out)
+}
+
+fn DaemonState.return_policy(mut d: DaemonState, idx: u64, export: bool, move chain: Option<CompiledPolicyChain>) {
+    if chain is .Some(_) { d.peers[idx].policy_cache[if export { 1u64 } else { 0u64 }].chain = move chain }
+}
+
+/// Replace all policies and prefix sets. The new revision differs from every earlier one, so no cached
+/// chain survives.
+pub fn DaemonState.set_policy_engine(mut d: DaemonState, move e: PolicyEngine) {
+    e.revision = std.num.max(d.policy.revision, e.revision) + 1u64
+    d.policy = move e
+}

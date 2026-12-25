@@ -290,7 +290,7 @@ test "gRPC routing: all 59 RPCs have a path; unsupported ones answer UNIMPLEMENT
                 assert r.code != "12"
             }
         }
-        assert unsupported == 17u64
+        assert unsupported == 10u64
 
         let id: u32 = tg_start(mut c, "/apipb.GobgpApi/GetBgp", .None)?
         tg_send(mut c, id, [], true)?

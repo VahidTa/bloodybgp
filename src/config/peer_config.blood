@@ -1,0 +1,164 @@
+/// Conversion between a neighbor in a request or configuration file and the daemon's [[PeerConfig]].
+namespace bloodybgp
+
+/// A checked [[PeerConfig]] from a neighbor of the HTTP API or the configuration file, or an error
+/// code and message. Policy names are not looked up here.
+pub fn peer_config_from_request(r: AddPeerRequest) -> Result<PeerConfig, (str, str)> {
+    let (peer_ip, peer_ip_v6): (u32, Option<Ipv6Addr>) = if !r.interface.is_empty() {
+        if !r.peer_ip.is_empty() { return .Err(("invalid_interface", "a neighbor has either peer_ip or interface")) }
+        (unnumbered_peer_key(r.interface), .None)
+    } else if r.peer_ip.contains(":") {
+        match (try parse_ipv6(r.peer_ip)) {
+            .Ok(v6) => (v6_peer_key(v6), .Some(v6)),
+            .Err(_) => return .Err(("invalid_ip", "invalid IPv6 peer_ip")),
+        }
+    } else {
+        match (try parse_ipv4(r.peer_ip)) {
+            .Ok(v4) => (v4, .None),
+            .Err(_) => return .Err(("invalid_ip", "invalid IPv4 peer_ip")),
+        }
+    }
+    let families: u16 = match (try parse_families(r.families)) {
+        .Ok(m) => m,
+        .Err(_) => return .Err(("invalid_family", "unknown address family in families")),
+    }
+    let llgr_families: u16 = match (try parse_gr_families(r.llgr_families)) {
+        .Ok(m) => m,
+        .Err(_) => return .Err(("invalid_family", "unknown address family in llgr_families")),
+    }
+    let next_hop: NextHopMode = match (try parse_next_hop_mode(r.next_hop)) {
+        .Ok(m) => m,
+        .Err(_) => return .Err(("invalid_next_hop", "next_hop must be unchanged or self")),
+    }
+    let c: PeerConfig = PeerConfig {
+        peer_ip,
+        peer_port: r.peer_port,
+        remote_as: r.remote_as,
+        hold_time: r.hold_time,
+        passive: r.passive,
+        description: r.description.clone(),
+        rr_client: r.rr_client,
+        import_policies: r.import_policies.clone(),
+        export_policies: r.export_policies.clone(),
+        default_import_accept: r.default_import_accept,
+        default_export_accept: r.default_export_accept,
+        gr_enabled: r.gr_enabled,
+        gr_restart_time: r.gr_restart_time,
+        add_path_send: r.add_path_send,
+        add_path_recv: r.add_path_recv,
+        add_path_max_paths: r.add_path_max_paths,
+        max_prefixes: r.max_prefixes,
+        admin_down: r.admin_down,
+        peer_ip_v6,
+        max_tx_bytes: r.max_tx_bytes,
+        families,
+        flowspec_validate: r.flowspec_validate,
+        prefix_sid: r.prefix_sid,
+        next_hop,
+        auth: PeerSecret.new(r.auth_password),
+        multihop_ttl: r.multihop_ttl,
+        ttl_security: r.ttl_security,
+        peer_group: r.peer_group.clone(),
+        interface: r.interface.clone(),
+        extended_next_hop: r.extended_next_hop,
+        route_server_client: r.route_server_client,
+        gr_notification: r.gr_notification,
+        llgr_enabled: r.llgr_enabled,
+        llgr_families,
+        llgr_stale_time: r.llgr_stale_time,
+        bfd: r.bfd,
+        bfd_min_tx_ms: r.bfd_min_tx_ms,
+        bfd_min_rx_ms: r.bfd_min_rx_ms,
+        bfd_multiplier: r.bfd_multiplier,
+        bfd_multihop: r.bfd_multihop,
+    }
+    match peer_settings_error(c, r.auth_password) {
+        .Some(why) => .Err(why.clone()),
+        .None => .Ok(c),
+    }
+}
+
+/// The neighbor as an exported configuration shows it. The password is left out.
+pub fn peer_config_to_request(c: PeerConfig) -> AddPeerRequest {
+    AddPeerRequest {
+        peer_ip: if c.is_unnumbered() { "" } else { c.addr_str() },
+        remote_as: c.remote_as,
+        peer_port: c.peer_port,
+        hold_time: c.hold_time,
+        passive: c.passive,
+        rr_client: c.rr_client,
+        description: c.description.clone(),
+        import_policies: c.import_policies.clone(),
+        export_policies: c.export_policies.clone(),
+        default_import_accept: c.default_import_accept,
+        default_export_accept: c.default_export_accept,
+        gr_enabled: c.gr_enabled,
+        gr_restart_time: c.gr_restart_time,
+        add_path_send: c.add_path_send,
+        add_path_recv: c.add_path_recv,
+        add_path_max_paths: c.add_path_max_paths,
+        max_prefixes: c.max_prefixes,
+        admin_down: c.admin_down,
+        max_tx_bytes: c.max_tx_bytes,
+        families: family_mask_names(c.families),
+        flowspec_validate: c.flowspec_validate,
+        prefix_sid: c.prefix_sid,
+        next_hop: c.next_hop.to_name(),
+        auth_password_set: c.auth.is_set(),
+        multihop_ttl: c.multihop_ttl,
+        ttl_security: c.ttl_security,
+        peer_group: c.peer_group.clone(),
+        interface: c.interface.clone(),
+        extended_next_hop: c.extended_next_hop,
+        route_server_client: c.route_server_client,
+        gr_notification: c.gr_notification,
+        llgr_enabled: c.llgr_enabled,
+        llgr_families: gr_mask_names(c.llgr_families),
+        llgr_stale_time: c.llgr_stale_time,
+        bfd: c.bfd,
+        bfd_min_tx_ms: c.bfd_min_tx_ms,
+        bfd_min_rx_ms: c.bfd_min_rx_ms,
+        bfd_multiplier: c.bfd_multiplier,
+        bfd_multihop: c.bfd_multihop,
+    }
+}
+
+/// Put the settings that `u` names into `r`.
+pub fn overlay_peer_request(u: UpdatePeerRequest, mut r: AddPeerRequest) {
+    r.remote_as = u.remote_as ?? r.remote_as
+    r.peer_port = u.peer_port ?? r.peer_port
+    r.hold_time = u.hold_time ?? r.hold_time
+    r.passive = u.passive ?? r.passive
+    r.rr_client = u.rr_client ?? r.rr_client
+    if u.description is .Some(v) { r.description = v.clone() }
+    if u.import_policies is .Some(v) { r.import_policies = v.clone() }
+    if u.export_policies is .Some(v) { r.export_policies = v.clone() }
+    r.default_import_accept = u.default_import_accept ?? r.default_import_accept
+    r.default_export_accept = u.default_export_accept ?? r.default_export_accept
+    r.gr_enabled = u.gr_enabled ?? r.gr_enabled
+    r.gr_restart_time = u.gr_restart_time ?? r.gr_restart_time
+    r.add_path_send = u.add_path_send ?? r.add_path_send
+    r.add_path_recv = u.add_path_recv ?? r.add_path_recv
+    r.add_path_max_paths = u.add_path_max_paths ?? r.add_path_max_paths
+    r.max_prefixes = u.max_prefixes ?? r.max_prefixes
+    r.max_tx_bytes = u.max_tx_bytes ?? r.max_tx_bytes
+    if u.families is .Some(v) { r.families = v.clone() }
+    r.flowspec_validate = u.flowspec_validate ?? r.flowspec_validate
+    r.prefix_sid = u.prefix_sid ?? r.prefix_sid
+    if u.next_hop is .Some(v) { r.next_hop = v.clone() }
+    if u.auth_password is .Some(v) { r.auth_password = v.clone() }
+    r.multihop_ttl = u.multihop_ttl ?? r.multihop_ttl
+    r.ttl_security = u.ttl_security ?? r.ttl_security
+    if u.peer_group is .Some(v) { r.peer_group = v.clone() }
+    r.extended_next_hop = u.extended_next_hop ?? r.extended_next_hop
+    r.route_server_client = u.route_server_client ?? r.route_server_client
+    r.gr_notification = u.gr_notification ?? r.gr_notification
+    r.llgr_enabled = u.llgr_enabled ?? r.llgr_enabled
+    if u.llgr_families is .Some(v) { r.llgr_families = v.clone() }
+    r.llgr_stale_time = u.llgr_stale_time ?? r.llgr_stale_time
+    r.bfd = u.bfd ?? r.bfd
+    r.bfd_min_tx_ms = u.bfd_min_tx_ms ?? r.bfd_min_tx_ms
+    r.bfd_min_rx_ms = u.bfd_min_rx_ms ?? r.bfd_min_rx_ms
+    r.bfd_multiplier = u.bfd_multiplier ?? r.bfd_multiplier
+    r.bfd_multihop = u.bfd_multihop ?? r.bfd_multihop
+}

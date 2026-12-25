@@ -309,8 +309,8 @@ fn vt_run(seed: u64, steps: u64, prefixes: u64, peers: u64) -> Option<(u64, u64)
                 if !model[i].is_local && k < 2u64 { model[i].nh_unusable = !ok[k] }
             }
             let (best, moved): (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops(
-                { a => if a.lo <= 2u64 { .Some(ok[a.lo - 1u64]) } else { .None } },
-                { a => a.lo == 3u64 },
+                { a => if a.next_hop.lo <= 2u64 { .Some(ok[a.next_hop.lo - 1u64]) } else { .None } },
+                { a => a.next_hop.lo == 3u64 },
             )
             for i in 0u64..prefixes {
                 let before: Option<Ipv6Path> = vt_model_best(was, vt_prefix(i))
@@ -422,19 +422,20 @@ test "IPv6 table: next hops are listed once, and a new state moves, removes, and
     own.next_hop = vt_next_hop(7u64)
     for p in [a, b, c, own] { let _ = t.insert_v6_path(p.clone()) }
 
-    let hops: Vec<Ipv6Addr> = t.v6.next_hops()
-    assert hops.len() == 2u64 && (hops == [vt_next_hop(0u64), vt_next_hop(1u64)] || hops == [vt_next_hop(1u64), vt_next_hop(0u64)])
+    let hops: Vec<IpKey> = t.v6.next_hops({ a => IpKey.v6(a.next_hop) })
+    let (h0, h1): (IpKey, IpKey) = (IpKey.v6(vt_next_hop(0u64)), IpKey.v6(vt_next_hop(1u64)))
+    assert hops.len() == 2u64 && (hops == [h0, h1] || hops == [h1, h0])
 
     // The first next hop is lost: prefix 0 has another route, prefix 1 has none.
     let first: Ipv6Addr = vt_next_hop(0u64)
-    let lost: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops({ h => if h == first { .Some(false) } else { .None } }, { _h => false })
+    let lost: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops({ a => if a.next_hop == first { .Some(false) } else { .None } }, { _h => false })
     assert lost == ([vt_prefix(0u64), vt_prefix(1u64)], [])
     assert t.best_v6_path(vt_prefix(0u64)) is .Some(x) && x.peer_ip == 2u32
     assert t.best_v6_path(vt_prefix(1u64)) is .None && t.stored_v6_paths(vt_prefix(1u64), .None).len() == 1u64
     assert t.loc_rib_v6().len() == 2u64 && t.loc_rib_v6_prefixes() == [vt_prefix(0u64), vt_prefix(2u64)]
 
     // The same answer again changes nothing; `touched` still finds routes in use, but no local ones.
-    let again: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops({ h => if h == first { .Some(false) } else { .None } }, { _h => true })
+    let again: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops({ a => if a.next_hop == first { .Some(false) } else { .None } }, { _h => true })
     assert again == ([], [vt_prefix(0u64)])
 
     let back: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops({ _h => .Some(true) }, { _h => false })
@@ -576,8 +577,8 @@ fn vt_run_both(seed: u64, steps: u64, prefixes: u64, peers: u64) -> Option<(u64,
             vt_same_changes(t.sweep_stale_peer_changes(p.peer_ip), t.sweep_v6_stale_peer_changes(p.peer_ip))
         } else {
             let ok: bool = r.below(2u64) == 0u64
-            let n4: (Vec<Prefix>, Vec<Prefix>) = t.v4.update_next_hops({ a => if a == 1u32 { .Some(ok) } else { .None } }, { a => a == 2u32 })
-            let n6: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops({ a => if a.lo == 1u64 { .Some(ok) } else { .None } }, { a => a.lo == 2u64 })
+            let n4: (Vec<Prefix>, Vec<Prefix>) = t.v4.update_next_hops({ a => if a.next_hop == 1u32 { .Some(ok) } else { .None } }, { a => a.next_hop == 2u32 })
+            let n6: (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops({ a => if a.next_hop.lo == 1u64 { .Some(ok) } else { .None } }, { a => a.next_hop.lo == 2u64 })
             n4.0 == vt_prefixes4(n6.0) && n4.1 == vt_prefixes4(n6.1)
         }
         if !same || t.path_count() != t.v6_path_count() || t.prefix_count() != t.v6_prefix_count() { return .Some((step, op)) }
@@ -605,8 +606,8 @@ test "the IPv4 and IPv6 exports of a route agree" {
         let p: Ipv6Path = vt_random_path(mut r, 4u64, 4u64)
         let (ibgp, client): (bool, bool) = (r.below(2u64) == 0u64, r.below(2u64) == 0u64)
         let to: u32 = 10u32 + r.below(5u64).to_u32()
-        let w4: Option<Path> = export_v4_path(65001u32, 9u32, to, ibgp, client, vt_path4(p), .None)
-        let w6: Option<Ipv6Path> = export_v6_path(65001u32, .Some(Ipv6Addr { hi: 0u64, lo: 9u64 }), to, ibgp, client, p.clone(), .None)
+        let w4: Option<Path> = export_v4_path(65001u32, OwnHops { v4: 9u32 }, to, ibgp, client, vt_path4(p), .None)
+        let w6: Option<Ipv6Path> = export_v6_path(65001u32, OwnHops { v6: .Some(Ipv6Addr { hi: 0u64, lo: 9u64 }) }, to, ibgp, client, p.clone(), .None)
         match (w4, w6) {
             (.Some(a), .Some(b)) => {
                 sent += 1u64
@@ -616,7 +617,7 @@ test "the IPv4 and IPv6 exports of a route agree" {
             _ => assert false,
         }
         let u4: Option<UpdateMessage> = build_update_for_peer_policy(65001u32, 9u32, 77u32, to, ibgp, client, vt_path4(p), .None)
-        let u6: Option<UpdateMessage> = build_v6_update_for_session(65001u32, .Some(Ipv6Addr { hi: 0u64, lo: 9u64 }), 77u32, to, ibgp, client, p, .None)
+        let u6: Option<UpdateMessage> = build_v6_update_for_session(65001u32, OwnHops { v6: .Some(Ipv6Addr { hi: 0u64, lo: 9u64 }) }, 77u32, to, ibgp, client, p, .None)
         if u4 is .Some(a) && u6 is .Some(b) {
             assert a.attrs.len() == b.attrs.len() && a.nlri == [vt_prefix4(p.prefix)]
             // The third attribute holds the next hop, and for IPv6 also the prefix.

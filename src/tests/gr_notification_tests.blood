@@ -1,0 +1,217 @@
+/// Graceful Restart after a NOTIFICATION, and Hard Reset (RFC 8538).
+namespace bloodybgp
+
+/// OPEN of AS 65002 with a 60 s restart time and both unicast families; `n` sets the "N" bit.
+fn ntf_open(ip: u32, n: bool) -> OpenMessage {
+    let o: OpenMessage = gr_open(ip, GR_UNICAST)
+    if n { o.set_gr_flag(GR_FLAG_NOTIFICATION) }
+    o
+}
+
+/// A daemon with an established peer that sent one route. `ours`, `theirs`: who sets the "N" bit.
+fn ntf_daemon(ours: bool, theirs: bool) -> (DaemonState, u32) fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(PeerConfig {
+        peer_ip: a, peer_port: 1790u16, remote_as: 65002u32, hold_time: 90u16, passive: true, description: "x",
+        gr_enabled: true, gr_restart_time: 60u16, gr_notification: ours,
+    })
+    gr_connect(mut d, a, ntf_open(a, theirs), 1_000u64)
+    ntf_route(mut d, a, "203.0.113.0/24", 1_010u64)?
+    (d, a)
+}
+
+fn ntf_route(mut d: DaemonState, ip: u32, prefix: str, now: u64) fails { std.Malformed } {
+    let _ = d.on_peer_message(ip, regr_upd(parse_prefix(prefix)?, [65002u32], ip), now)
+}
+
+fn ntf_receive(mut d: DaemonState, ip: u32, code: u8, subcode: u8, data: Vec<u8>, now: u64) {
+    let _ = d.on_peer_message(ip, .Notification(NotificationMessage { code, subcode, data: data.clone() }), now)
+}
+
+/// The NOTIFICATION among `msgs` as code, subcode and data.
+fn ntf_sent(msgs: Vec<BgpMessage>) -> (u8, u8, Vec<u8>) {
+    for m in msgs {
+        if m is .Notification(n) { return (n.code, n.subcode, n.data.clone()) }
+    }
+    (0u8, 0u8, [])
+}
+
+test "RFC 8538: our OPEN has the N bit only when it is configured" {
+    for n in [false, true] {
+        let (d, a): (DaemonState, u32) = ntf_daemon(n, true)?
+        d.on_peer_disconnected(a, 2_000u64)
+        assert gr_sent_flags(d.on_peer_connected(a, 2_001u64)).0 == (if n { 0x4u8 } else { 0u8 })
+        // A second connection gets the same OPEN.
+        gr_connect(mut d, a, ntf_open(a, true), 2_002u64)
+        let .CollisionCandidate { init_msgs, .. } = d.accept_incoming_addr(.V4(a), 2_010u64) else { fail std.Malformed { at: 0u64 } }
+        assert gr_sent_flags(init_msgs).0 == (if n { 0x4u8 } else { 0u8 })
+    }
+    // On the wire it is the second of the four flag bits, next to the restart time.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_capability(.GracefulRestart { restart_flags: GR_FLAG_RESTARTING | GR_FLAG_NOTIFICATION, restart_time: 0x123u16, afis: [] }, mut buf)
+    assert std.bytes.Bytes.into_vec(move buf) == [64u8, 2u8, 0xC1u8, 0x23u8]
+}
+
+test "RFC 8538: a NOTIFICATION either way keeps the routes when both sides set the N bit" {
+    for case in 0u64..4u64 {
+        let (ours, theirs): (bool, bool) = ((case & 1u64) != 0u64, (case & 2u64) != 0u64)
+        let kept: u64 = if ours && theirs { 1u64 } else { 0u64 }
+        // Received: any code, known or not.
+        for n in [(ERR_CEASE, 4u8), (ERR_CEASE, 2u8), (ERR_UPDATE, 9u8), (4u8, 9u8), (200u8, 77u8)] {
+            let (d, a): (DaemonState, u32) = ntf_daemon(ours, theirs)?
+            ntf_receive(mut d, a, n.0, n.1, [], 2_000u64)
+            assert d.rib.prefix_count() == kept
+            assert d.peers[0u64].gr_active == (kept == 1u64)
+            assert d.peers[0u64].gr_deadline_ms == kept * 62_000u64
+        }
+        // Sent, because the hold timer expired: the message itself does not change.
+        let (e, b): (DaemonState, u32) = ntf_daemon(ours, theirs)?
+        let (out, closing, _): (Vec<BgpMessage>, bool, bool) = e.on_peer_timer_tick(b, 100_000u64, 1_011u64, 1_011u64)
+        assert closing
+        assert ntf_sent(out) == (ERR_HOLD_TIMER, 0u8, [])
+        assert e.rib.prefix_count() == kept
+        // Sent, because of a malformed message, and because of a message that does not belong here.
+        let (f, c): (DaemonState, u32) = ntf_daemon(ours, theirs)?
+        assert ntf_sent(f.on_peer_decode_error(c, .BadUpdate { subcode: 1u8 }, 2_000u64)) == (ERR_UPDATE, 1u8, [])
+        assert f.rib.prefix_count() == kept
+        let (g, x): (DaemonState, u32) = ntf_daemon(ours, theirs)?
+        assert ntf_sent(g.on_peer_message(x, .Open(ntf_open(x, true)), 2_000u64)).0 == ERR_FSM
+        assert g.rib.prefix_count() == kept
+        // The end of the connection that follows changes nothing.
+        g.on_peer_disconnected(x, 2_001u64)
+        assert g.rib.prefix_count() == kept
+    }
+}
+
+test "RFC 8538: a received Hard Reset removes the routes, whatever is inside" {
+    let junk: Vec<u8> = []
+    for i in 0u64..4000u64 { junk.push((i & 0xffu64).to_u8()) }
+    let cases: Vec<(Vec<u8>, str)> = [([ERR_CEASE, 2u8, 3u8, 98u8, 121u8, 101u8], ", 6/2"), ([ERR_CEASE], ""), ([], ""), ([ERR_CEASE, 9u8, 6u8, 9u8], ", 6/9"), (junk, ", 0/1")]
+    for case in cases {
+        let (d, a): (DaemonState, u32) = ntf_daemon(true, true)?
+        ntf_receive(mut d, a, ERR_CEASE, 9u8, case.0, 2_000u64)
+        assert d.rib.prefix_count() == 0u64
+        assert !d.peers[0u64].gr_active
+        // Management sees Cease/Hard Reset, and the reason inside (RFC 8538 section 6).
+        assert d.peers[0u64].fsm.last_error == "notification 6/9 (hard reset${case.1})"
+        d.on_peer_disconnected(a, 2_001u64)
+        assert d.rib.prefix_count() == 0u64
+    }
+    // Subcode 9 of another error code is no Hard Reset, and an unreadable NOTIFICATION is no
+    // reason to keep routes.
+    let (e, b): (DaemonState, u32) = ntf_daemon(true, true)?
+    let _ = e.on_peer_decode_error(b, .Truncated, 2_000u64)
+    assert e.rib.prefix_count() == 0u64
+}
+
+test "RFC 8538: which Cease messages are sent as a Hard Reset" {
+    for s in 0u8..=255u8 {
+        assert cease_is_hard(s) == ((s >= 1u8 && s <= 4u8) || s == 10u8)
+    }
+    for both in [true, false] {
+        // Reset, shutdown, prefix limit, removal.
+        let (d, a): (DaemonState, u32) = ntf_daemon(true, both)?
+        d.peers[0u64].outbox.clear()
+        assert d.reset_peer(a, 2_000u64)
+        assert ntf_sent(d.peers[0u64].outbox) == (if both { (6u8, 9u8, [6u8, 4u8]) } else { (6u8, 4u8, []) })
+        assert d.rib.prefix_count() == 0u64
+
+        let (e, b): (DaemonState, u32) = ntf_daemon(true, both)?
+        e.peers[0u64].outbox.clear()
+        assert e.disable_peer(b, 2_000u64)
+        assert ntf_sent(e.peers[0u64].outbox) == (if both { (6u8, 9u8, [6u8, 2u8]) } else { (6u8, 2u8, []) })
+        assert e.rib.prefix_count() == 0u64
+
+        let (f, c): (DaemonState, u32) = ntf_daemon(true, both)?
+        f.peers[0u64].config.max_prefixes = 1u64
+        let out: Vec<BgpMessage> = f.on_peer_message(c, regr_upd(parse_prefix("198.51.100.0/24")?, [65002u32], c), 2_000u64)
+        assert ntf_sent(out) == (if both { (6u8, 9u8, [6u8, 1u8]) } else { (6u8, 1u8, []) })
+        assert f.rib.prefix_count() == 0u64
+
+        let (g, x): (DaemonState, u32) = ntf_daemon(true, both)?
+        assert g.remove_peer(x)
+        assert ntf_sent(g.farewells[0u64].msgs) == (if both { (6u8, 9u8, [6u8, 3u8]) } else { (6u8, 3u8, []) })
+    }
+}
+
+test "RFC 8538: the N bit of an earlier session does not count" {
+    let (d, a): (DaemonState, u32) = ntf_daemon(true, true)?
+    d.on_peer_disconnected(a, 2_000u64)
+    // Before the new OPEN arrives we do not know what the peer supports.
+    let _ = d.on_peer_connected(a, 3_000u64)
+    assert d.reset_peer(a, 3_001u64)
+    assert ntf_sent(d.peers[0u64].outbox) == (6u8, 4u8, [])
+    // It comes back without the bit.
+    gr_connect(mut d, a, ntf_open(a, false), 4_000u64)
+    ntf_route(mut d, a, "203.0.113.0/24", 4_010u64)?
+    ntf_receive(mut d, a, ERR_CEASE, 8u8, [], 5_000u64)
+    assert d.rib.prefix_count() == 0u64
+}
+
+test "RFC 8538: repeated resets keep earlier stale routes, but not longer than the stale timer" {
+    let (d, a): (DaemonState, u32) = ntf_daemon(true, true)?
+    d.gr_stale_time_s = 180u16
+    ntf_receive(mut d, a, ERR_CEASE, 8u8, [], 2_000u64)
+    // Back, and gone again before it could send its routes. The stale timer runs from here.
+    gr_connect(mut d, a, ntf_open(a, true), 10_000u64)
+    ntf_receive(mut d, a, ERR_CEASE, 8u8, [], 11_000u64)
+    assert d.rib.prefix_count() == 1u64
+    assert d.peers[0u64].gr_deadline_ms == 71_000u64
+    let now: u64 = 20_000u64
+    while now < 190_000u64 {
+        gr_connect(mut d, a, ntf_open(a, true), now)
+        assert d.peers[0u64].gr_deadline_ms == 190_000u64
+        d.sweep_expired_gr(now + 1u64)
+        assert d.rib.prefix_count() == 1u64
+        ntf_receive(mut d, a, ERR_CEASE, 8u8, [], now + 10_000u64)
+        assert d.peers[0u64].gr_deadline_ms == std.num.min(now + 70_000u64, 190_000u64)
+        now += 20_000u64
+    }
+    d.sweep_expired_gr(190_000u64)
+    assert d.rib.prefix_count() == 0u64
+    // The next restart starts from zero.
+    gr_connect(mut d, a, ntf_open(a, true), 300_000u64)
+    ntf_route(mut d, a, "203.0.113.0/24", 300_010u64)?
+    d.on_peer_disconnected(a, 400_000u64)
+    assert d.peers[0u64].gr_deadline_ms == 460_000u64
+
+    // Without the N bit the second reset removes them (RFC 4724 section 4.2).
+    let (e, _): (DaemonState, u32) = ntf_daemon(true, false)?
+    e.on_peer_disconnected(a, 2_000u64)
+    gr_connect(mut e, a, ntf_open(a, false), 10_000u64)
+    assert e.rib.prefix_count() == 1u64
+    e.on_peer_disconnected(a, 11_000u64)
+    assert e.rib.prefix_count() == 0u64
+}
+
+test "RFC 8538: End-of-RIB after a NOTIFICATION, and a planned restart of our own" {
+    let (d, a): (DaemonState, u32) = ntf_daemon(true, true)?
+    ntf_route(mut d, a, "198.51.100.0/24", 1_020u64)?
+    ntf_receive(mut d, a, ERR_CEASE, 4u8, [], 2_000u64)
+    gr_connect(mut d, a, ntf_open(a, true), 3_000u64)
+    ntf_route(mut d, a, "203.0.113.0/24", 3_010u64)?
+    let _ = d.on_peer_message(a, .Update(UpdateMessage.eor_v4()), 3_020u64)
+    assert d.rib.prefix_count() == 1u64
+    assert !d.rib.loc_rib()[0u64].stale
+    // The daemon stops for a planned restart: no message at all, so the peer keeps our routes.
+    d.graceful_restart = true
+    d.peers[0u64].outbox.clear()
+    d.begin_graceful_shutdown(4_000u64)
+    assert ntf_sent(d.peers[0u64].outbox) == (0u8, 0u8, [])
+    d.graceful_restart = false
+    d.begin_graceful_shutdown(4_001u64)
+    assert ntf_sent(d.peers[0u64].outbox) == (6u8, 9u8, [6u8, 2u8])
+}
+
+test "RFC 8538 and RFC 9494 settings need Graceful Restart" {
+    for r in [
+        AddPeerRequest { peer_ip: "10.0.0.9", remote_as: 65002u32, gr_notification: true },
+        AddPeerRequest { peer_ip: "10.0.0.9", remote_as: 65002u32, llgr_enabled: true, llgr_families: ["ipv4"] },
+    ] {
+        assert peer_config_from_request(r) is .Err((_, _))
+        let ok: AddPeerRequest = r.clone()
+        ok.gr_enabled = true
+        assert peer_config_from_request(ok) is .Ok(_)
+    }
+}

@@ -568,6 +568,7 @@ pub fn grpc_attrs_from_wire(attrs: Vec<PathAttr>) -> GrpcAttrs {
                 }
             },
             .MpReachFamily { next_hop, .. } => out.set_next_hop(next_hop.view_of()),
+            .MpNextHopV4(raw) => out.set_next_hop(raw.view_of()),
             .Unknown { .. } => out.other.push(attr.clone()),
             .MpUnreachNlri { .. } | .MpUnreachFamily { .. } => (),
         }
@@ -730,7 +731,8 @@ pub fn grpc_route_from_v4(p: Path, best: bool, have_roas: bool) -> GrpcRoute {
         attrs: GrpcAttrs {
             origin: .Some(p.origin),
             as_path: p.as_path.clone(),
-            next_hop_v4: .Some(p.next_hop),
+            next_hop_v4: if p.hop6 is .None { .Some(p.next_hop) } else { .None },
+            next_hops_v6: if unbox_hop6(p.hop6) is .Some(h) { [h.main()] } else { [] },
             med: p.med,
             local_pref: if p.is_ibgp || p.is_local || p.local_pref != DEFAULT_LOCAL_PREF { .Some(p.local_pref) } else { .None },
             communities: p.communities.clone(),
@@ -928,8 +930,12 @@ fn grpc_check_local_route(nlri: GrpcNlri, attrs: GrpcAttrs) fails { grpc.Status 
     }
     match nlri {
         .V4(_) => {
-            if attrs.next_hop_v4 is .None || !attrs.next_hops_v6.is_empty() {
-                fail grpc.Status.invalid_argument("an IPv4 route needs an IPv4 next hop")
+            // An IPv6 one goes to the peers that accept it (RFC 8950).
+            if attrs.next_hops_v6.len() + (if attrs.next_hop_v4 is .Some(_) { 1u64 } else { 0u64 }) != 1u64 {
+                fail grpc.Status.invalid_argument("an IPv4 route needs one next hop")
+            }
+            if attrs.next_hops_v6.len() == 1u64 && (attrs.next_hops_v6[0u64] == V6_UNSPECIFIED || attrs.next_hops_v6[0u64].is_link_local()) {
+                fail grpc.Status.invalid_argument("the IPv6 next hop of an IPv4 route must be a global address")
             }
         },
         .V6(_) => {

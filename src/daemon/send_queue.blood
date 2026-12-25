@@ -1,0 +1,302 @@
+/// Sending routes in portions. A neighbor's queue holds prefixes, not messages: the event loop takes
+/// the next [[SEND_CHUNK]] of them when the last ones have left. So a large table needs little memory,
+/// and a slow neighbor gets the routes that are current when its turn comes.
+///
+/// Routes with the same attributes share UPDATE messages (RFC 4271 §4.3), so the queue has them next to
+/// each other.
+namespace bloodybgp
+
+/// Prefixes handled at a time. More than this in one change goes through the queue.
+const SEND_CHUNK: u64 = 4096u64
+/// Batches from this size on are grouped by attributes. Smaller ones mostly come from one UPDATE.
+const REGROUP_MIN: u64 = 64u64
+
+pub struct SendQueue {
+    v4: Vec<Prefix> = [],
+    v4_at: u64 = 0u64,
+    /// The peer whose routes changed, if that is why all of these prefixes wait; else `0`.
+    v4_from: u32 = 0u32,
+    v6: Vec<Ipv6Prefix> = [],
+    v6_at: u64 = 0u64,
+    v6_from: u32 = 0u32,
+    /// Table keys of the other families. A family code alone stands for its End-of-RIB.
+    fam: Vec<Vec<u8>> = [],
+    fam_at: u64 = 0u64,
+    /// Unicast families that get End-of-RIB when their part is empty ([[GR_UNICAST]] bits).
+    eor: u16 = 0u16,
+}
+
+pub fn SendQueue.is_empty(q: SendQueue) -> bool {
+    q.v4.is_empty() && q.v6.is_empty() && q.fam.is_empty() && q.eor == 0u16
+}
+
+fn DaemonState.may_send_v4(d: DaemonState, idx: u64) -> bool {
+    d.peers[idx].fsm.state is .Established && d.peers[idx].fsm.supports_ipv4 && (d.gr_deferred & GR_V4_UNICAST) == 0u16
+}
+
+fn DaemonState.may_send_v6(d: DaemonState, idx: u64) -> bool {
+    d.peers[idx].fsm.state is .Established && d.peers[idx].fsm.supports_ipv6 && (d.gr_deferred & GR_V6_UNICAST) == 0u16
+}
+
+/// Queue all prefixes of the neighbor's table, and those it has from us that are gone from there. That
+/// covers everything that waited before.
+fn DaemonState.queue_all_v4(mut d: DaemonState, idx: u64) {
+    let rs: bool = d.peers[idx].config.route_server_client
+    let all: Vec<Prefix> = if rs { d.rs_rib.v4.prefixes_by_attrs() } else { d.rib.v4.prefixes_by_attrs() }
+    for k in d.peers[idx].adj_rib_out_v4.keys_view() {
+        let p: Prefix = key_to_v4_prefix(k)
+        if (if rs { d.rs_rib.v4.find_best(p) } else { d.rib.v4.find_best(p) }) is .None { all.push(p) }
+    }
+    d.peers[idx].queue.v4 = move all
+    d.peers[idx].queue.v4_at = 0u64
+    d.peers[idx].queue.v4_from = 0u32
+}
+
+fn DaemonState.queue_all_v6(mut d: DaemonState, idx: u64) {
+    let rs: bool = d.peers[idx].config.route_server_client
+    let all: Vec<Ipv6Prefix> = if rs { d.rs_rib.v6.prefixes_by_attrs() } else { d.rib.v6.prefixes_by_attrs() }
+    for p in d.peers[idx].adj_rib_out_v6.keys_view() {
+        if (if rs { d.rs_rib.v6.find_best(p) } else { d.rib.v6.find_best(p) }) is .None { all.push(p) }
+    }
+    d.peers[idx].queue.v6 = move all
+    d.peers[idx].queue.v6_at = 0u64
+    d.peers[idx].queue.v6_from = 0u32
+}
+
+/// `true` if a queue of `waiting` prefixes repeats itself so much that the whole table is shorter.
+fn queue_too_long(waiting: u64, table: u64, sent: u64) -> bool {
+    waiting > 2u64 * (table + sent) + 4u64 * SEND_CHUNK
+}
+
+/// Bring `prefixes` up to date at one neighbor. `from` is the peer whose routes changed, `0` if unknown.
+fn DaemonState.send_v4(mut d: DaemonState, idx: u64, prefixes: Vec<Prefix>, from: u32) {
+    if prefixes.is_empty() || !d.may_send_v4(idx) { return }
+    if prefixes.len() > SEND_CHUNK {
+        d.peers[idx].queue.v4_from = if d.peers[idx].queue.v4.is_empty() || d.peers[idx].queue.v4_from == from { from } else { 0u32 }
+        d.peers[idx].queue.v4.append_copy(prefixes)
+        if queue_too_long(d.peers[idx].queue.v4.len(), d.rib.prefix_count() + d.rs_rib.prefix_count(), d.peers[idx].adj_rib_out_v4.len()) { d.queue_all_v4(idx) }
+        return
+    }
+    let chain: Option<CompiledPolicyChain> = d.lend_policy(idx, true)
+    let out: Vec<BgpMessage> = []
+    for p in prefixes { d.sync_v4(idx, p, from, chain, mut out) }
+    d.return_policy(idx, true, move chain)
+    let packed: Vec<BgpMessage> = pack_updates(move out)
+    for m in move packed { d.peers[idx].outbox.push(move m) }
+}
+
+fn DaemonState.send_v6(mut d: DaemonState, idx: u64, prefixes: Vec<Ipv6Prefix>, from: u32) {
+    if prefixes.is_empty() || !d.may_send_v6(idx) { return }
+    if prefixes.len() > SEND_CHUNK {
+        d.peers[idx].queue.v6_from = if d.peers[idx].queue.v6.is_empty() || d.peers[idx].queue.v6_from == from { from } else { 0u32 }
+        d.peers[idx].queue.v6.append_copy(prefixes)
+        if queue_too_long(d.peers[idx].queue.v6.len(), d.rib.v6_prefix_count() + d.rs_rib.v6_prefix_count(), d.peers[idx].adj_rib_out_v6.len()) { d.queue_all_v6(idx) }
+        return
+    }
+    let chain: Option<CompiledPolicyChain> = d.lend_policy(idx, true)
+    let out: Vec<BgpMessage> = []
+    for p in prefixes { d.sync_v6(idx, p, from, chain, mut out) }
+    d.return_policy(idx, true, move chain)
+    let packed: Vec<BgpMessage> = pack_updates(move out)
+    for m in move packed { d.peers[idx].outbox.push(move m) }
+}
+
+fn DaemonState.sync_v4(mut d: DaemonState, idx: u64, prefix: Prefix, from: u32, chain: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
+    if d.peers[idx].config.route_server_client {
+        d.rs_sync_v4(idx, prefix, from, chain, mut out)
+    } else {
+        d.sync_v4_prefix_to_peer(idx, prefix, chain, mut out)
+    }
+}
+
+fn DaemonState.sync_v6(mut d: DaemonState, idx: u64, prefix: Ipv6Prefix, from: u32, chain: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
+    if d.peers[idx].config.route_server_client {
+        d.rs_sync_v6(idx, prefix, from, chain, mut out)
+    } else {
+        d.sync_v6_prefix_to_peer(idx, prefix, chain, mut out)
+    }
+}
+
+/// Take the next portion from a neighbor's queue. `out` gets the messages.
+pub fn DaemonState.send_more(mut d: DaemonState, idx: u64, mut out: Vec<BgpMessage>) {
+    if d.peers[idx].queue.is_empty() || !(d.peers[idx].fsm.state is .Established) { return }
+    let chain: Option<CompiledPolicyChain> = d.lend_policy(idx, true)
+    let part: Vec<BgpMessage> = []
+    let room: u64 = SEND_CHUNK
+
+    let v4: Vec<Prefix> = std.mem.take(mut d.peers[idx].queue.v4)
+    let at4: u64 = d.peers[idx].queue.v4_at
+    let end4: u64 = std.num.min(v4.len(), at4 + room)
+    for i in at4..end4 { d.sync_v4(idx, v4[i], d.peers[idx].queue.v4_from, chain, mut part) }
+    room -= end4 - at4
+    if end4 < v4.len() {
+        d.peers[idx].queue.v4 = move v4
+        d.peers[idx].queue.v4_at = end4
+    } else {
+        d.peers[idx].queue.v4_at = 0u64
+        if (d.peers[idx].queue.eor & GR_V4_UNICAST) != 0u16 {
+            d.peers[idx].queue.eor = d.peers[idx].queue.eor ^ GR_V4_UNICAST
+            part.push(.Update(UpdateMessage.eor_v4()))
+        }
+    }
+
+    let v6: Vec<Ipv6Prefix> = std.mem.take(mut d.peers[idx].queue.v6)
+    let at6: u64 = d.peers[idx].queue.v6_at
+    let end6: u64 = std.num.min(v6.len(), at6 + room)
+    for i in at6..end6 { d.sync_v6(idx, v6[i], d.peers[idx].queue.v6_from, chain, mut part) }
+    room -= end6 - at6
+    if end6 < v6.len() {
+        d.peers[idx].queue.v6 = move v6
+        d.peers[idx].queue.v6_at = end6
+    } else {
+        d.peers[idx].queue.v6_at = 0u64
+        if (d.peers[idx].queue.eor & GR_V6_UNICAST) != 0u16 {
+            d.peers[idx].queue.eor = d.peers[idx].queue.eor ^ GR_V6_UNICAST
+            part.push(.Update(UpdateMessage.eor_v6()))
+        }
+    }
+
+    let fam: Vec<Vec<u8>> = std.mem.take(mut d.peers[idx].queue.fam)
+    let at: u64 = d.peers[idx].queue.fam_at
+    let end: u64 = std.num.min(fam.len(), at + room)
+    for i in at..end { d.sync_family(idx, fam[i], 0u32, chain, mut part) }
+    if end < fam.len() {
+        d.peers[idx].queue.fam = move fam
+        d.peers[idx].queue.fam_at = end
+    } else {
+        d.peers[idx].queue.fam_at = 0u64
+    }
+
+    d.return_policy(idx, true, move chain)
+    let packed: Vec<BgpMessage> = pack_updates(move part)
+    for m in move packed { out.push(move m) }
+}
+
+/// Send the unicast table to a neighbor, then End-of-RIB: the first portion now, the rest from the queue.
+fn DaemonState.dump_rib_for_peer(mut d: DaemonState, idx: u64, send_v4: bool, send_v6: bool, mut out: Vec<BgpMessage>) {
+    if send_v4 && d.may_send_v4(idx) {
+        d.queue_all_v4(idx)
+        d.peers[idx].queue.eor = d.peers[idx].queue.eor | GR_V4_UNICAST
+    }
+    if send_v6 && d.may_send_v6(idx) {
+        d.queue_all_v6(idx)
+        d.peers[idx].queue.eor = d.peers[idx].queue.eor | GR_V6_UNICAST
+    }
+    d.send_more(idx, mut out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Packing
+// ---------------------------------------------------------------------------------------------
+
+/// An UPDATE that still takes routes. IPv6 prefixes wait outside of its MP attribute.
+struct OpenUpdate {
+    msg: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [], nlri: [] },
+    v6: Vec<Ipv6Prefix> = [],
+    /// Upper bound on its encoded size. `0`: there is no such UPDATE.
+    size: u64 = 0u64,
+}
+
+fn nlri_octets(len: u8, path_ids: Vec<u32>) -> u64 {
+    1u64 + (len.to_u64() + 7u64) / 8u64 + (if path_ids.is_empty() { 0u64 } else { 4u64 })
+}
+
+/// Equal attributes, apart from the prefixes in MP_REACH_NLRI or MP_UNREACH_NLRI.
+fn same_but_v6_nlri(a: Vec<PathAttr>, b: Vec<PathAttr>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let same: bool = if a[i] is .MpReachNlri { afi, safi, next_hop, .. } && b[i] is .MpReachNlri { afi: afi2, safi: safi2, next_hop: nh2, .. } {
+            afi == afi2 && safi == safi2 && next_hop == nh2
+        } else if a[i] is .MpUnreachNlri { afi, safi, .. } && b[i] is .MpUnreachNlri { afi: afi2, safi: safi2, .. } {
+            afi == afi2 && safi == safi2
+        } else {
+            a[i] == b[i]
+        }
+        if !same { return false }
+    }
+    true
+}
+
+fn v6_nlri_of(attrs: Vec<PathAttr>) -> Vec<Ipv6Prefix> {
+    for a in attrs {
+        if a is .MpReachNlri { nlri, .. } { return nlri.clone() }
+        if a is .MpUnreachNlri { withdrawn, .. } { return withdrawn.clone() }
+    }
+    []
+}
+
+/// Add the routes of `u` to `o`. Returns `false` if they do not belong or fit there.
+fn OpenUpdate.take(mut o: OpenUpdate, u: UpdateMessage, v6: Vec<Ipv6Prefix>) -> bool {
+    if o.size == 0u64 { return false }
+    let m = o.msg
+    if u.nlri.is_empty() != m.nlri.is_empty() || u.withdrawn.is_empty() != m.withdrawn.is_empty() || v6.is_empty() != o.v6.is_empty()
+        || u.nlri_path_ids.is_empty() != m.nlri_path_ids.is_empty() || u.withdrawn_path_ids.is_empty() != m.withdrawn_path_ids.is_empty()
+        || u.mp_reach_path_ids.is_empty() != m.mp_reach_path_ids.is_empty() || u.mp_unreach_path_ids.is_empty() != m.mp_unreach_path_ids.is_empty()
+    {
+        return false
+    }
+    let more: u64 = 0u64
+    for p in u.nlri { more += nlri_octets(p.len, u.nlri_path_ids) }
+    for p in u.withdrawn { more += nlri_octets(p.len, u.withdrawn_path_ids) }
+    for p in v6 { more += nlri_octets(p.len, if u.mp_reach_path_ids.is_empty() { u.mp_unreach_path_ids } else { u.mp_reach_path_ids }) }
+    if o.size + more > BGP_MAX_MSG_LEN || !(if v6.is_empty() { u.attrs == m.attrs } else { same_but_v6_nlri(u.attrs, m.attrs) }) {
+        return false
+    }
+    o.size += more
+    o.v6.append_copy(v6)
+    o.msg.nlri.append_copy(u.nlri)
+    // Equal attributes: all routes of both are in MP_REACH_NLRI, or none.
+    o.msg.mp_v4 += u.mp_v4
+    o.msg.withdrawn.append_copy(u.withdrawn)
+    o.msg.nlri_path_ids.append_copy(u.nlri_path_ids)
+    o.msg.withdrawn_path_ids.append_copy(u.withdrawn_path_ids)
+    o.msg.mp_reach_path_ids.append_copy(u.mp_reach_path_ids)
+    o.msg.mp_unreach_path_ids.append_copy(u.mp_unreach_path_ids)
+    true
+}
+
+fn close_update(mut slot: OpenUpdate, mut out: Vec<BgpMessage>) {
+    if slot.size == 0u64 { return }
+    let OpenUpdate { msg, v6, .. } = std.mem.replace<OpenUpdate>(mut slot, OpenUpdate {})
+    if v6.len() > 1u64 {
+        for i in 0u64..msg.attrs.len() {
+            if msg.attrs[i] is .MpReachNlri { afi, safi, next_hop, .. } {
+                msg.attrs[i] = .MpReachNlri { afi, safi, next_hop: next_hop.clone(), nlri: v6.clone() }
+            } else if msg.attrs[i] is .MpUnreachNlri { afi, safi, .. } {
+                msg.attrs[i] = .MpUnreachNlri { afi, safi, withdrawn: v6.clone() }
+            }
+        }
+    }
+    out.push(.Update(move msg))
+}
+
+/// Merge the UPDATEs of one batch, which hold one route each, where neighbors in the list share all
+/// attributes. Withdrawals collect in messages of their own. All messages of a batch come from the same
+/// state of the tables, so withdrawals can pass announcements; End-of-RIB and other messages stay behind
+/// everything before them.
+pub fn pack_updates(move msgs: Vec<BgpMessage>) -> Vec<BgpMessage> {
+    if msgs.len() < 2u64 { return msgs }
+    let out: Vec<BgpMessage> = []
+    let reach: OpenUpdate = OpenUpdate {}
+    let gone: OpenUpdate = OpenUpdate {}
+    for m in move msgs {
+        if m is .Update(u) {
+            let v6: Vec<Ipv6Prefix> = v6_nlri_of(u.attrs)
+            let withdraws: bool = !u.withdrawn.is_empty() || (u.attrs.len() == 1u64 && u.attrs[0u64] is .MpUnreachNlri { .. })
+            if !u.nlri.is_empty() || !u.withdrawn.is_empty() || !v6.is_empty() {
+                if !(if withdraws { gone.take(u, v6) } else { reach.take(u, v6) }) {
+                    if withdraws { close_update(mut gone, mut out) } else { close_update(mut reach, mut out) }
+                    let next: OpenUpdate = OpenUpdate { msg: u.clone(), v6, size: update_len_bound(u) }
+                    if withdraws { gone = move next } else { reach = move next }
+                }
+                continue
+            }
+        }
+        close_update(mut gone, mut out)
+        close_update(mut reach, mut out)
+        out.push(move m)
+    }
+    close_update(mut gone, mut out)
+    close_update(mut reach, mut out)
+    out
+}

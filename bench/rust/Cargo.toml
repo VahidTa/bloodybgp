@@ -1,0 +1,15 @@
+[package]
+name = "bloodybgp-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tikv-jemallocator = "0.7"
+rustybgp-packet = { path = "../work/rustybgp/packet" }
+rustybgp-table = { path = "../work/rustybgp/table" }
+
+[profile.release]
+lto = true
+
+[workspace]

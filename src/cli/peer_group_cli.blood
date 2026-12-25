@@ -1,0 +1,120 @@
+/// `bldctl peer-group` and `bldctl dynamic-neighbor`.
+namespace bloodybgp
+
+fn print_peer_group_usage() needs { std.sys.Stdio } {
+    out_line("  peer-group [<name>]")
+    out_line("  peer-group add|update <name> [as <asn>] [options of neighbor add and update]")
+    out_line("  peer-group del <name>")
+    out_line("  dynamic-neighbor")
+    out_line("  dynamic-neighbor add <prefix> peer-group <name>")
+    out_line("  dynamic-neighbor del <prefix>")
+}
+
+fn show_peer_groups(base: str, name: str, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    let .Some(body) = vrf_exchange(http.ClientRequest.get("$base/peer-groups")) else { return 1u8 }
+    if json_mode && name.is_empty() {
+        out_line(body)
+        return 0u8
+    }
+    let .Ok(list) = (try std.json.decode<Vec<PeerGroup>>(body)) else {
+        err_line("failed to decode peer group list")
+        return 1u8
+    }
+    if !name.is_empty() {
+        for g in list {
+            // Only what the group sets; the neighbors decide about the rest.
+            if g.name == name {
+                out_line(std.json.encode<PeerGroup>(g))
+                return 0u8
+            }
+        }
+        err_line("peer group not found: $name")
+        return 1u8
+    }
+    if list.is_empty() {
+        out_line("No peer groups configured")
+        return 0u8
+    }
+    out_line("Name                 AS          Description")
+    for g in list {
+        let asn: str = if g.settings.remote_as is .Some(n) && n != 0u32 { "$n" } else { "any" }
+        out_line("${pad_right(g.name, 21u64)}${pad_right(asn, 12u64)}${g.settings.description ?? ""}")
+    }
+    0u8
+}
+
+fn handle_peer_group(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } {
+    if args.is_empty() || args[0u64] == "list" {
+        return show_peer_groups(base, "", json_mode)
+    }
+    let cmd: str = args[0u64].clone()
+    if cmd != "add" && cmd != "update" && cmd != "del" {
+        return show_peer_groups(base, cmd, json_mode)
+    }
+    if args.len() < 2u64 || (cmd == "del" && args.len() != 2u64) {
+        err_line("usage: bldctl peer-group add|update|del <name> [options]")
+        return 2u8
+    }
+    let name: str = args[1u64].clone()
+    let url: str = "$base/peer-groups/${url_encode_query(name)}"
+    if cmd == "del" {
+        if vrf_exchange(http.ClientRequest.delete(url)) is .None { return 1u8 }
+        if !json_mode { out_line("deleted peer group $name") }
+        return 0u8
+    }
+    let .Some(settings) = parse_neighbor_options(args[2u64..].to_vec()) else { return 2u8 }
+    if cmd == "add" {
+        let .Some(body) = vrf_exchange(http.ClientRequest.post("$base/peer-groups").with_json<PeerGroup>(PeerGroup { name: name.clone(), settings })) else { return 1u8 }
+        out_line(if json_mode { body } else { "added peer group $name" })
+        return 0u8
+    }
+    let .Some(body) = vrf_exchange(http.ClientRequest.patch(url).with_json<UpdatePeerRequest>(settings)) else { return 1u8 }
+    if json_mode {
+        out_line(body)
+        return 0u8
+    }
+    out_line("updated peer group $name")
+    if (try std.json.decode<UpdatePeerGroupReply>(body)) is .Ok(done) {
+        if done.sessions_reset > 0u64 { out_line("sessions reset, because the change needs a new one: ${done.sessions_reset}") }
+        if done.needs_soft_reset_in {
+            out_line("some neighbors cannot resend their routes: use 'neighbor <ip> reset' to apply the import policy")
+        }
+    }
+    0u8
+}
+
+fn handle_dynamic_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    let url: str = "$base/dynamic-neighbors"
+    if args.is_empty() || args[0u64] == "list" {
+        let .Some(body) = vrf_exchange(http.ClientRequest.get(url)) else { return 1u8 }
+        if json_mode {
+            out_line(body)
+            return 0u8
+        }
+        let .Ok(list) = (try std.json.decode<Vec<DynamicNeighbor>>(body)) else {
+            err_line("failed to decode dynamic neighbor list")
+            return 1u8
+        }
+        if list.is_empty() {
+            out_line("No dynamic neighbors configured")
+            return 0u8
+        }
+        out_line("Prefix                       Peer group")
+        for n in list { out_line("${pad_right(n.prefix, 29u64)}${n.peer_group}") }
+        return 0u8
+    }
+    if args[0u64] == "add" && args.len() == 4u64 && args[2u64] == "peer-group" {
+        let n: DynamicNeighbor = DynamicNeighbor { prefix: args[1u64].clone(), peer_group: args[3u64].clone() }
+        let .Some(body) = vrf_exchange(http.ClientRequest.post(url).with_json<DynamicNeighbor>(n)) else { return 1u8 }
+        out_line(if json_mode { body } else { "added dynamic neighbors in ${n.prefix}" })
+        return 0u8
+    }
+    if args[0u64] == "del" && args.len() == 2u64 {
+        let n: DeleteDynamicNeighbor = DeleteDynamicNeighbor { prefix: args[1u64].clone() }
+        if vrf_exchange(http.ClientRequest.delete(url).with_json<DeleteDynamicNeighbor>(n)) is .None { return 1u8 }
+        if !json_mode { out_line("deleted dynamic neighbors in ${n.prefix}") }
+        return 0u8
+    }
+    err_line("usage: bldctl dynamic-neighbor [add <prefix> peer-group <name> | del <prefix>]")
+    2u8
+}

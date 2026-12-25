@@ -10,6 +10,7 @@ namespace bloodybgp
 @derive(Copy, Eq, Show)
 struct RankKey {
     unusable: bool,
+    least_preferred: bool,
     local_pref: u32,
     as_len: u64,
     origin: u8,
@@ -22,9 +23,11 @@ struct RankKey {
     path_id: u32,
 }
 
-/// Everything before MED: a reachable next hop, LOCAL_PREF, AS_PATH length, ORIGIN.
+/// Everything before MED: a reachable next hop, not a long-lived stale route (RFC 9494 §4.4),
+/// LOCAL_PREF, AS_PATH length, ORIGIN.
 fn rank_before_med(a: RankKey, b: RankKey) -> Ordering {
     if a.unusable != b.unusable { return if b.unusable { Ordering.Less } else { Ordering.Greater } }
+    if a.least_preferred != b.least_preferred { return if b.least_preferred { Ordering.Less } else { Ordering.Greater } }
     if a.local_pref != b.local_pref { return cmp_u64(b.local_pref.to_u64(), a.local_pref.to_u64()) }
     if a.as_len != b.as_len { return cmp_u64(a.as_len, b.as_len) }
     cmp_u64(a.origin.to_u64(), b.origin.to_u64())

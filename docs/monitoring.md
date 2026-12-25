@@ -44,11 +44,16 @@ BloodyBGP supplies metrics at `/metrics` on the HTTP API.
 | `bloodybgp_peer_tx_overflow_drops_total` | counter | Sessions that stopped because the send buffer was full |
 | `bloodybgp_rib_prefixes` | gauge | Prefixes in the Loc-RIB |
 | `bloodybgp_rib_paths` | gauge | Paths in the Adj-RIB-In |
+| `bloodybgp_route_server_paths` | gauge | Paths from the clients of the [route server](route-server.md) |
 | `bloodybgp_rpki_roas` | gauge | Number of ROAs |
 | `bloodybgp_rpki_routes` | gauge | Routes in each RPKI state |
 | `bloodybgp_rtr_servers_total` | gauge | Number of RPKI caches in the configuration |
 | `bloodybgp_rtr_server_connected` | gauge | 1 if the cache session is up |
 | `bloodybgp_rtr_serial` | gauge | Last serial number from the cache |
+| `bloodybgp_bfd_session_up` | gauge | 1 if the BFD session of the peer is up. Only for peers with BFD |
+| `bloodybgp_bfd_failures_total` | counter | Path failures that BFD found |
+| `bloodybgp_bfd_packets_total` | counter | BFD packets. The label `direction` is `sent` or `received` |
+| `bloodybgp_bfd_discarded_packets_total` | counter | BFD packets that are not correct. The label `reason` gives the cause |
 | `bloodybgp_kernel_routes` | gauge | Routes for the Linux kernel. The label `state` is `installed` or `refused` |
 | `bloodybgp_bmp_collectors_total` | gauge | Number of BMP collectors in the configuration |
 | `bloodybgp_bmp_collector_connected` | gauge | 1 if the collector is connected |
@@ -60,6 +65,7 @@ BloodyBGP supplies metrics at `/metrics` on the HTTP API.
 | Condition | Possible cause |
 |---|---|
 | `bloodybgp_peer_up == 0` for 5 minutes | The peer or the network has a failure |
+| An increase of `bloodybgp_bfd_failures_total` | The path to the peer is not stable |
 | `bloodybgp_rtr_server_connected == 0` for 15 minutes | The RPKI cache is not available |
 | A sudden decrease of `bloodybgp_peer_prefixes` | The peer lost routes, or a policy changed |
 | An increase of `bloodybgp_peer_tx_overflow_drops_total` | The peer reads messages too slowly |

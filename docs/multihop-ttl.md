@@ -14,6 +14,7 @@ You cannot use the two settings together.
 
 - BloodyBGP sends packets with TTL 1 to an external peer. The peer must be on the same network.
 - BloodyBGP does not change the TTL for an internal peer.
+- A dynamic neighbor with an unknown AS number starts as an external peer. Refer to [Peer groups and dynamic neighbors](peer-groups.md#accept-all-as-numbers).
 
 ## Connect to a peer behind other routers
 
@@ -33,7 +34,7 @@ Do the same on the other router.
 
 ## Use TTL security
 
-TTL security (GTSM, RFC 5082) sends packets with TTL 255. It accepts only packets that have a high TTL. An attacker on a distant network cannot make such packets.
+TTL security (GTSM, RFC 5082) sends packets with TTL 255. It accepts only packets that have a high TTL. An attacker on a distant network cannot make such packets. BloodyBGP examines the start of the connection also.
 
 > **Note:** TTL security operates only on Linux.
 

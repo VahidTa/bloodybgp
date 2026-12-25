@@ -13,12 +13,14 @@ The configuration file is a JSON file. Give its path when you start the daemon:
 - `./` tells the shell that the program is in the current folder. If you [installed the programs](installation.md#install-the-programs), write `bloodybgp` without `./`.
 - `/etc/bloodybgp/config.json` is an example. Use the path of your file.
 
-Every field has a default value, but a peer must have `peer_ip` and `remote_as`. The file [`examples/bloodybgp.json`](https://github.com/VahidTa/bloodybgp/blob/main/examples/bloodybgp.json) is a complete example.
+Every field has a default value, but a peer must have `peer_ip` and `remote_as`, or `interface`. The `remote_as` can also come from a [peer group](peer-groups.md). The file [`examples/bloodybgp.json`](https://github.com/VahidTa/bloodybgp/blob/main/examples/bloodybgp.json) is a complete example.
 
 | Section | Contents |
 |---|---|
 | `global` | The settings of the daemon |
 | `peers` | A list of peers |
+| `peer_groups` | A list of [peer groups](peer-groups.md) with `name` and peer settings |
+| `dynamic_neighbors` | A list of [prefixes](peer-groups.md#dynamic-neighbors) with `prefix` and `peer_group` |
 | `prefix_sets`, `policies` | Refer to [Route policies](route-policies.md) |
 | `global_import_policies`, `global_export_policies` | Policies for the peers that do not have their own policies |
 | `default_import_accept`, `default_export_accept` | The result when no global policy makes a decision. The default is `true` |
@@ -50,7 +52,9 @@ An environment variable has priority over the configuration file.
 | `BLOODYBGP_EBGP_REQUIRES_POLICY` | `ebgp_requires_policy` | `false` | External peers must have a policy (RFC 8212) |
 | `--graceful-restart`, `-r`, `BLOODYBGP_GRACEFUL_RESTART` | `graceful_restart` | `false` | Refer to [Graceful Restart](graceful-restart.md) |
 | `BLOODYBGP_KERNEL_ROUTES` | `enabled` in `kernel` | `false` | Install routes in the Linux kernel. Refer to [System routes](system-routes.md) |
+| – | `max_dynamic_neighbors` | `100` | Maximum number of [dynamic neighbors](peer-groups.md#dynamic-neighbors). `0` is no limit |
 | – | `gr_deferral_time` | `360` | Maximum time in seconds to hold the routes after a restart |
+| – | `gr_stale_time` | `360` | Maximum time in seconds to wait for End-of-RIB of a peer that came back |
 
 To accept connections on all IPv4 and IPv6 addresses, use the listen address `::`.
 
@@ -63,27 +67,39 @@ The column "New session" tells you if a change with `bldctl neighbor update` res
 | Field | Default | New session | Function |
 |---|---|---|---|
 | `peer_ip` | – | – | IPv4 or IPv6 address of the peer |
-| `remote_as` | – | yes | AS number of the peer |
+| `interface` | – | – | Interface of the peer, as an alternative to `peer_ip`. Refer to [Unnumbered peers](unnumbered.md) |
+| `remote_as` | – | yes | AS number of the peer. Optional with `interface` |
+| `peer_group` | none | – | [Peer group](peer-groups.md) that gives the other settings |
 | `peer_port` | `1790` | no | BGP port of the peer. The standard port is 179 |
 | `passive` | `true` | no | If `true`, the daemon waits for a connection from the peer |
 | `hold_time` | `90` | yes | Maximum time in seconds between two messages. Use 0 or a minimum of 3 |
 | `description` | empty | no | Text for the operator |
 | `admin_down` | `false` | – | If `true`, the peer is disabled |
 | `rr_client` | `false` | yes | The peer is a client of this route reflector |
+| `route_server_client` | `false` | yes | The peer is a client of this [route server](route-server.md) |
 | `import_policies`, `export_policies` | none | no | Names of the policies |
 | `default_import_accept`, `default_export_accept` | `true` | no | The result when no policy makes a decision |
 | `max_prefixes` | `0` | no | Maximum number of prefixes from the peer. `0` is no limit |
-| `max_tx_bytes` | `16777216` | no | Maximum quantity of data that waits for the peer |
+| `max_tx_bytes` | `16777216` | no | Maximum number of bytes that wait for the peer. Refer to [Large tables](limits.md#large-tables) |
 | `families` | none | yes | More address families. Refer to [Address families](address-families.md) |
 | `flowspec_validate` | `true` | no | Compare flowspec rules with the unicast routes |
 | `prefix_sid` | `false` | no | Exchange the Prefix-SID attribute with an external peer |
 | `next_hop` | empty | no | `self` or `unchanged`, for the VPN, EVPN, and BGP-LS routes |
 | `gr_enabled` | `false` | yes | Use Graceful Restart |
 | `gr_restart_time` | `120` | yes | Restart time in seconds. The maximum is 4095 |
+| `gr_notification` | `false` | yes | Graceful Restart also [after a NOTIFICATION message](graceful-restart.md#after-a-notification-message). It needs `gr_enabled` |
+| `llgr_enabled` | `false` | yes | Use [Long-Lived Graceful Restart](graceful-restart.md#long-lived-graceful-restart). It needs `gr_enabled` |
+| `llgr_families` | none | yes | Address families for Long-Lived Graceful Restart. `llgr_enabled` needs a minimum of one |
+| `llgr_stale_time` | `86400` | yes | Time in seconds for long-lived `stale` routes. The maximum is 16777215 |
 | `add_path_send`, `add_path_recv` | `false` | yes | Send or receive more than one path for a prefix (RFC 7911) |
 | `add_path_max_paths` | `4` | yes | Maximum number of paths for a prefix |
+| `extended_next_hop` | `false` | yes | Use IPv6 next hops for IPv4 routes. Always on with `interface`. Refer to [Unnumbered peers](unnumbered.md#ipv4-routes-with-an-ipv6-next-hop) |
 | `auth_password` | none | yes | Refer to [TCP MD5 passwords](tcp-md5.md) |
 | `multihop_ttl`, `ttl_security` | `0` | yes | Refer to [Multihop and TTL security](multihop-ttl.md) |
+| `bfd` | `false` | no | Find path failures fast. Refer to [BFD](bfd.md) |
+| `bfd_min_tx_ms`, `bfd_min_rx_ms` | `1000` | no | Minimum time between BFD packets, in milliseconds |
+| `bfd_multiplier` | `3` | no | Number of lost BFD packets that is a failure |
+| `bfd_multihop` | `false` | no | Use BFD for a peer behind other routers |
 
 IPv4 unicast and IPv6 unicast are always enabled.
 
@@ -101,6 +117,7 @@ BloodyBGP examines the full file first. If there is an error, nothing changes.
 A reload has these results:
 
 - BloodyBGP adds the new peers and removes the peers that are not in the file.
+- A dynamic neighbor stays if the same group still has its prefix.
 - A session stays up if its peer did not change.
 - A change of `remote_as`, `auth_password`, `multihop_ttl`, or `ttl_security` resets the session.
 - A change of `hold_time`, `families`, Graceful Restart, or ADD-PATH starts with the next session.
@@ -118,7 +135,7 @@ Routes that you added stay after a reload, but not after a restart.
 bldctl config show > config.json
 ```
 
-The export does not contain passwords or the token. Add them again before you start a daemon with this file.
+The export does not contain passwords or the token. Add them again before you start a daemon with this file. It also does not contain [dynamic neighbors](peer-groups.md#dynamic-neighbors), but it contains their prefixes.
 
 ## Require policies for external peers
 

@@ -1,0 +1,372 @@
+/// Dynamic neighbors: which address gets one, any AS, limits, timeouts, removal, reload and keys.
+namespace bloodybgp
+
+const DN_CONFIG: str = r#"{
+  "global": {"local_as": 65001, "router_id": "1.1.1.1"},
+  "peer_groups": [
+    {"name": "wide", "description": "wide"},
+    {"name": "lab", "remote_as": 65002, "description": "lab", "passive": false, "gr_enabled": true}
+  ],
+  "dynamic_neighbors": [
+    {"prefix": "10.0.0.0/8", "peer_group": "wide"}, {"prefix": "10.1.0.0/16", "peer_group": "lab"},
+    {"prefix": "2001:db8::/32", "peer_group": "wide"}, {"prefix": "::/0", "peer_group": "lab"}
+  ]
+}"#
+
+fn dn_daemon() -> DaemonState fails { std.Malformed, std.json.Bad } {
+    pg_daemon(DN_CONFIG)?
+}
+
+/// A connection from `ip`. The group of its neighbor, or an empty string if it was refused.
+fn dn_connect(mut d: DaemonState, ip: str, now: u64) -> str {
+    let a: RemotePeerAddr = if (try parse_ipv6(ip)) is .Ok(v6) { .V6(v6) } else { .V4(parse_ipv4(ip) ?? 0u32) }
+    match d.accept_incoming_addr(a, now) {
+        .Accepted { .. } => match d.find_peer_index_remote(a) {
+            .Some(i) => d.peers[i].config.description.clone(),
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+/// Bring the only neighbor of `d` from OpenSent to Established.
+fn dn_open(mut d: DaemonState, open: OpenMessage, now: u64) {
+    let key: u32 = d.peers[0u64].config.peer_ip
+    let _ = d.on_peer_message(key, .Open(open.clone()), now)
+    let _ = d.on_peer_message(key, .Keepalive, now)
+}
+
+/// `(code, subcode)` of the NOTIFICATION in `msgs`.
+fn dn_notif(msgs: Vec<BgpMessage>) -> (u8, u8) {
+    for m in msgs {
+        if m is .Notification(n) { return (n.code, n.subcode) }
+    }
+    (0u8, 0u8)
+}
+
+test "dynamic neighbor: the longest prefix decides, and nobody else gets in" {
+    let d: DaemonState = dn_daemon()?
+    assert dn_connect(mut d, "10.1.2.3", 1u64) == "lab"
+    assert dn_connect(mut d, "10.2.2.3", 1u64) == "wide"
+    assert dn_connect(mut d, "2001:db8::9", 1u64) == "wide"
+    assert dn_connect(mut d, "2001:db9::9", 1u64) == "lab"
+    assert d.peers.len() == 4u64
+    // Passive, whatever the group says: its port is not known to listen.
+    assert d.peers[0u64].dynamic && d.peers[0u64].config.passive && d.peers[0u64].config.remote_as == 65002u32
+    assert d.take_dial_candidate_addr(1_000_000u64) is .None
+    assert dn_connect(mut d, "11.0.0.1", 1u64) == ""
+    assert dn_connect(mut d, "0.0.0.0", 1u64) == ""
+    // Link-local addresses mean nothing without their interface; and we are not our own neighbor.
+    assert dn_connect(mut d, "fe80::1", 1u64) == ""
+    d.local.router_id = parse_ipv4("10.9.9.9")?
+    assert dn_connect(mut d, "10.9.9.9", 1u64) == ""
+    assert d.peers.len() == 4u64
+    // The second connection of an address does not make a second neighbor.
+    let a: RemotePeerAddr = .V4(parse_ipv4("10.2.2.3")?)
+    assert d.accept_incoming_addr(a, 2u64) is .CollisionCandidate { .. }
+    assert d.peers.len() == 4u64
+}
+
+test "dynamic neighbor: a prefix is checked and put in its shortest form" {
+    for (prefix, want) in [("10.1.2.3/8", "10.0.0.0/8"), ("0.0.0.0/0", "0.0.0.0/0"), ("10.0.0.1/32", "10.0.0.1/32"), ("2001:DB8::1/33", "2001:db8::/33"), ("::/0", "::/0")] {
+        assert parse_dynamic_neighbor(DynamicNeighbor { prefix: prefix.clone(), peer_group: "g" }) is .Ok(p) && p.to_cidr() == want
+    }
+    for bad in ["", "10.0.0.0", "10.0.0.0/", "10.0.0.0/33", "10.0.0.0/-1", "10.0.0/8", "::/129", "x/8", "fe80::/10", "fe80::1/128", "::ffff:10.0.0.0/104", "10.0.0.0/8/8"] {
+        assert parse_dynamic_neighbor(DynamicNeighbor { prefix: bad.clone(), peer_group: "g" }) is .Err((c, _)) && c == "invalid_prefix"
+    }
+    assert parse_dynamic_neighbor(DynamicNeighbor { prefix: "10.0.0.0/8", peer_group: "" }) is .Err(_)
+}
+
+test "dynamic neighbor: without an AS in the group the OPEN decides between iBGP and eBGP" {
+    for (asn, internal) in [(65001u32, true), (65009u32, false), (4_200_000_001u32, false)] {
+        let d: DaemonState = dn_daemon()?
+        d.ebgp_requires_policy = true
+        assert dn_connect(mut d, "10.2.0.1", 1u64) == "wide"
+        assert d.peers[0u64].config.socket_policy(65001u32).ttl == 1u8
+        let key: u32 = d.peers[0u64].config.peer_ip
+        assert d.list_peers()[0u64].remote_as == 0u32 && d.learned_ttl(key) == 0u8
+        dn_open(mut d, OpenMessage.new(asn, 90u16, key), 2u64)
+        assert d.peers[0u64].fsm.state is .Established && d.peers[0u64].fsm.is_ibgp() == internal
+        assert d.list_peers()[0u64].remote_as == asn && d.list_peers()[0u64].is_ibgp == internal
+        // The AS number belongs to the session, not to the configuration.
+        assert d.peers[0u64].config.remote_as == 0u32
+        // An internal neighbor may be several hops away.
+        assert d.learned_ttl(key) == (if internal { 64u8 } else { 0u8 })
+        // RFC 8212 applies to external neighbors only.
+        assert d.import_blocked_by_rfc8212(0u64) == !internal && d.export_blocked_by_rfc8212(0u64) == !internal
+        // Routes are filed as internal or external, too.
+        d.ebgp_requires_policy = false
+        let _ = d.on_peer_message(key, regr_upd(parse_prefix("203.0.113.0/24")?, [asn], key), 3u64)
+        if !internal { assert d.rib.loc_rib()[0u64].peer_ip == key && !d.rib.loc_rib()[0u64].is_ibgp }
+    }
+}
+
+test "OPEN: AS 0 is refused with Bad Peer AS, also where any AS is accepted (RFC 7607 section 2)" {
+    for (field, cap) in [(0u16, 65009u32), (0u16, 65002u32), (23_456u16, 0u32)] {
+        for ip in ["10.2.0.1", "10.1.0.1"] {
+            let d: DaemonState = dn_daemon()?
+            assert dn_connect(mut d, ip, 1u64) != ""
+            let key: u32 = d.peers[0u64].config.peer_ip
+            let open: OpenMessage = OpenMessage.new(65002u32, 90u16, key)
+            open.my_as = field
+            open.capabilities = [.FourOctetAs { asn: cap }]
+            assert dn_notif(d.on_peer_message(key, .Open(open), 2u64)) == (ERR_OPEN, OPEN_SUB_BAD_PEER_AS)
+            assert d.peers[0u64].fsm.state is .Idle
+        }
+    }
+    // An AS that the group does name still has to match, and so does the rest of the OPEN.
+    let d: DaemonState = dn_daemon()?
+    assert dn_connect(mut d, "10.1.0.1", 1u64) == "lab"
+    let key: u32 = d.peers[0u64].config.peer_ip
+    assert dn_notif(d.on_peer_message(key, .Open(OpenMessage.new(65003u32, 90u16, key)), 2u64)) == (ERR_OPEN, OPEN_SUB_BAD_PEER_AS)
+    // RFC 6286 section 2.2: our own identifier is wrong only for an internal neighbor.
+    for (asn, want) in [(65001u32, (ERR_OPEN, OPEN_SUB_BAD_BGP_ID)), (65002u32, (0u8, 0u8))] {
+        let e: DaemonState = dn_daemon()?
+        assert dn_connect(mut e, "10.2.0.1", 1u64) == "wide"
+        assert dn_notif(e.on_peer_message(e.peers[0u64].config.peer_ip, .Open(OpenMessage.new(asn, 90u16, 0x01010101u32)), 2u64)) == want
+    }
+}
+
+test "dynamic neighbor: gone soon after its session, and back with another AS" {
+    let d: DaemonState = dn_daemon()?
+    assert dn_connect(mut d, "10.2.0.1", 1u64) == "wide"
+    let key: u32 = d.peers[0u64].config.peer_ip
+    dn_open(mut d, OpenMessage.new(65009u32, 90u16, key), 2u64)
+    let _ = d.on_peer_message(key, regr_upd(parse_prefix("203.0.113.0/24")?, [65009u32], key), 3u64)
+    d.reap_dynamic_neighbors(100_000u64)
+    assert d.peers.len() == 1u64 && d.rib.prefix_count() == 1u64
+    d.on_peer_disconnected(key, 100_000u64)
+    assert d.rib.prefix_count() == 0u64
+    d.reap_dynamic_neighbors(100_000u64)
+    // For a moment it still shows why the session ended.
+    assert d.list_peers()[0u64].last_error == TCP_FAILED
+    // Back in time: the same neighbor, and nothing binds it to the AS from before.
+    assert dn_connect(mut d, "10.2.0.1", 101_000u64) == "wide"
+    dn_open(mut d, OpenMessage.new(65010u32, 90u16, key), 101_000u64)
+    assert d.peers[0u64].fsm.state is .Established && d.peers[0u64].fsm.remote_as == 65010u32
+    d.reap_dynamic_neighbors(200_000u64)
+    assert d.peers.len() == 1u64
+    d.on_peer_disconnected(key, 200_000u64)
+    d.reap_dynamic_neighbors(200_000u64)
+    d.reap_dynamic_neighbors(204_999u64)
+    assert d.peers.len() == 1u64
+    d.reap_dynamic_neighbors(205_000u64)
+    assert d.peers.is_empty()
+}
+
+/// A dynamic neighbor of AS 65002 that lost its connection at 1 s, with one route kept for 60 s.
+fn dn_restarting() -> DaemonState fails { std.Malformed, std.json.Bad } {
+    let d: DaemonState = dn_daemon()?
+    d.peer_groups[0u64].settings.gr_enabled = .Some(true)
+    let _ = dn_connect(mut d, "10.2.0.1", 1u64)
+    let key: u32 = d.peers[0u64].config.peer_ip
+    dn_open(mut d, gr_open(key, 0u16), 2u64)
+    let _ = d.on_peer_message(key, regr_upd(parse_prefix("203.0.113.0/24")?, [65002u32], key), 3u64)
+    d.on_peer_disconnected(key, 1_000u64)
+    d
+}
+
+test "dynamic neighbor: stays while Graceful Restart keeps its routes, for the same AS only" {
+    let d: DaemonState = dn_restarting()?
+    let key: u32 = d.peers[0u64].config.peer_ip
+    for t in [1_000u64, 30_000u64, 60_000u64] {
+        d.sweep_expired_gr(t)
+        d.reap_dynamic_neighbors(t)
+        assert d.peers.len() == 1u64 && d.rib.prefix_count() == 1u64
+    }
+    // Somebody else at this address must not inherit the routes.
+    assert dn_connect(mut d, "10.2.0.1", 60_100u64) == "wide"
+    assert dn_notif(d.on_peer_message(key, .Open(OpenMessage.new(65009u32, 90u16, key)), 60_100u64)) == (ERR_OPEN, OPEN_SUB_BAD_PEER_AS)
+    assert d.rib.prefix_count() == 1u64
+    // The restart time (60 s) runs out: first the routes go, then the neighbor.
+    d.sweep_expired_gr(61_000u64)
+    assert d.rib.prefix_count() == 0u64
+    d.reap_dynamic_neighbors(61_000u64)
+    d.reap_dynamic_neighbors(66_000u64)
+    assert d.peers.is_empty()
+
+    // The right one comes back in time and keeps them.
+    let e: DaemonState = dn_restarting()?
+    assert dn_connect(mut e, "10.2.0.1", 5_000u64) == "wide"
+    dn_open(mut e, gr_open(key, GR_UNICAST), 5_000u64)
+    assert e.peers[0u64].fsm.state is .Established && e.rib.prefix_count() == 1u64
+}
+
+test "dynamic neighbor: the limit holds, and a place that becomes free is used again" {
+    let d: DaemonState = dn_daemon()?
+    assert d.dynamic.max == 100u32
+    d.dynamic.max = 3u32
+    for i in 1u64..=3u64 { assert dn_connect(mut d, "10.2.0.$i", 1u64) == "wide" }
+    for i in 4u64..=50u64 { assert dn_connect(mut d, "10.2.0.$i", 1u64) == "" }
+    // One line in the log, not one for each attempt.
+    assert d.peers.len() == 3u64 && d.log_lines.len() == 1u64 && d.log_lines[0u64].contains("max_dynamic_neighbors")
+    // Configured neighbors do not count.
+    assert d.add_neighbor(AddPeerRequest { peer_ip: "10.3.0.1", remote_as: 65003u32 }) is .Ok(_)
+    d.on_peer_disconnected(d.peers[0u64].config.peer_ip, 2u64)
+    d.reap_dynamic_neighbors(2u64)
+    d.reap_dynamic_neighbors(5_002u64)
+    assert dn_connect(mut d, "10.2.0.9", 5_002u64) == "wide" && dn_connect(mut d, "10.2.0.10", 5_002u64) == ""
+    d.dynamic.max = 0u32
+    for i in 100u64..250u64 { assert dn_connect(mut d, "10.2.1.$i", 1u64) == "wide" }
+}
+
+test "dynamic neighbor: a silent or half-open connection does not last" {
+    let d: DaemonState = dn_daemon()?
+    assert dn_connect(mut d, "10.2.0.1", 0u64) == "wide"
+    let key: u32 = d.peers[0u64].config.peer_ip
+    assert !d.on_peer_timer_tick(key, 14_999u64, 0u64, 0u64).1
+    let (msgs, close, _): (Vec<BgpMessage>, bool, bool) = d.on_peer_timer_tick(key, 15_000u64, 0u64, 0u64)
+    assert close && dn_notif(msgs) == (ERR_HOLD_TIMER, 0u8)
+    assert d.candidate_hold_ms(key) == 15_000u64
+    // An OPEN and then silence, with every hold time: none, long, and shorter than the limit.
+    for (hold, end) in [(0u16, 15_000u64), (65_535u16, 15_000u64), (9u16, 9_000u64)] {
+        let e: DaemonState = dn_daemon()?
+        assert dn_connect(mut e, "10.2.0.1", 0u64) == "wide"
+        e.peers[0u64].fsm.configured_hold_time = 65_535u16
+        let _ = e.on_peer_message(key, .Open(OpenMessage.new(65009u32, hold, key)), 0u64)
+        assert e.peers[0u64].fsm.state is .OpenConfirm
+        assert !e.on_peer_timer_tick(key, end - 1u64, 0u64, end).1 && e.on_peer_timer_tick(key, end, 0u64, end).1
+    }
+    // Once up, the agreed hold time counts; a hold time of 0 means no timer (RFC 4271 section 4.2).
+    let f: DaemonState = dn_daemon()?
+    assert dn_connect(mut f, "10.2.0.1", 0u64) == "wide"
+    dn_open(mut f, OpenMessage.new(65009u32, 0u16, key), 0u64)
+    assert !f.on_peer_timer_tick(key, 10_000_000u64, 0u64, 0u64).1
+    // A configured neighbor keeps the 4 minutes that RFC 4271 suggests.
+    assert f.add_neighbor(AddPeerRequest { peer_ip: "10.3.0.1", remote_as: 65003u32 }) is .Ok(i) && f.peers[i].fsm.state is .Idle
+    let _ = f.on_peer_connected(parse_ipv4("10.3.0.1")?, 0u64)
+    assert !f.on_peer_timer_tick(parse_ipv4("10.3.0.1")?, 239_999u64, 0u64, 0u64).1
+}
+
+test "dynamic neighbor: not exported, and a reload keeps it while its prefix and group remain" {
+    let d: DaemonState = dn_daemon()?
+    assert dn_connect(mut d, "10.2.0.1", 1u64) == "wide"
+    let key: u32 = d.peers[0u64].config.peer_ip
+    dn_open(mut d, OpenMessage.new(65009u32, 90u16, key), 2u64)
+    let text: str = std.json.encode<DaemonConfig>(export_daemon_config(d))
+    assert export_daemon_config(d).peers.is_empty()
+    let up: fn(DaemonState) -> bool = { d => d.peers.len() == 1u64 && d.peers[0u64].fsm.state is .Established && d.peers[0u64].dynamic }
+    assert pg_reload(mut d, text)? is .Ok(s) && s.peers_updated == 0u64 && s.peers_removed == 0u64
+    assert up(d)
+    // Changed settings of the group arrive.
+    assert pg_reload(mut d, DN_CONFIG.replace(r#""description": "wide""#, r#""description": "other", "max_prefixes": 5"#))? is .Ok(_)
+    assert up(d) && d.peers[0u64].config.description == "other" && d.peers[0u64].config.max_prefixes == 5u64 && d.peers[0u64].config.remote_as == 0u32
+    // Another group owns the address now: the old neighbor goes.
+    assert pg_reload(mut d, DN_CONFIG.replace("10.1.0.0/16", "10.2.0.0/16"))? is .Ok(s2) && s2.peers_removed == 1u64
+    assert d.peers.is_empty()
+    // The same without any prefix, and with a neighbor of that address in the configuration.
+    let e: DaemonState = dn_daemon()?
+    assert dn_connect(mut e, "10.2.0.1", 1u64) == "wide"
+    assert pg_reload(mut e, r#"{"peers":[{"peer_ip":"10.2.0.1","remote_as":65009}]}"#)? is .Ok(_)
+    assert e.peers.len() == 1u64 && !e.peers[0u64].dynamic && e.peers[0u64].config.remote_as == 65009u32
+    assert pg_reload(mut e, "{}")? is .Ok(_)
+    assert e.peers.is_empty()
+}
+
+test "dynamic neighbor: deleting the prefix leaves the session alone, but not the next one" {
+    let d: DaemonState = dn_daemon()?
+    assert dn_connect(mut d, "10.2.0.1", 1u64) == "wide"
+    let key: u32 = d.peers[0u64].config.peer_ip
+    dn_open(mut d, OpenMessage.new(65009u32, 90u16, key), 2u64)
+    assert d.delete_dynamic_prefix("10.0.0.0/8", "lab") is .Some((c, _)) && c == "not_found"
+    assert d.delete_dynamic_prefix("10.0.0.0/8", "wide") is .None
+    assert d.peers[0u64].fsm.state is .Established
+    d.on_peer_disconnected(key, 3u64)
+    assert dn_connect(mut d, "10.2.0.1", 4u64) == "" && d.peers.is_empty()
+    // The address moves to another group: the next connection has the settings of that one.
+    assert dn_connect(mut d, "2001:db8::1", 5u64) == "wide"
+    d.on_peer_disconnected(d.peers[0u64].config.peer_ip, 6u64)
+    assert d.add_dynamic_prefix(DynamicNeighbor { prefix: "2001:db8::/48", peer_group: "lab" }) is .None
+    assert dn_connect(mut d, "2001:db8::1", 7u64) == "lab" && d.peers.len() == 1u64
+}
+
+test "dynamic neighbor: what the operator can do with it" {
+    let d: DaemonState = dn_daemon()?
+    assert dn_connect(mut d, "10.2.0.1", 1u64) == "wide"
+    let key: u32 = d.peers[0u64].config.peer_ip
+    dn_open(mut d, OpenMessage.new(65009u32, 90u16, key), 2u64)
+    // Settings change through the group.
+    assert d.change_neighbor(0u64, UpdatePeerRequest { hold_time: .Some(30u16) }, 3u64) is .Err((c, _)) && c == "dynamic_neighbor"
+    assert d.set_peer_group("wide", UpdatePeerRequest { max_prefixes: .Some(4u64), description: .Some("wide") }, false, 4u64) == .Ok(GroupChange {})
+    assert d.peers[0u64].config.max_prefixes == 4u64 && d.peers[0u64].config.passive && d.peers[0u64].fsm.state is .Established
+    assert d.delete_peer_group("wide") is .Some(_)
+    // Disabled stays disabled: the neighbor is not forgotten and created again.
+    assert d.disable_peer(key, 5u64)
+    d.reap_dynamic_neighbors(10u64)
+    d.reap_dynamic_neighbors(100_000u64)
+    assert dn_connect(mut d, "10.2.0.1", 100_000u64) == "" && d.peers.len() == 1u64
+    assert d.enable_peer(key)
+    d.reap_dynamic_neighbors(100_001u64)
+    d.reap_dynamic_neighbors(105_001u64)
+    assert d.peers.is_empty()
+    // A configured neighbor takes the place of a dynamic one.
+    assert dn_connect(mut d, "10.2.0.1", 200_000u64) == "wide"
+    assert d.add_neighbor(AddPeerRequest { peer_ip: "10.2.0.1", remote_as: 65009u32 }) is .Ok(0u64)
+    assert d.peers.len() == 1u64 && !d.peers[0u64].dynamic
+}
+
+test "dynamic neighbor: the listener gets a key for the prefix, and TTL security counts" {
+    // struct tcp_md5sig in <linux/tcp.h>: flags at 128, prefix length at 129.
+    let net: std.sys.SocketAddr = parse_ip_socket_addr("10.1.0.0", 0u16)?
+    for (v6, at) in [(false, 4u64), (true, 20u64)] {
+        let raw: Vec<u8> = encode_tcp_md5sig_prefix(net, 16u8, PeerSecret.new("abc"), v6)
+        assert raw.len() == 216u64 && raw[128u64] == 1u8 && raw[129u64] == 16u8 && raw[130u64] == 3u8
+        assert raw[at] == 10u8 && raw[at + 1u64] == 1u8 && raw[136u64] == 97u8
+        let one: Vec<u8> = encode_tcp_md5sig(net, PeerSecret.new("abc"), v6)
+        assert one[128u64] == 0u8 && one[129u64] == 0u8
+    }
+    let d: DaemonState = dn_daemon()?
+    assert d.md5_keys().is_empty() && !d.uses_ttl_security()
+    // Set directly, because other systems than Linux refuse both settings.
+    d.peer_groups[0u64].settings.auth_password = .Some("abc")
+    d.peer_groups[0u64].settings.ttl_security = .Some(254u8)
+    let keys: Vec<Md5Key> = d.md5_keys()
+    assert keys.len() == 2u64 && d.uses_ttl_security()
+    assert keys[0u64].addr == net.clone() || keys[0u64].prefix_len == .Some(8u8)
+    assert keys[1u64].prefix_len == .Some(32u8) && keys[0u64].secret == PeerSecret.new("abc")
+}
+
+/// Connect to a daemon with this configuration and send an OPEN of AS `asn` and a KEEPALIVE. Returns the
+/// number of neighbors and of established sessions after a moment.
+fn dn_live(cfg: str, addr: str, asn: u32) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Random, SockOptBytes, BfdSys } {
+    let .Ok(bind) = (try parse_ip_socket_addr(addr, 0u16)) else { return (99u64, 0u64) }
+    let .Ok(listener) = (try std.sys.Net.listen(bind, std.sys.ListenOptions {})) else { return (99u64, 0u64) }
+    defer std.sys.Net.close_quiet(move listener)
+    let port: Option<u16> = try std.sys.Net.local_port(listener)
+    let .Ok(to) = (try parse_ip_socket_addr(addr, port ?? 0u16)) else { return (99u64, 0u64) }
+    let made: Option<DaemonState> = try pg_daemon(cfg)
+    let .Some(d) = made else { return (99u64, 0u64) }
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(move d)
+    defer release_daemon_store(move store)
+    let got: (u64, u64) = (0u64, 0u64)
+    scope {
+        let eng = fork { run_bgp_engine(store.share(), listener, 5i64) }
+        if (try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))) is .Ok(client) {
+            let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_message(.Open(OpenMessage.new(asn, 90u16, 0x02020202u32)), true, mut tx)
+            encode_message(.Keepalive, true, mut tx)
+            let _ = try std.sys.Net.send(client, tx.view_of())
+            for _ in 0u64..60u64 {
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+                got = std.sync.Shared.with_mutex(store, { d => (d.peers.len(), d.status().established_count) })
+                if got.1 == 1u64 { break }
+            }
+            std.sys.Net.close_quiet(move client)
+        }
+        std.tasks.Task.cancel(move eng)
+    }
+    got
+}
+
+test "dynamic neighbor: a live connection makes the neighbor and the session" {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
+        let cfg: str = r#"{"peer_groups":[{"name":"g"},{"name":"h","remote_as":65002}],"dynamic_neighbors":[{"prefix":"PREFIX","peer_group":"GROUP"}]}"#
+        let any: str = cfg.replace("PREFIX", "127.0.0.0/8").replace("GROUP", "g")
+        assert dn_live(any, "127.0.0.1", 65009u32) == (1u64, 1u64)
+        // Internal: the TTL is changed on the running connection.
+        assert dn_live(any, "127.0.0.1", 65001u32) == (1u64, 1u64)
+        assert dn_live(cfg.replace("PREFIX", "::1/128").replace("GROUP", "g"), "::1", 65009u32) == (1u64, 1u64)
+        assert dn_live(cfg.replace("PREFIX", "127.0.0.0/8").replace("GROUP", "h"), "127.0.0.1", 65009u32).1 == 0u64
+        assert dn_live(cfg.replace("PREFIX", "10.0.0.0/8").replace("GROUP", "g"), "127.0.0.1", 65009u32) == (0u64, 0u64)
+    }
+}

@@ -204,23 +204,26 @@ pub fn OpenMessage.gr_family_masks(m: OpenMessage) -> (u16, u16) {
 /// Restart State bit of the Graceful Restart capability (RFC 4724 §3), within its four flag bits.
 pub const GR_FLAG_RESTARTING: u8 = 0x8u8
 
-/// `true` if the sender says it has restarted.
-pub fn OpenMessage.gr_restarting(m: OpenMessage) -> bool {
+/// Graceful Notification bit next to it (RFC 8538 §2).
+pub const GR_FLAG_NOTIFICATION: u8 = 0x4u8
+
+/// `true` if the sender set `bit` in the Graceful Restart capability.
+pub fn OpenMessage.gr_flag(m: OpenMessage, bit: u8) -> bool {
     let on: bool = false
     for cap in m.capabilities {
         if cap is .GracefulRestart { restart_flags, .. } {
-            on = (restart_flags & GR_FLAG_RESTARTING) != 0u8
+            on = (restart_flags & bit) != 0u8
         }
     }
     on
 }
 
-/// Set the Restart State bit.
-pub fn OpenMessage.set_gr_restarting(mut m: OpenMessage) {
+/// Set `bit` in the Graceful Restart capability.
+pub fn OpenMessage.set_gr_flag(mut m: OpenMessage, bit: u8) {
     let caps: Vec<Capability> = []
     for cap in m.capabilities {
         if cap is .GracefulRestart { restart_flags, restart_time, afis } {
-            caps.push(.GracefulRestart { restart_flags: restart_flags | GR_FLAG_RESTARTING, restart_time, afis: afis.clone() })
+            caps.push(.GracefulRestart { restart_flags: restart_flags | bit, restart_time, afis: afis.clone() })
         } else {
             caps.push(cap.clone())
         }

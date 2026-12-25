@@ -74,14 +74,14 @@ pub fn RibTable.apply_next_hops(mut t: RibTable, results: Map<IpKey, bool>, touc
     let changed: Map<IpKey, bool> = t.track.learn(results)
     if changed.is_empty() && touched.is_empty() { return hit }
     let (best4, moved4): (Vec<Prefix>, Vec<Prefix>) = t.v4.update_next_hops(
-        { ip => changed.lookup(IpKey.v4(ip)) },
-        { ip => touched.contains(IpKey.v4(ip)) },
+        { a => changed.lookup(v4_hop_key(a)) },
+        { a => touched.contains(v4_hop_key(a)) },
     )
     hit.best_v4 = best4
     hit.moved_v4 = moved4
     let (best6, moved6): (Vec<Ipv6Prefix>, Vec<Ipv6Prefix>) = t.v6.update_next_hops(
-        { ip => changed.lookup(IpKey.v6(ip).unmapped()) },
-        { ip => touched.contains(IpKey.v6(ip).unmapped()) },
+        { a => changed.lookup(v6_hop_key(a)) },
+        { a => touched.contains(v6_hop_key(a)) },
     )
     hit.best_v6 = best6
     hit.moved_v6 = moved6
@@ -152,8 +152,8 @@ fn NextHopTracker.keep(mut t: NextHopTracker, used: Set<IpKey>) {
 
 pub fn RibTable.next_hops(t: RibTable) -> Vec<IpKey> {
     let all: Set<IpKey> = Set.new<IpKey>()
-    for ip in t.v4.next_hops() { let _ = all.insert(IpKey.v4(ip)) }
-    for ip in t.v6.next_hops() { let _ = all.insert(IpKey.v6(ip).unmapped()) }
+    for ip in t.v4.next_hops({ a => v4_hop_key(a) }) { let _ = all.insert(ip) }
+    for ip in t.v6.next_hops({ a => v6_hop_key(a) }) { let _ = all.insert(ip) }
     all.items()
 }
 

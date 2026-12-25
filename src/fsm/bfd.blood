@@ -1,0 +1,247 @@
+/// The BFD state machine for one session (RFC 5880): asynchronous mode, without the Echo function,
+/// authentication, or Demand mode of our own. It has no sockets and no clock; times are microseconds.
+namespace bloodybgp
+
+/// Slowest allowed "Desired Min TX Interval" while a session is not Up (RFC 5880 §6.8.3).
+pub const BFD_SLOW_TX_US: u32 = 1_000_000u32
+
+/// What the configuration sets: bfd.DesiredMinTxInterval, bfd.RequiredMinRxInterval, bfd.DetectMult.
+@derive(Copy, Eq, Show)
+pub struct BfdTimers {
+    pub min_tx_us: u32,
+    pub min_rx_us: u32,
+    pub multiplier: u8,
+}
+
+/// Side effect of the state machine.
+@derive(Copy, Eq, Show)
+pub enum BfdAction {
+    Send(BfdPacket),
+    /// `path_failed`: the session was Up and ended for another reason than an AdminDown state, which
+    /// says nothing about the path (RFC 5882 §3.2, §4.2).
+    Changed { from_state: BfdState, to_state: BfdState, path_failed: bool },
+}
+
+/// One session. The names of the RFC variables are in the comments where they differ.
+@derive(Eq, Show)
+pub struct BfdSession {
+    pub state: BfdState = .Down,
+    pub remote_state: BfdState = .Down,
+    pub local_discr: u32,
+    pub remote_discr: u32 = 0u32,
+    pub local_diag: u8 = BFD_DIAG_NONE,
+    pub remote_diag: u8 = BFD_DIAG_NONE,
+    pub timers: BfdTimers,
+    /// New timers that wait for the end of a Poll Sequence (§6.8.3 forbids two at once).
+    pub next_timers: Option<BfdTimers> = .None,
+    /// Last values from the remote system. A multiplier of 0 means that none has arrived.
+    pub remote_min_tx_us: u32 = 0u32,
+    pub remote_min_rx_us: u32 = 1u32,
+    pub remote_multiplier: u8 = 0u8,
+    pub remote_demand: bool = false,
+    /// A Poll Sequence runs; one has ended, but no packet without the Final bit came since.
+    pub polling: bool = false,
+    pub poll_settling: bool = false,
+    /// Old intervals that stay in use until the Poll Sequence ends (§6.8.3); 0 if there are none.
+    pub held_tx_us: u32 = 0u32,
+    pub held_rx_us: u32 = 0u32,
+    pub last_tx_us: Option<u64> = .None,
+    pub last_rx_us: u64 = 0u64,
+    /// When the last packet arrived that left the session Up.
+    pub last_up_us: u64 = 0u64,
+    /// Part of the interval until the next packet, in thousandths, and where it comes from.
+    pub jitter: u64 = 1_000u64,
+    pub rng: std.rand.Rng,
+    pub packets_sent: u64 = 0u64,
+    pub packets_received: u64 = 0u64,
+    /// Path failures, and the time and diagnostic code of the last one.
+    pub failures: u64 = 0u64,
+    pub last_failure_us: u64 = 0u64,
+    pub last_failure_diag: u8 = BFD_DIAG_NONE,
+}
+
+/// A session in Down state. `discr` must be nonzero, unpredictable, and unique on this system (§6.8.1).
+pub fn BfdSession.new(timers: BfdTimers, discr: u32, seed: u64) -> BfdSession {
+    BfdSession { local_discr: discr, timers, rng: std.rand.seeded(seed) }
+}
+
+/// bfd.DesiredMinTxInterval: at least one second while the session is not Up (§6.8.3).
+pub fn BfdSession.desired_min_tx_us(s: BfdSession) -> u32 {
+    if s.state is .Up { s.timers.min_tx_us } else { std.num.max(s.timers.min_tx_us, BFD_SLOW_TX_US) }
+}
+
+/// Agreed transmit interval, before jitter (§6.8.7).
+pub fn BfdSession.tx_interval_us(s: BfdSession) -> u64 {
+    let ours: u32 = if s.held_tx_us != 0u32 { s.held_tx_us } else { s.desired_min_tx_us() }
+    std.num.max(ours, s.remote_min_rx_us).to_u64()
+}
+
+/// Detection Time (§6.8.4); 0 until the first packet from the remote system.
+pub fn BfdSession.detection_us(s: BfdSession) -> u64 {
+    let ours: u32 = if s.held_rx_us != 0u32 { s.held_rx_us } else { s.timers.min_rx_us }
+    s.remote_multiplier.to_u64() * std.num.max(ours, s.remote_min_tx_us).to_u64()
+}
+
+/// Whether periodic packets are allowed (§6.8.7): not if the remote system wants none, and not in its
+/// Demand mode, except for a Poll Sequence.
+fn BfdSession.sends_periodically(s: BfdSession) -> bool {
+    let demand: bool = s.remote_demand && s.state is .Up && s.remote_state is .Up
+    s.remote_min_rx_us != 0u32 && (!demand || s.polling)
+}
+
+/// When the next periodic packet is due. It follows from the last transmission, so that received
+/// packets can neither delay nor repeat it, and a shorter interval applies at once (§6.8.3).
+pub fn BfdSession.next_tx_us(s: BfdSession) -> Option<u64> {
+    if !s.sends_periodically() { return .None }
+    let .Some(last) = s.last_tx_us else { return .Some(0u64) }
+    // Between 75 % and 100 %; at most 90 % with a multiplier of 1, so that the packet is not too late.
+    let jitter: u64 = if s.timers.multiplier == 1u8 { 750u64 + (s.jitter - 750u64) * 3u64 / 5u64 } else { s.jitter }
+    .Some(last + s.tx_interval_us() * jitter / 1_000u64)
+}
+
+/// When the Detection Time ends. In Down state, this is when the remote values become invalid.
+pub fn BfdSession.expiry_us(s: BfdSession) -> Option<u64> {
+    if s.remote_multiplier == 0u8 || s.state is .AdminDown { .None } else { .Some(s.last_rx_us + s.detection_us()) }
+}
+
+fn BfdSession.packet(s: BfdSession) -> BfdPacket {
+    BfdPacket {
+        diag: s.local_diag,
+        state: s.state,
+        multiplier: s.timers.multiplier,
+        my_discr: s.local_discr,
+        your_discr: s.remote_discr,
+        min_tx_us: s.desired_min_tx_us(),
+        min_rx_us: s.timers.min_rx_us,
+    }
+}
+
+/// Send a scheduled packet, or one for a changed state, and start the next interval.
+fn BfdSession.transmit(mut s: BfdSession, now_us: u64, mut out: Vec<BfdAction>) {
+    let p: BfdPacket = s.packet()
+    p.poll = s.polling
+    out.push(.Send(p))
+    s.packets_sent += 1u64
+    s.last_tx_us = .Some(now_us)
+    s.jitter = s.rng.range_u64(750u64, 1_000u64)
+}
+
+fn BfdSession.change_state(mut s: BfdSession, to: BfdState, diag: u8, path_failed: bool, now_us: u64, mut out: Vec<BfdAction>) {
+    let old: BfdState = s.state
+    let old_tx: u32 = s.desired_min_tx_us()
+    s.state = to
+    s.local_diag = diag
+    // The old intervals are only kept in Up state (§6.8.3).
+    s.held_tx_us = 0u32
+    s.held_rx_us = 0u32
+    // Without a remote discriminator, there is no remote system to poll.
+    s.polling = s.remote_discr != 0u32 && (s.polling || s.desired_min_tx_us() != old_tx)
+    if path_failed {
+        s.failures += 1u64
+        s.last_failure_us = now_us
+        s.last_failure_diag = diag
+    }
+    out.push(.Changed { from_state: old, to_state: to, path_failed })
+    // The remote system learns the new state at once (§6.8.7).
+    s.transmit(now_us, mut out)
+}
+
+/// A packet that passed the checks of §6.8.6 and belongs to this session: the rest of that procedure.
+pub fn BfdSession.receive(mut s: BfdSession, p: BfdPacket, now_us: u64, mut out: Vec<BfdAction>) {
+    s.remote_discr = p.my_discr
+    s.remote_state = p.state
+    s.remote_diag = p.diag
+    s.remote_demand = p.demand
+    s.remote_min_rx_us = p.min_rx_us
+    s.remote_min_tx_us = p.min_tx_us
+    s.remote_multiplier = p.multiplier
+    if !p.is_final {
+        s.poll_settling = false
+    } else if s.polling {
+        s.polling = false
+        s.poll_settling = true
+        s.held_tx_us = 0u32
+        s.held_rx_us = 0u32
+    }
+    if s.state is .AdminDown { return }
+    s.packets_received += 1u64
+    s.last_rx_us = now_us
+    match (s.state, p.state) {
+        (.Init | .Up, .AdminDown) => s.change_state(.Down, BFD_DIAG_NEIGHBOR_DOWN, false, now_us, mut out),
+        (.Down, .Down) => s.change_state(.Init, s.local_diag, false, now_us, mut out),
+        // The diagnostic code told why the last session ended; an Up session has no such reason.
+        (.Down, .Init) | (.Init, .Init | .Up) => s.change_state(.Up, BFD_DIAG_NONE, false, now_us, mut out),
+        (.Up, .Down) => s.change_state(.Down, BFD_DIAG_NEIGHBOR_DOWN, true, now_us, mut out),
+        _ => (),
+    }
+    if s.state is .Up { s.last_up_us = now_us }
+    if p.poll {
+        let reply: BfdPacket = s.packet()
+        reply.is_final = true
+        out.push(.Send(reply))
+        s.packets_sent += 1u64
+    }
+    s.apply_next_timers(now_us, mut out)
+}
+
+/// Do what is due: end a session whose Detection Time passed, and send the periodic packet. Hand over
+/// all packets that wait in the socket first.
+pub fn BfdSession.tick(mut s: BfdSession, now_us: u64, mut out: Vec<BfdAction>) {
+    if s.expiry_us() is .Some(at) && now_us >= at {
+        // The remote values were kept for a Detection Time after the last packet (§6.8.1, §6.8.18).
+        s.remote_discr = 0u32
+        s.remote_state = .Down
+        s.remote_demand = false
+        s.remote_min_tx_us = 0u32
+        s.remote_min_rx_us = 1u32
+        s.remote_multiplier = 0u8
+        s.polling = false
+        s.poll_settling = false
+        // A session that ends in Init state was never Up, so no path failed (RFC 5882 §3.3).
+        if s.state is .Init || s.state is .Up { s.change_state(.Down, BFD_DIAG_EXPIRED, s.state is .Up, now_us, mut out) }
+        s.apply_next_timers(now_us, mut out)
+    }
+    if s.next_tx_us() is .Some(at) && now_us >= at { s.transmit(now_us, mut out) }
+}
+
+/// When [[BfdSession.tick]] has something to do next.
+pub fn BfdSession.next_event_us(s: BfdSession) -> u64 {
+    std.num.min(s.next_tx_us() ?? std.u64.MAX, s.expiry_us() ?? std.u64.MAX)
+}
+
+/// Change the timers of a running session. The state does not change (§6.8.3).
+pub fn BfdSession.set_timers(mut s: BfdSession, timers: BfdTimers, now_us: u64, mut out: Vec<BfdAction>) {
+    s.next_timers = if timers == s.timers { .None } else { .Some(timers) }
+    s.apply_next_timers(now_us, mut out)
+}
+
+fn BfdSession.apply_next_timers(mut s: BfdSession, now_us: u64, mut out: Vec<BfdAction>) {
+    if s.polling || s.poll_settling { return }
+    let .Some(next) = s.next_timers else { return }
+    s.next_timers = .None
+    let old: BfdTimers = s.timers
+    let old_tx: u32 = s.desired_min_tx_us()
+    s.timers = next
+    let tx_changed: bool = s.desired_min_tx_us() != old_tx
+    let rx_changed: bool = next.min_rx_us != old.min_rx_us
+    if s.state is .Up {
+        // The remote system must know a longer transmit interval, or a shorter receive interval,
+        // before we use it. Otherwise one of the two Detection Times would end too early.
+        if s.desired_min_tx_us() > old_tx { s.held_tx_us = old_tx }
+        if next.min_rx_us < old.min_rx_us { s.held_rx_us = old.min_rx_us }
+    }
+    if !(tx_changed || rx_changed) || s.remote_discr == 0u32 { return }
+    // The Poll bit goes into the next periodic packets, and no additional packet is sent (§6.5).
+    s.polling = true
+    if !s.sends_periodically() { s.transmit(now_us, mut out) }
+}
+
+/// End the session for administrative reasons (§6.8.16). It keeps sending until the caller drops it.
+pub fn BfdSession.disable(mut s: BfdSession, now_us: u64, mut out: Vec<BfdAction>) {
+    if !(s.state is .AdminDown) { s.change_state(.AdminDown, BFD_DIAG_ADMIN_DOWN, false, now_us, mut out) }
+}
+
+/// Start a session again that [[BfdSession.disable]] ended (§6.8.16).
+pub fn BfdSession.enable(mut s: BfdSession, now_us: u64, mut out: Vec<BfdAction>) {
+    if s.state is .AdminDown { s.change_state(.Down, BFD_DIAG_NONE, false, now_us, mut out) }
+}

@@ -37,6 +37,8 @@ The exit code is 0 if the command is successful. It is 1 if the daemon gives an 
 | `neighbor` | Show all peers |
 | `neighbor <ip>` | Show one peer |
 | `neighbor add <ip> as <asn> [options]` | Add a peer |
+| `neighbor add <ip> --peer-group <name> [options]` | Add a peer to a [peer group](peer-groups.md) |
+| `neighbor add interface <name> [as <asn>] [options]` | Add an [unnumbered peer](unnumbered.md) |
 | `neighbor update <ip> [options]` | Change some settings of a peer |
 | `neighbor del <ip>` | Remove a peer |
 | `neighbor <ip> enable` | Enable a peer |
@@ -51,12 +53,19 @@ The exit code is 0 if the command is successful. It is 1 if the daemon gives an 
 | `neighbor add` and `neighbor update` | Only `neighbor update` | Setting |
 |---|---|---|
 | `as <asn>` | | AS number |
+| `--peer-group <name>` | | [Peer group](peer-groups.md) |
 | `--port <port>` | | BGP port of the peer |
 | `--hold <seconds>` | | Hold time |
 | `--active` | `--passive` | Start the connection, or wait for it |
+| `--extended-next-hop` | `--no-extended-next-hop` | Use [IPv6 next hops](unnumbered.md#ipv4-routes-with-an-ipv6-next-hop) for IPv4 routes |
 | `--rr-client` | `--no-rr-client` | Route reflector client |
+| `--route-server-client` | `--no-route-server-client` | Client of a [route server](route-server.md) |
 | `--gr` | `--no-gr` | Graceful Restart |
 | `--gr-time <seconds>` | | Restart time |
+| `--gr-notification` | `--no-gr-notification` | Graceful Restart [after a NOTIFICATION message](graceful-restart.md#after-a-notification-message) |
+| `--llgr` | `--no-llgr` | [Long-Lived Graceful Restart](graceful-restart.md#long-lived-graceful-restart) |
+| `--llgr-families <list>` | | Address families for Long-Lived Graceful Restart, with commas between them |
+| `--llgr-time <seconds>` | | Time for long-lived `stale` routes |
 | `--add-path-send` | `--no-add-path-send` | Send more than one path |
 | `--add-path-recv` | `--no-add-path-recv` | Receive more than one path |
 | `--max-prefix <number>` | | Maximum number of prefixes |
@@ -68,12 +77,16 @@ The exit code is 0 if the command is successful. It is 1 if the daemon gives an 
 | `--password-file <file>` | `--no-password` | TCP MD5 password |
 | `--multihop <ttl>` | `--no-multihop` | Refer to [Multihop and TTL security](multihop-ttl.md) |
 | `--ttl-security <ttl>` | `--no-ttl-security` | Refer to [Multihop and TTL security](multihop-ttl.md) |
+| `--bfd` | `--no-bfd` | Refer to [BFD](bfd.md) |
+| `--bfd-tx <ms>`, `--bfd-rx <ms>` | | Intervals of the BFD packets |
+| `--bfd-multiplier <number>` | | Number of lost BFD packets that is a failure |
+| `--bfd-multihop` | `--no-bfd-multihop` | BFD for a peer behind other routers |
 | | `--import <list>`, `--no-import` | Import policies |
 | | `--export <list>`, `--no-export` | Export policies |
 | | `--default-import accept` or `reject` | Default action for import |
 | | `--default-export accept` or `reject` | Default action for export |
 
-> **Note:** `neighbor add --gr-time` also enables Graceful Restart. `neighbor update --gr-time` changes only the time.
+> **Note:** With `neighbor add`, the options `--gr-time`, `--gr-notification`, `--llgr`, and `--llgr-families` also enable Graceful Restart. `neighbor update` changes only the settings that you give.
 
 ### Change a peer
 
@@ -90,6 +103,21 @@ The exit code is 0 if the command is successful. It is 1 if the daemon gives an 
 Some settings are part of the start of a session. A change of these settings resets the session. Refer to the [peer settings](configuration.md#peer-settings).
 
 If one setting is not correct, `bldctl` changes nothing.
+
+## Peer groups and dynamic neighbors
+
+| Command | Function |
+|---|---|
+| `peer-group` | Show all peer groups |
+| `peer-group <name>` | Show one peer group |
+| `peer-group add <name> [as <asn>] [options]` | Add a peer group. The options are the same as for a peer |
+| `peer-group update <name> [options]` | Change some settings of the group and its peers |
+| `peer-group del <name>` | Remove a peer group that is not in use |
+| `dynamic-neighbor` | Show the prefixes |
+| `dynamic-neighbor add <prefix> peer-group <name>` | Accept connections from a prefix |
+| `dynamic-neighbor del <prefix>` | Do not accept new connections from a prefix |
+
+Refer to [Peer groups and dynamic neighbors](peer-groups.md).
 
 ## Routes
 

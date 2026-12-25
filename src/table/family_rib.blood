@@ -32,6 +32,8 @@ pub struct FamilyPath {
     pub infeasible: bool = false,
     /// The next hop cannot be reached, so the route is kept but not used (see [[NextHopTracker]]).
     pub nh_unusable: bool = false,
+    /// Long-lived stale: used only when there is no other route (RFC 9494 §4.3).
+    pub least_preferred: bool = false,
 }
 
 /// Who sent an UPDATE, and the local identity it is checked against.
@@ -49,6 +51,8 @@ pub struct FamilyPeerCtx {
     pub validate_flowspec: bool = true,
     /// Whether PREFIX_SID is used, as it is from iBGP peers, or ignored (RFC 8669 §4).
     pub accept_prefix_sid: bool = true,
+    /// We sent the peer the Long-Lived Graceful Restart capability.
+    pub llgr: bool = false,
 }
 
 pub struct FamilyRib {
@@ -61,6 +65,9 @@ pub struct FamilyRib {
     /// A VRF may use a path that is not the best one of its key.
     track_vpn: bool = false,
     vpn_touched: Vec<(Vec<u8>, u32)> = [],
+    /// The table of a route server: routes are stored as they came, and a change of any route counts
+    /// as a change of its key (see `route_server.blood`).
+    transparent: bool = false,
 }
 
 pub fn FamilyRib.new() -> FamilyRib {
@@ -96,13 +103,17 @@ fn compare_mac_mobility(a: (bool, u32), b: (bool, u32)) -> Ordering {
 }
 
 /// Same steps as [[compare_paths]]; infeasible routes sort last, and MAC mobility goes before
-/// LOCAL_PREF.
+/// LOCAL_PREF. A long-lived stale route loses even against an older MAC mobility sequence number,
+/// because it has to lose against any other route (RFC 9494 §4.4).
 pub fn compare_family_paths(a: FamilyPath, b: FamilyPath) -> Ordering {
     if a.infeasible != b.infeasible {
         return if b.infeasible { .Less } else { .Greater }
     }
     if a.nh_unusable != b.nh_unusable {
         return if b.nh_unusable { .Less } else { .Greater }
+    }
+    if a.least_preferred != b.least_preferred {
+        return if b.least_preferred { .Less } else { .Greater }
     }
     if is_mac_route(a.nlri) {
         let moved: Ordering = compare_mac_mobility(mac_mobility(a), mac_mobility(b))
@@ -163,7 +174,7 @@ fn settle_mac_tie(mut ps: Vec<FamilyPath>) {
     let win: u64 = 0u64
     let seen: Vec<Vec<u8>> = []
     for i in 0u64..ps.len() {
-        if ps[i].infeasible || mac_mobility(ps[i]) != top {
+        if ps[i].infeasible || ps[i].least_preferred != ps[0u64].least_preferred || mac_mobility(ps[i]) != top {
             break
         }
         // Raw NLRI: type, length, RD, then the ESI.
@@ -232,7 +243,7 @@ fn family_path_checked(p: FamilyPath) -> bool {
 }
 
 /// Insert or replace the route of `path.peer_ip` for `path.nlri`. Returns whether the best
-/// usable route changed.
+/// usable route changed, or any route in the table of a route server.
 pub fn FamilyRib.insert_path(mut t: FamilyRib, move path: FamilyPath) -> bool {
     let key: Vec<u8> = path.nlri.table_key()
     path.nh_unusable = t.track.on && path.tracked_next_hop() is .Some(ip) && t.track.unusable(ip)
@@ -244,11 +255,15 @@ pub fn FamilyRib.insert_path(mut t: FamilyRib, move path: FamilyPath) -> bool {
     let before: Option<FamilyPath> = .None
     let after: Option<FamilyPath> = .None
     let replaced: bool = false
+    let any: bool = t.transparent
     t.entries.with_value_mut(idx) { mut ps =>
         before = usable_best(ps)
         for i in 0u64..ps.len() {
             if ps[i].peer_ip == peer_ip {
-                track = track && !same_family_route(.Some(ps[i].clone()), .Some(path.clone()))
+                if (track || any) && same_family_route(.Some(ps[i].clone()), .Some(path.clone())) {
+                    track = false
+                    any = false
+                }
                 ps[i] = path.clone()
                 replaced = true
                 break
@@ -266,10 +281,11 @@ pub fn FamilyRib.insert_path(mut t: FamilyRib, move path: FamilyPath) -> bool {
     if track {
         t.vpn_touched.push((touched, peer_ip))
     }
-    !same_family_route(before, after)
+    any || !same_family_route(before, after)
 }
 
-/// Remove the route of `peer_ip` under a table key. Returns whether the best usable route changed.
+/// Remove the route of `peer_ip` under a table key. Returns whether the best usable route changed, or
+/// any route in the table of a route server.
 pub fn FamilyRib.withdraw_key(mut t: FamilyRib, key: Vec<u8>, peer_ip: u32) -> bool {
     let .Some(idx) = t.entries.index_of_opt(key) else { return false }
     let before: Option<FamilyPath> = .None
@@ -303,7 +319,7 @@ pub fn FamilyRib.withdraw_key(mut t: FamilyRib, key: Vec<u8>, peer_ip: u32) -> b
             t.vpn_touched.push((key.clone(), peer_ip))
         }
     }
-    !same_family_route(before, after)
+    (removed && t.transparent) || !same_family_route(before, after)
 }
 
 pub fn FamilyRib.best_by_key(t: FamilyRib, key: Vec<u8>) -> Option<FamilyPath> {
@@ -432,8 +448,10 @@ pub fn FamilyRib.mark_peer_stale(mut t: FamilyRib, peer_ip: u32, mask: u16) {
 // ---------------------------------------------------------------------------------------------
 
 /// Attributes to keep for relaying. Returns `None` when one is malformed in a way that is answered
-/// with treat-as-withdraw. The decoder has already checked flags and generic lengths.
-fn relay_attrs(family: u8, attrs: Vec<PathAttr>, accept_prefix_sid: bool) -> Option<Vec<PathAttr>> {
+/// with treat-as-withdraw. The decoder has already checked flags and generic lengths. With
+/// `transparent`, attributes that we do not know stay as they are, also non-transitive ones, as a route
+/// server has to pass them on (RFC 7947 §2.2).
+fn relay_attrs(family: u8, attrs: Vec<PathAttr>, accept_prefix_sid: bool, transparent: bool) -> Option<Vec<PathAttr>> {
     let out: Vec<PathAttr> = []
     for a in attrs {
         if a is .AtomicAggregate {
@@ -447,8 +465,10 @@ fn relay_attrs(family: u8, attrs: Vec<PathAttr>, accept_prefix_sid: bool) -> Opt
                 if family == FAM_BGPLS && optional && !transitive && ls_attribute_ok(data.view_of()) {
                     out.push(.Unknown { flags: ATTR_FLAG_OPTIONAL, code, data: data.clone() })
                 }
-            } else if !optional || !transitive || code == ATTR_AS4_PATH || code == ATTR_AS4_AGGREGATOR {
+            } else if !optional || code == ATTR_AS4_PATH || code == ATTR_AS4_AGGREGATOR {
                 continue
+            } else if !transitive {
+                if transparent { out.push(.Unknown { flags: base, code, data: data.clone() }) }
             } else if code == ATTR_AGGREGATOR {
                 // Only the 4-byte AS form can be passed on; a malformed one is discarded (RFC 7606 §7.7).
                 if data.len() == 8u64 {
@@ -471,7 +491,7 @@ fn relay_attrs(family: u8, attrs: Vec<PathAttr>, accept_prefix_sid: bool) -> Opt
                 out.push(.Unknown { flags: base, code, data: data.clone() })
             } else {
                 // Unrecognised optional transitive attribute (RFC 4271 §5).
-                out.push(.Unknown { flags: base | ATTR_FLAG_PARTIAL, code, data: data.clone() })
+                out.push(.Unknown { flags: if transparent { base } else { base | ATTR_FLAG_PARTIAL }, code, data: data.clone() })
             }
         }
     }
@@ -564,14 +584,15 @@ pub fn FamilyRib.apply_update(
                 }
             },
             .NextHop(_) | .AtomicAggregate | .MpReachNlri { .. } | .MpUnreachNlri { .. } => (),
-            .Unknown { .. } | .MpUnreachFamily { .. } => (),
+            .MpNextHopV4(_) | .Unknown { .. } | .MpUnreachFamily { .. } => (),
         }
     }
-    let relay: Option<Vec<PathAttr>> = relay_attrs(reach_family, upd.attrs, ctx.accept_prefix_sid)
+    let relay: Option<Vec<PathAttr>> = relay_attrs(reach_family, upd.attrs, ctx.accept_prefix_sid, t.transparent)
     let refuse_all: bool = relay is .None
-        || has_as_loop(base.as_path, ctx.local_as)
+        || (!t.transparent && has_as_loop(base.as_path, ctx.local_as))
         || (ctx.is_ibgp && has_rr_loop(base.originator_id, base.cluster_list, ctx.local_router_id, ctx.cluster_id))
     base.other_attrs = relay ?? []
+    base.least_preferred = ctx.llgr && contains_u32(base.communities, COMMUNITY_LLGR_STALE)
 
     for a in upd.attrs {
         let .MpReachFamily { nlri, .. } = a else { continue }
@@ -749,10 +770,12 @@ pub struct FamilyExportCtx {
     /// stands for "self" (the router ID, as for IPv4 unicast).
     pub next_hop: NextHopMode = .Default,
     pub own_address: u32 = 0u32,
+    /// The receiver is a client of our route server: it gets the route as it came (RFC 7947 §2.2).
+    pub transparent: bool = false,
 }
 
 fn FamilyExportCtx.next_hop_self(ctx: FamilyExportCtx, family: u8) -> bool {
-    !ctx.peer_is_ibgp && match ctx.next_hop {
+    !ctx.peer_is_ibgp && !ctx.transparent && match ctx.next_hop {
         .SelfAddress => true,
         .Unchanged => false,
         // A label or VNI is only valid at the router that assigned it, and this speaker does not
@@ -789,7 +812,7 @@ pub fn build_family_update(
     path: FamilyPath,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
-    if (path.peer_ip == ctx.peer_ip && !path.is_local) || blocks_advertisement(path.communities, ctx.peer_is_ibgp) {
+    if (path.peer_ip == ctx.peer_ip && !path.is_local) || (!ctx.transparent && blocks_advertisement(path.communities, ctx.peer_is_ibgp)) {
         return .None
     }
     let reflecting: bool = path.is_ibgp && !path.is_local && ctx.peer_is_ibgp
@@ -802,6 +825,7 @@ pub fn build_family_update(
             return .None
         }
     }
+    if w.least_preferred { attach_llgr_stale(mut w.communities) }
     if ctx.next_hop_self(w.nlri.family) && !path.is_local && !w.next_hop.is_empty() && w.next_hop == path.next_hop {
         let ip: Vec<u8> = []
         push_u64_bytes(ctx.own_address.to_u64(), 4u64, mut ip)
@@ -810,11 +834,11 @@ pub fn build_family_update(
     let attrs: Vec<PathAttr> = [
         .MpReachFamily { family: w.nlri.family, next_hop: w.next_hop.clone(), nlri: [w.nlri.clone()] },
         .Origin(w.origin),
-        .AsPath(if ctx.peer_is_ibgp { w.as_path.clone() } else { prepend_as_path(w.as_path, ctx.local_as) }),
+        .AsPath(if ctx.peer_is_ibgp || ctx.transparent { w.as_path.clone() } else { prepend_as_path(w.as_path, ctx.local_as) }),
     ]
     if w.med is .Some(m) {
         // A MED from one neighbouring AS stays out of others (RFC 4271 §5.1.4).
-        if ctx.peer_is_ibgp || w.is_local || w.med != path.med {
+        if ctx.peer_is_ibgp || ctx.transparent || w.is_local || w.med != path.med {
             attrs.push(.Med(m))
         }
     }
@@ -827,7 +851,7 @@ pub fn build_family_update(
     let ecs: Vec<ExtCommunity> = []
     for c in w.ext_communities {
         // Bit 0x40 of the type marks a community that must not cross AS borders (RFC 4360 §2).
-        if ctx.peer_is_ibgp || ((c.raw >> 62u64) & 1u64) == 0u64 {
+        if ctx.peer_is_ibgp || ctx.transparent || ((c.raw >> 62u64) & 1u64) == 0u64 {
             ecs.push(c)
         }
     }
@@ -846,7 +870,7 @@ pub fn build_family_update(
             if (code == ATTR_AGGREGATOR && !ctx.opts.four_byte_as) || (code == ATTR_PREFIX_SID && !ctx.send_prefix_sid) {
                 continue
             }
-            if code == ATTR_IPV6_EXT_COMMUNITIES && !ctx.peer_is_ibgp {
+            if code == ATTR_IPV6_EXT_COMMUNITIES && !ctx.peer_is_ibgp && !ctx.transparent {
                 let kept: Vec<u8> = transitive_ipv6_ext_communities(data)
                 if !kept.is_empty() {
                     attrs.push(.Unknown { flags, code, data: kept })

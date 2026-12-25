@@ -36,6 +36,13 @@ pub struct LocalConfig {
 /// Default per-peer outbound TX buffer limit (16 MiB) before resetting a stalled peer.
 pub const DEFAULT_MAX_TX_BYTES: u64 = 16_777_216u64
 
+/// Default Long-Lived Stale Time in seconds: one day.
+pub const LLGR_STALE_TIME_DEFAULT_S: u32 = 86_400u32
+
+/// BFD defaults, as in GoBGP: one packet each second, down after three missed ones.
+pub const BFD_INTERVAL_DEFAULT_MS: u32 = 1_000u32
+pub const BFD_MULTIPLIER_DEFAULT: u8 = 3u8
+
 /// What an eBGP peer gets as next hop of routes in the non-unicast families.
 @derive(Copy, Eq, Show)
 pub enum NextHopMode {
@@ -103,10 +110,35 @@ pub struct PeerConfig {
     pub multihop_ttl: u8 = 0u8,
     /// Lowest TTL accepted from the peer (TTL security, RFC 5082), usually 255; 0 turns it off.
     pub ttl_security: u8 = 0u8,
+    /// Peer group whose settings the neighbor takes where it has none of its own.
+    pub peer_group: str = "",
+    /// Interface of an unnumbered neighbor, which is found by its link-local address.
+    pub interface: str = "",
+    /// Exchange IPv4 routes with an IPv6 next hop (RFC 8950).
+    pub extended_next_hop: bool = false,
+    /// The neighbor is a client of this route server (RFC 7947).
+    pub route_server_client: bool = false,
+    /// Graceful Restart also after a NOTIFICATION and an expired hold timer (RFC 8538).
+    pub gr_notification: bool = false,
+    /// Long-Lived Graceful Restart (RFC 9494), and how many seconds stale routes are kept.
+    pub llgr_enabled: bool = false,
+    /// The families it is used for, as in `PeerSession.gr_unicast_mask`. RFC 9494 §5 wants the operator
+    /// to name them.
+    pub llgr_families: u16 = 0u16,
+    pub llgr_stale_time: u32 = LLGR_STALE_TIME_DEFAULT_S,
+    /// Detect a lost path to the neighbor with BFD (RFC 5880): intervals in milliseconds, how many
+    /// packets may be missed, and whether the path has more than one hop (RFC 5883).
+    pub bfd: bool = false,
+    pub bfd_min_tx_ms: u32 = BFD_INTERVAL_DEFAULT_MS,
+    pub bfd_min_rx_ms: u32 = BFD_INTERVAL_DEFAULT_MS,
+    pub bfd_multiplier: u8 = BFD_MULTIPLIER_DEFAULT,
+    pub bfd_multihop: bool = false,
 }
 
 /// Canonical string form of the peer's transport IP address (IPv4 or IPv6).
+/// An unnumbered peer is known by its interface.
 pub fn PeerConfig.addr_str(c: PeerConfig) -> str {
+    if c.is_unnumbered() { return c.interface.clone() }
     match c.peer_ip_v6 {
         .Some(v6) => format_ipv6(v6),
         .None => format_ipv4(c.peer_ip),
@@ -160,6 +192,8 @@ pub enum FsmEvent {
     HoldTimerExpired,
     KeepaliveTimerExpired,
     MaxPrefixesExceeded,
+    /// BFD reports that the path to the peer failed (RFC 5882 §4.2).
+    BfdDown,
     DecodeFailed(DecodeError),
 }
 
@@ -174,7 +208,8 @@ pub enum FsmAction {
     SessionDown { reason: str },
 }
 
-/// Pure RFC 4271 state machine for a single BGP peer.
+/// Pure RFC 4271 state machine for a single BGP peer. With `remote_as` 0 it accepts any AS, and has
+/// that of the OPEN afterwards.
 @derive(Eq, Show)
 pub struct PeerFsm {
     pub state: FsmState,
@@ -213,8 +248,23 @@ pub struct PeerFsm {
     pub adv_gr_restarting: bool = false,
     pub peer_gr_restarting: bool = false,
     pub peer_gr_forwarding: u16 = 0u16,
+    /// Graceful Notification bit (RFC 8538) we send, and whether the peer sent it.
+    pub adv_gr_notification: bool = false,
+    pub peer_gr_notification: bool = false,
+    /// A Hard Reset ended the session, sent or received (RFC 8538 §3).
+    pub hard_reset: bool = false,
+    /// Long-Lived Stale Time we send (RFC 9494), and what the peer sent; `None` without the capability.
+    pub adv_llgr_time: Option<u32> = .None,
+    /// Families we send it for.
+    pub adv_llgr_families: u16 = 0u16,
+    pub peer_llgr: Option<Vec<LongLivedOffer>> = .None,
     /// IPv4 unicast is usable: offered by the peer, or implied by offering no address family at all.
     pub supports_ipv4: bool = true,
+    /// Refuse a neighbor in our own AS: a route server client whose AS is not configured.
+    pub external_only: bool = false,
+    /// IPv4 routes with an IPv6 next hop (RFC 8950): whether we offer it, and whether both sides do.
+    pub adv_ext_next_hop: bool = false,
+    pub ext_next_hop_v4: bool = false,
 }
 
 pub fn PeerFsm.new_with_caps(
@@ -265,6 +315,7 @@ pub fn PeerFsm.decode_opts(f: PeerFsm) -> WireOpts {
         add_path_v6: f.add_path_recv_v6,
         families: f.neg_families,
         external: !f.is_ibgp(),
+        ext_nh_v4: f.ext_next_hop_v4,
     }
 }
 
@@ -314,7 +365,10 @@ fn validate_open(f: PeerFsm, open: OpenMessage) -> Option<NotificationMessage> {
         })
     }
     let peer_asn: u32 = open.effective_as()
-    if peer_asn != f.remote_as {
+    // AS 0 is never valid (RFC 7607 §2), also where any other AS is accepted.
+    if (f.remote_as != 0u32 && peer_asn != f.remote_as) || peer_asn == 0u32 || open.my_as == 0u16
+        || (f.external_only && peer_asn == f.local_as)
+    {
         return .Some(NotificationMessage {
             code: ERR_OPEN,
             subcode: OPEN_SUB_BAD_PEER_AS,
@@ -360,48 +414,24 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
     match ev {
         .ManualStop => {
             if !(f.state is .Idle) {
-                if f.state is .Established || f.state is .OpenSent || f.state is .OpenConfirm {
-                    actions.push(.Send(.Notification(NotificationMessage {
-                        code: ERR_CEASE,
-                        subcode: 2u8,
-                        data: [],
-                    })))
-                    f.msg_out += 1u64
-                }
+                send_cease(mut f, CEASE_SUB_ADMIN_SHUTDOWN, mut actions)
                 reset_to_idle(mut f, move "manual stop", mut actions)
             }
         },
         .AdminReset => {
             if !(f.state is .Idle) {
-                if f.state is .Established || f.state is .OpenSent || f.state is .OpenConfirm {
-                    actions.push(.Send(.Notification(NotificationMessage {
-                        code: ERR_CEASE,
-                        subcode: 4u8,
-                        data: [],
-                    })))
-                    f.msg_out += 1u64
-                }
+                send_cease(mut f, CEASE_SUB_ADMIN_RESET, mut actions)
                 reset_to_idle(mut f, move "admin reset", mut actions)
             }
         },
         .AdminShutdown => {
             if !(f.state is .Idle) {
-                if f.state is .Established || f.state is .OpenSent || f.state is .OpenConfirm {
-                    actions.push(.Send(.Notification(NotificationMessage {
-                        code: ERR_CEASE,
-                        subcode: 2u8,
-                        data: [],
-                    })))
-                    f.msg_out += 1u64
-                }
+                send_cease(mut f, CEASE_SUB_ADMIN_SHUTDOWN, mut actions)
                 reset_to_idle(mut f, move "admin shutdown", mut actions)
             }
         },
         .PeerDeconfigured => {
-            if f.state is .Established || f.state is .OpenSent || f.state is .OpenConfirm {
-                actions.push(.Send(.Notification(NotificationMessage { code: ERR_CEASE, subcode: 3u8, data: [] })))
-                f.msg_out += 1u64
-            }
+            send_cease(mut f, CEASE_SUB_PEER_DECONFIGURED, mut actions)
             reset_to_idle(mut f, move "peer deconfigured", mut actions)
         },
         .ManualStart => {
@@ -422,7 +452,14 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
                 )
                 open.add_families(f.adv_families)
                 open.set_gr_forwarding(f.adv_gr_forwarding)
-                if f.adv_gr_restarting { open.set_gr_restarting() }
+                if f.adv_gr_restarting { open.set_gr_flag(GR_FLAG_RESTARTING) }
+                if f.adv_gr_notification { open.set_gr_flag(GR_FLAG_NOTIFICATION) }
+                if f.adv_llgr_time is .Some(t) { open.add_long_lived(t, f.adv_llgr_families, f.adv_gr_forwarding) }
+                if f.adv_ext_next_hop {
+                    open.capabilities.push(.ExtendedNextHop([ExtNextHopCap { afi: AFI_IPV4, safi: SAFI_UNICAST.to_u16(), next_hop_afi: AFI_IPV6 }]))
+                }
+                f.peer_gr_notification = false
+                f.hard_reset = false
                 actions.push(.Send(.Open(move open)))
                 f.msg_out += 1u64
                 f.state = .OpenSent
@@ -444,6 +481,8 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
                     f.msg_out += 1u64
                     reset_to_idle(mut f, move msg, mut actions)
                 } else {
+                    // Decides between iBGP and eBGP when no AS is configured (dynamic neighbors).
+                    f.remote_as = open.effective_as()
                     let neg_hold: u16 = if open.hold_time < f.configured_hold_time {
                         open.hold_time
                     } else {
@@ -452,6 +491,9 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
                     f.negotiated_hold_time = neg_hold
                     f.keepalive_interval = neg_hold / 3u16
                     f.remote_bgp_id = open.bgp_id
+                    // 0 accepts any AS; the session then has the rules of the AS that came.
+                    if f.remote_as == 0u32 { f.remote_as = open.effective_as() }
+                    f.ext_next_hop_v4 = f.adv_ext_next_hop && open.supports_ext_next_hop_v4()
                     f.four_byte_as = open.supports_four_byte_as()
                     f.supports_ipv6 = open.supports_ipv6()
                     f.supports_ipv4 = open.supports_ipv4()
@@ -467,7 +509,9 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
                     let (listed, forwarding): (u16, u16) = open.gr_family_masks()
                     f.peer_gr_families = listed
                     f.peer_gr_forwarding = forwarding
-                    f.peer_gr_restarting = open.gr_restarting()
+                    f.peer_gr_restarting = open.gr_flag(GR_FLAG_RESTARTING)
+                    f.peer_gr_notification = open.gr_flag(GR_FLAG_NOTIFICATION)
+                    f.peer_llgr = open.long_lived_offers()
                     f.eor_v4_received = false
                     f.eor_v6_received = false
                     actions.push(.Send(.Keepalive))
@@ -505,7 +549,9 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
                 f.msg_out += 1u64
                 reset_to_idle(mut f, move "unrecognized well-known attribute", mut actions)
             } else if f.state is .Established {
+                let mp: Option<UpdateMessage> = upd.split_mp_v4()
                 actions.push(.ProcessUpdate(move upd))
+                if move mp is .Some(second) { actions.push(.ProcessUpdate(move second)) }
             } else {
                 actions.push(.Send(.Notification(fsm_error(f.state, MSG_UPDATE))))
                 f.msg_out += 1u64
@@ -514,8 +560,8 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
         },
         .RecvNotification(notif) => {
             f.msg_in += 1u64
-            let reason: str = "notification ${notif.code}/${notif.subcode}"
-            reset_to_idle(mut f, move reason, mut actions)
+            f.hard_reset = is_hard_reset(notif)
+            reset_to_idle(mut f, move describe_notification(notif), mut actions)
         },
         .RecvRouteRefresh(rr) => {
             f.msg_in += 1u64
@@ -546,18 +592,21 @@ pub fn PeerFsm.step(mut f: PeerFsm, move ev: FsmEvent, _now_ms: u64) -> Vec<FsmA
         },
         .MaxPrefixesExceeded => {
             if f.state is .Established {
-                actions.push(.Send(.Notification(NotificationMessage {
-                    code: ERR_CEASE,
-                    subcode: CEASE_SUB_MAX_PREFIXES,
-                    data: [],
-                })))
-                f.msg_out += 1u64
+                send_cease(mut f, CEASE_SUB_MAX_PREFIXES, mut actions)
                 reset_to_idle(mut f, move "max prefixes exceeded", mut actions)
+            }
+        },
+        .BfdDown => {
+            if f.state is .Established {
+                send_cease(mut f, CEASE_SUB_BFD_DOWN, mut actions)
+                reset_to_idle(mut f, move "bfd down", mut actions)
             }
         },
         .DecodeFailed(err) => {
             if err is .Truncated {
-                // RFC 4271 §6.4: an error in a NOTIFICATION is not reported to the peer.
+                // RFC 4271 §6.4: an error in a NOTIFICATION is not reported to the peer. What it said is
+                // unknown, so do not keep routes for it.
+                f.hard_reset = true
                 reset_to_idle(mut f, move "malformed NOTIFICATION", mut actions)
                 return actions
             }

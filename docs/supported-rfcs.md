@@ -15,7 +15,10 @@ For the RFCs without support, and for the differences from GoBGP and RustyBGP, r
 | [2918](https://www.rfc-editor.org/rfc/rfc2918) | Route Refresh Capability for BGP-4 | |
 | [4456](https://www.rfc-editor.org/rfc/rfc4456) | BGP Route Reflection: An Alternative to Full Mesh Internal BGP (IBGP) | The cluster ID is always the router ID |
 | [4724](https://www.rfc-editor.org/rfc/rfc4724) | Graceful Restart Mechanism for BGP | Refer to [Graceful Restart](graceful-restart.md#limits) |
+| [8538](https://www.rfc-editor.org/rfc/rfc8538) | Notification Message Support for BGP Graceful Restart | [Disabled by default](graceful-restart.md#after-a-notification-message) |
+| [9494](https://www.rfc-editor.org/rfc/rfc9494) | Long-Lived Graceful Restart for BGP | [Disabled by default](graceful-restart.md#long-lived-graceful-restart). Without the optional procedures of sections 4.6 and 4.7 |
 | [7911](https://www.rfc-editor.org/rfc/rfc7911) | Advertisement of Multiple Paths in BGP | Only IPv4 unicast and IPv6 unicast |
+| [7947](https://www.rfc-editor.org/rfc/rfc7947) | Internet Exchange BGP Route Server | Refer to [Route server](route-server.md) |
 | [8212](https://www.rfc-editor.org/rfc/rfc8212) | Default External BGP (EBGP) Route Propagation Behavior without Policies | [Disabled by default](configuration.md#require-policies-for-external-peers) |
 
 ## Errors
@@ -27,12 +30,23 @@ For the RFCs without support, and for the differences from GoBGP and RustyBGP, r
 | [4486](https://www.rfc-editor.org/rfc/rfc4486) | Subcodes for BGP Cease Notification Message | |
 | [6608](https://www.rfc-editor.org/rfc/rfc6608) | Subcodes for BGP Finite State Machine Error | |
 
+## Failure detection
+
+| RFC | Title | Limits |
+|---|---|---|
+| [5880](https://www.rfc-editor.org/rfc/rfc5880) | Bidirectional Forwarding Detection (BFD) | Asynchronous mode only. Refer to [BFD](bfd.md#limits) |
+| [5881](https://www.rfc-editor.org/rfc/rfc5881) | Bidirectional Forwarding Detection (BFD) for IPv4 and IPv6 (Single Hop) | No Echo function |
+| [5882](https://www.rfc-editor.org/rfc/rfc5882) | Generic Application of Bidirectional Forwarding Detection (BFD) | Only for BGP peers |
+| [5883](https://www.rfc-editor.org/rfc/rfc5883) | Bidirectional Forwarding Detection (BFD) for Multihop Paths | No authentication |
+| [9384](https://www.rfc-editor.org/rfc/rfc9384) | A BGP Cease NOTIFICATION Subcode for Bidirectional Forwarding Detection (BFD) | |
+
 ## IPv6
 
 | RFC | Title | Limits |
 |---|---|---|
 | [4760](https://www.rfc-editor.org/rfc/rfc4760) | Multiprotocol Extensions for BGP-4 | |
-| [2545](https://www.rfc-editor.org/rfc/rfc2545) | Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing | |
+| [2545](https://www.rfc-editor.org/rfc/rfc2545) | Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing | Link-local next hops only for [unnumbered peers](unnumbered.md) |
+| [8950](https://www.rfc-editor.org/rfc/rfc8950) | Advertising IPv4 Network Layer Reachability Information (NLRI) with an IPv6 Next Hop | Only IPv4 unicast. Refer to [IPv4 routes with an IPv6 next hop](unnumbered.md#ipv4-routes-with-an-ipv6-next-hop) |
 | [5952](https://www.rfc-editor.org/rfc/rfc5952) | A Recommendation for IPv6 Address Text Representation | |
 
 ## Communities

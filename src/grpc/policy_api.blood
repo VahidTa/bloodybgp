@@ -53,7 +53,7 @@ pub fn DaemonState.grpc_policy_begin(d: DaemonState) -> GrpcPolicyTxn {
 pub fn DaemonState.grpc_policy_commit(mut d: DaemonState, mut t: GrpcPolicyTxn) fails { grpc.Status } {
     t.compile()?
     let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
-    d.policy = t.eng.clone()
+    d.set_policy_engine(t.eng.clone())
     d.api_policy = t.cat.clone()
     d.on_policies_changed(before)
 }
@@ -992,7 +992,12 @@ fn DaemonState.grpc_policy_user(d: DaemonState, name: str) -> Option<str> {
     }
     for p in d.peers {
         if p.config.import_policies.contains(name) || p.config.export_policies.contains(name) {
-            return .Some("neighbor ${p.config.addr_str()}")
+            return .Some("neighbor ${p.addr_text()}")
+        }
+    }
+    for g in d.peer_groups {
+        if (g.settings.import_policies ?? []).contains(name) || (g.settings.export_policies ?? []).contains(name) {
+            return .Some("peer group ${g.name}")
         }
     }
     .None
@@ -1345,10 +1350,12 @@ pub fn DaemonState.grpc_assign(mut d: DaemonState, a: Option<api.PolicyAssignmen
         (.Some(i), true) => {
             d.peers[i].config.import_policies = names
             d.peers[i].config.default_import_accept = accept
+            d.own_policies(i, true)
         },
         (.Some(i), false) => {
             d.peers[i].config.export_policies = names
             d.peers[i].config.default_export_accept = accept
+            d.own_policies(i, false)
         },
     }
     d.on_policies_changed(before)
@@ -1436,7 +1443,7 @@ pub fn DaemonState.grpc_set_policies(mut d: DaemonState, req: api.SetPoliciesReq
                 fail grpc.Status.not_found("neighbor \"${a.name}\" not found")
             }
             peer_sets.push((i, side, pa.clone()))
-            d.peers[i].config.addr_str()
+            d.peers[i].addr_text()
         }
         let tag: str = "$key $side"
         if seen.contains(tag) { fail grpc.Status.invalid_argument("two assignments for $key in the same direction") }
@@ -1447,7 +1454,7 @@ pub fn DaemonState.grpc_set_policies(mut d: DaemonState, req: api.SetPoliciesReq
     }
 
     let before: Vec<PeerPolicySnapshot> = d.snapshot_policies()
-    d.policy = t.eng.clone()
+    d.set_policy_engine(t.eng.clone())
     d.api_policy = t.cat.clone()
     d.global_import = global_in
     d.global_export = global_out
@@ -1465,6 +1472,10 @@ pub fn DaemonState.grpc_set_policies(mut d: DaemonState, req: api.SetPoliciesReq
             d.peers[i].config.export_policies = pa.policy_names.clone()
             d.peers[i].config.default_export_accept = pa.default_action is .Accept
         }
+    }
+    for i in 0u64..d.peers.len() {
+        d.own_policies(i, true)
+        d.own_policies(i, false)
     }
     d.on_policies_changed(before)
 }

@@ -216,13 +216,6 @@ pub fn grpc_rpc_from_path(path: str) -> Option<GrpcRpc> {
 pub fn GrpcRpc.unsupported(r: GrpcRpc) -> Option<str> {
     match r {
         .StopBgp => .Some("StopBgp: stop the daemon with SIGTERM instead"),
-        .AddPeerGroup => .Some("AddPeerGroup: peer groups are not supported"),
-        .DeletePeerGroup => .Some("DeletePeerGroup: peer groups are not supported"),
-        .ListPeerGroup => .Some("ListPeerGroup: peer groups are not supported"),
-        .UpdatePeerGroup => .Some("UpdatePeerGroup: peer groups are not supported"),
-        .AddDynamicNeighbor => .Some("AddDynamicNeighbor: dynamic neighbors are not supported"),
-        .ListDynamicNeighbor => .Some("ListDynamicNeighbor: dynamic neighbors are not supported"),
-        .DeleteDynamicNeighbor => .Some("DeleteDynamicNeighbor: dynamic neighbors are not supported"),
         .EnableRpki => .Some("EnableRpki: enabling and disabling an RPKI server is not supported; add or delete it instead"),
         .DisableRpki => .Some("DisableRpki: enabling and disabling an RPKI server is not supported; add or delete it instead"),
         .EnableMrt => .Some("EnableMrt: MRT dumps are not supported"),
@@ -591,6 +584,74 @@ pub fn grpc_dispatch(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, rpc: G
             grpc_do_enable_zebra(store, req)?
             GrpcReply.Items([[]])
         },
+        .AddPeerGroup => {
+            let req: api.AddPeerGroupRequest = match (try api.AddPeerGroupRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_peer_group(store, req)?
+            GrpcReply.Items([[]])
+        },
+        .DeletePeerGroup => {
+            let req: api.DeletePeerGroupRequest = match (try api.DeletePeerGroupRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_peer_group(store, req)?
+            GrpcReply.Items([[]])
+        },
+        .AddDynamicNeighbor => {
+            let req: api.AddDynamicNeighborRequest = match (try api.AddDynamicNeighborRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_add_dynamic_neighbor(store, req)?
+            GrpcReply.Items([[]])
+        },
+        .DeleteDynamicNeighbor => {
+            let req: api.DeleteDynamicNeighborRequest = match (try api.DeleteDynamicNeighborRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            grpc_do_delete_dynamic_neighbor(store, req)?
+            GrpcReply.Items([[]])
+        },
+        .UpdatePeerGroup => {
+            let req: api.UpdatePeerGroupRequest = match (try api.UpdatePeerGroupRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            GrpcReply.Items([api.UpdatePeerGroupResponse.encode(grpc_do_update_peer_group(store, req, now_ms)?)])
+        },
+        .ListPeerGroup => {
+            let req: api.ListPeerGroupRequest = match (try api.ListPeerGroupRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_peer_group(store, req) {
+                out.push(api.ListPeerGroupResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
+        .ListDynamicNeighbor => {
+            let req: api.ListDynamicNeighborRequest = match (try api.ListDynamicNeighborRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
+                .Ok(v) => v,
+                .Err(_) => fail grpc_decode_failed(rpc),
+            }
+            if req.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("the request has a field unknown to this API version") }
+            let out: Vec<Vec<u8>> = []
+            for m in grpc_do_list_dynamic_neighbor(store, req) {
+                out.push(api.ListDynamicNeighborResponse.encode(m))
+            }
+            GrpcReply.Items(out)
+        },
         .AddVrf => {
             let req: api.AddVrfRequest = match (try api.AddVrfRequest.decode(payload, GRPC_DECODE_OPTIONS)) {
                 .Ok(v) => v,
@@ -651,7 +712,7 @@ pub fn grpc_dispatch(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, rpc: G
             }
             GrpcReply.Items(out)
         },
-        .StopBgp | .AddPeerGroup | .DeletePeerGroup | .ListPeerGroup | .UpdatePeerGroup | .AddDynamicNeighbor | .ListDynamicNeighbor | .DeleteDynamicNeighbor | .EnableRpki | .DisableRpki | .EnableMrt | .DisableMrt | .SetLogLevel
+        .StopBgp | .EnableRpki | .DisableRpki | .EnableMrt | .DisableMrt | .SetLogLevel
         | .AddTcpAoKeychain | .UpdateTcpAoKeychain | .DeleteTcpAoKeychain | .ListTcpAoKeychain => fail grpc.Status.unimplemented(rpc.unsupported() ?? "not supported"),
     }
 }

@@ -1,0 +1,116 @@
+/// Tables and export rules of a route server (RFC 7947).
+///
+/// Routes of route server clients live in tables of their own, so they never mix with the routes of
+/// other peers, with local routes, or with what goes to the kernel. A route is stored and sent as it
+/// came: next hop, AS_PATH, MED, communities and other optional attributes stay as they are (§2.2).
+///
+/// Each client gets the best route that it may have, not the best route or nothing. So a route that
+/// policy keeps from one client does not hide the others from it (§2.3.2.1).
+namespace bloodybgp
+
+pub fn RibTable.for_route_server() -> RibTable {
+    let t: RibTable = RibTable.new()
+    t.transparent = true
+    t.v4.every = true
+    t.v6.every = true
+    t
+}
+
+pub fn FamilyRib.for_route_server() -> FamilyRib {
+    let t: FamilyRib = FamilyRib.new()
+    t.transparent = true
+    t
+}
+
+/// The client a selection is for.
+@derive(Copy, Eq, Show)
+pub struct RsClient {
+    pub peer_ip: u32,
+    pub asn: u32,
+    /// PREFIX_SID goes to another AS only if the neighbor is configured for it (RFC 8669 §8).
+    pub prefix_sid: bool = false,
+    /// It may get long-lived stale routes (RFC 9494 §4.3).
+    pub llgr: bool = false,
+    /// It accepts IPv4 routes with an IPv6 next hop (RFC 8950 §4).
+    pub ext_v4: bool = false,
+}
+
+/// `false` for the client's own routes, and for routes that it would refuse because its AS is in the
+/// AS_PATH: to send those would hide a route that it can use. `stale` is for a long-lived stale route.
+fn RsClient.may_get(c: RsClient, from_ip: u32, as_path: Vec<AsPathSegment>, stale: bool) -> bool {
+    from_ip != c.peer_ip && (!stale || c.llgr) && !has_as_loop(as_path, c.asn)
+}
+
+/// Up to `limit` routes of `prefix` for client `c`, best first, after its export policy.
+pub fn RibTable.client_v4_paths(t: RibTable, prefix: Prefix, c: RsClient, export_policy: Option<CompiledPolicyChain>, limit: u64) -> Vec<Path> {
+    let out: Vec<Path> = []
+    for at in t.v4.routes_of(prefix, .None, true) {
+        if out.len() >= limit { break }
+        let r = t.v4.routes[at.to_u64()]
+        if !c.may_get(r.peer_ip, t.v4.attrs[r.attrs.to_u64()].as_path, r.least_preferred) { continue }
+        let p: Path = t.v4_path_at(at)
+        if !c.ext_v4 && !(p.hop6 is .None) { continue }
+        if export_policy is .Some(chain) {
+            let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut p, c.peer_ip)
+            if disp is .Reject { continue }
+        }
+        // Policy must not take the mark away (RFC 9494 §4.3).
+        if p.least_preferred { attach_llgr_stale(mut p.communities) }
+        out.push(move p)
+    }
+    out
+}
+
+/// IPv6 counterpart of [[RibTable.client_v4_paths]].
+pub fn RibTable.client_v6_paths(t: RibTable, prefix: Ipv6Prefix, c: RsClient, export_policy: Option<CompiledPolicyChain>, limit: u64) -> Vec<Ipv6Path> {
+    let out: Vec<Ipv6Path> = []
+    for at in t.v6.routes_of(prefix, .None, true) {
+        if out.len() >= limit { break }
+        let r = t.v6.routes[at.to_u64()]
+        if !c.may_get(r.peer_ip, t.v6.attrs[r.attrs.to_u64()].as_path, r.least_preferred) { continue }
+        let p: Ipv6Path = t.v6_path_at(at)
+        if export_policy is .Some(chain) {
+            let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut p, c.peer_ip)
+            if disp is .Reject { continue }
+        }
+        // Policy must not take the mark away (RFC 9494 §4.3).
+        if p.least_preferred { attach_llgr_stale(mut p.communities) }
+        out.push(move p)
+    }
+    out
+}
+
+/// The UPDATE that announces `p` to a client. LOCAL_PREF is ours alone and stays here (RFC 4271 §5.1.5).
+pub fn build_client_v4_update(p: Path, prefix_sid: bool) -> UpdateMessage {
+    let attrs: Vec<PathAttr> = [.Origin(p.origin), .AsPath(p.as_path.clone()), p.next_hop_attr()]
+    push_path_attrs(
+        p.med, 0u32, p.communities.clone(), p.ext_communities.clone(), p.large_communities.clone(), .None, .None, [], 0u32, false, mut attrs,
+    )
+    push_other_attrs(p.other_attrs, prefix_sid, mut attrs)
+    UpdateMessage { withdrawn: [], attrs, nlri: [p.prefix], mp_v4: if p.hop6 is .None { 0u64 } else { 1u64 } }
+}
+
+/// IPv6 counterpart of [[build_client_v4_update]].
+pub fn build_client_v6_update(p: Ipv6Path, prefix_sid: bool) -> UpdateMessage {
+    let attrs: Vec<PathAttr> = [
+        .Origin(p.origin), .AsPath(p.as_path.clone()),
+        .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: p.next_hop_octets(), nlri: [p.prefix] },
+    ]
+    push_path_attrs(
+        p.med, 0u32, p.communities.clone(), p.ext_communities.clone(), p.large_communities.clone(), .None, .None, [], 0u32, false, mut attrs,
+    )
+    push_other_attrs(p.other_attrs, prefix_sid, mut attrs)
+    UpdateMessage { withdrawn: [], attrs, nlri: [] }
+}
+
+/// The route of a non-unicast table key for client `c`, and the UPDATE that announces it.
+pub fn FamilyRib.client_path(t: FamilyRib, key: Vec<u8>, c: RsClient, ctx: FamilyExportCtx, export_policy: Option<CompiledPolicyChain>) -> Option<(FamilyPath, UpdateMessage)> {
+    let .Some(ps) = t.entries.get_view(key) else { return .None }
+    for i in 0u64..ps.len() {
+        // Routes that cannot be used come last.
+        if ps[i].infeasible || ps[i].nh_unusable { break }
+        if !c.may_get(ps[i].peer_ip, ps[i].as_path, ps[i].least_preferred) { continue }
+        if build_family_update(ctx, ps[i], export_policy) is .Some(upd) { return .Some((ps[i].clone(), upd.clone())) }
+    }
+    .None
+}

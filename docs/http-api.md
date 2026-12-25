@@ -39,6 +39,8 @@ curl -X POST http://127.0.0.1:8080/peers -H "Content-Type: application/json" \
   -d '{"peer_ip":"10.0.0.2","remote_as":65002,"description":"peer-b"}'
 ```
 
+For an [unnumbered peer](unnumbered.md), send `interface` and not `peer_ip`. In the paths, `{ip}` is then the name of the interface.
+
 ### Change a peer
 
 Send only the fields that you want to change:
@@ -56,10 +58,44 @@ The answer has three fields:
 | `session_reset` | `true` if the change reset the session |
 | `needs_soft_reset_in` | `true` if you must reset the session to apply the new import policy |
 
+- To change the settings of a dynamic neighbor, change its group.
 - To remove a list, send an empty list.
 - To remove the password, send an empty `auth_password`.
 - You cannot change `peer_ip` or `admin_down`. Use the paths `enable` and `disable` for the second one.
 - If one field is not correct, nothing changes.
+
+### Graceful Restart of a peer
+
+`GET /peers/{ip}` shows these fields for [Graceful Restart](graceful-restart.md):
+
+| Field | Meaning |
+|---|---|
+| `gr_notification_negotiated` | `true` if the two routers use RFC 8538 in this session |
+| `llgr_negotiated` | Address families with Long-Lived Graceful Restart in this session |
+| `gr_stale_families` | Address families that can have `stale` routes now |
+| `llgr_stale_families` | Address families whose long-lived `stale` time runs now |
+
+## Peer groups and dynamic neighbors
+
+| Method | Path | Function | Status |
+|---|---|---|---|
+| `GET` | `/peer-groups` | Show all peer groups | 200 |
+| `POST` | `/peer-groups` | Add a peer group | 201 |
+| `PATCH` | `/peer-groups/{name}` | Change some settings of a group | 200 |
+| `DELETE` | `/peer-groups/{name}` | Remove a group that is not in use | 204 |
+| `GET` | `/dynamic-neighbors` | Show the prefixes | 200 |
+| `POST` | `/dynamic-neighbors` | Accept connections from a prefix | 201 |
+| `DELETE` | `/dynamic-neighbors` | Do not accept new connections from a prefix | 204 |
+
+```sh
+curl -X POST http://127.0.0.1:8080/peer-groups -H "Content-Type: application/json" \
+  -d '{"name":"edge","remote_as":65002,"hold_time":30}'
+
+curl -X POST http://127.0.0.1:8080/dynamic-neighbors -H "Content-Type: application/json" \
+  -d '{"prefix":"10.1.0.0/16","peer_group":"edge"}'
+```
+
+The answer to `PATCH` has the fields `peer_group`, `sessions_reset`, and `needs_soft_reset_in`. The second field is the number of sessions that the change reset. Refer to [Peer groups and dynamic neighbors](peer-groups.md).
 
 ## Routes
 
@@ -166,5 +202,5 @@ An error has a code and a message:
 | 400 | A value is not correct |
 | 401 | The token is missing or not correct |
 | 404 | The item does not exist |
-| 409 | The item exists, or the session is not established |
+| 409 | The item exists or is in use, or the session is not established |
 | 422 | The JSON is not correct |

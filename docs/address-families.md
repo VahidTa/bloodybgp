@@ -253,7 +253,7 @@ Routes with SRv6 services do not operate without this attribute. If such routes 
 - ADD-PATH operates only for unicast routes.
 - An L3VPN route has a maximum of one label.
 - EVPN route types 6 to 8 (RFC 9251) are not supported.
-- On an IPv6 session, IPv4 routes with an IPv6 next hop (RFC 8950) are not supported. Thus, IPv4 flowspec rules can fail the validation on such a session.
+- Only IPv4 unicast routes can have an IPv6 next hop (RFC 8950). VPN routes cannot.
 
 ## Differences from GoBGP and RustyBGP
 

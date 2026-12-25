@@ -1,0 +1,190 @@
+/// Long-Lived Graceful Restart (RFC 9494) on top of `gr_session_down` and `gr_session_established`:
+/// when the restart time of a peer ends, its stale routes stay for the Long-Lived Stale Time as routes
+/// of last resort.
+namespace bloodybgp
+
+/// Default for the RFC 8538 §4.1 "stale timer": how long to wait for End-of-RIB of a peer that is
+/// back. Same value as GoBGP's default deferral time.
+pub const GR_STALE_TIME_DEFAULT_S: u16 = 360u16
+
+/// Long-Lived Stale Time of one address family, as agreed in the last session.
+@derive(Copy, Eq, Show)
+pub struct LongLivedFamily {
+    /// Mask bit of the family, as in `PeerSession.gr_unicast_mask` and `PeerSession.fam_gr_mask`.
+    pub family: u16,
+    pub stale_ms: u64,
+    /// When the timer ends; 0 while it does not run. It runs from the end of the restart time until
+    /// End-of-RIB, also over later sessions and resets (RFC 9494 §4.2).
+    pub deadline_ms: u64 = 0u64,
+}
+
+/// Long-lived stale routes of one peer.
+@derive(Eq, Show)
+pub struct LongLivedState {
+    pub families: Vec<LongLivedFamily> = [],
+    /// Families whose stale routes are past the restart time.
+    pub phase: u16 = 0u16,
+    /// Families whose timer ended in this session before End-of-RIB came. If the session ends first
+    /// as well, their routes are not kept again (RFC 9494 §4.2).
+    pub expired: u16 = 0u16,
+}
+
+/// Families whose timer runs.
+pub fn LongLivedState.running(s: LongLivedState) -> u16 {
+    let mask: u16 = 0u16
+    for f in s.families {
+        if f.deadline_ms != 0u64 { mask = mask | f.family }
+    }
+    mask
+}
+
+/// Families that stay after the restart time when this session ends, each with its stale time: the
+/// peer's value, but at most our own `llgr_stale_time` (RFC 9494 §4.2).
+fn PeerSession.long_lived_agreed(p: PeerSession) -> Vec<LongLivedFamily> {
+    let out: Vec<LongLivedFamily> = []
+    if p.fsm.adv_llgr_time is .Some(_) && p.fsm.peer_llgr is .Some(offers) {
+        for o in offers {
+            if o.stale_s != 0u32 && (o.family & p.gr_forwarding & p.fsm.adv_llgr_families) != 0u16 {
+                let s: u32 = std.num.min(o.stale_s, p.config.llgr_stale_time)
+                out.push(LongLivedFamily { family: o.family, stale_ms: s.to_u64() * 1_000u64 })
+            }
+        }
+    }
+    out
+}
+
+fn long_lived_mask(list: Vec<LongLivedFamily>) -> u16 {
+    let mask: u16 = 0u16
+    for f in list { mask = mask | f.family }
+    mask
+}
+
+/// The mask for a list of family names, with bits for the unicast families too.
+pub fn parse_gr_families(names: Vec<str>) -> u16 fails { std.Malformed } {
+    let mask: u16 = parse_families(names)?
+    for n in names {
+        if n == "ipv4" || n == "ipv4-unicast" { mask = mask | GR_V4_UNICAST }
+        if n == "ipv6" || n == "ipv6-unicast" { mask = mask | GR_V6_UNICAST }
+    }
+    mask
+}
+
+/// Names of the families in a Graceful Restart mask.
+pub fn gr_mask_names(mask: u16) -> Vec<str> {
+    let out: Vec<str> = []
+    if (mask & GR_V4_UNICAST) != 0u16 { out.push("ipv4") }
+    if (mask & GR_V6_UNICAST) != 0u16 { out.push("ipv6") }
+    for n in family_mask_names(mask & (ALL_FAMILIES ^ GR_UNICAST)) { out.push(n.clone()) }
+    out
+}
+
+/// Of the families whose timer runs, those the peer says it preserved. The Graceful Restart capability
+/// counts too, unless it leaves the family out to skip the restart time (RFC 9494 §4.2, §5).
+fn DaemonState.long_lived_preserved(d: DaemonState, idx: u64) -> u16 {
+    if d.peers[idx].fsm.adv_llgr_time is .None {
+        return 0u16
+    }
+    let mask: u16 = 0u16
+    if d.peers[idx].fsm.peer_llgr is .Some(offers) {
+        for o in offers {
+            if o.forwarding { mask = mask | o.family }
+        }
+    }
+    mask & (d.peers[idx].fsm.peer_gr_forwarding | (ALL_FAMILIES ^ d.peers[idx].fsm.peer_gr_families))
+}
+
+/// Remember the stale times for the families kept after the end of a session. Timers that run already
+/// are not touched.
+fn DaemonState.long_lived_keep(mut d: DaemonState, idx: u64, move agreed: Vec<LongLivedFamily>, kept: u16) {
+    let next: Vec<LongLivedFamily> = []
+    for f in agreed {
+        if (f.family & kept) == 0u16 { continue }
+        let n: LongLivedFamily = f
+        for old in d.peers[idx].long_lived.families {
+            if old.family == f.family { n.deadline_ms = old.deadline_ms }
+        }
+        next.push(n)
+    }
+    d.peers[idx].long_lived = LongLivedState { families: next }
+}
+
+/// The restart time is over for the families of `mask`, and the peer is not back: keep the stale routes
+/// of those with a Long-Lived Stale Time as routes of last resort, and drop the others.
+fn DaemonState.begin_long_lived(mut d: DaemonState, idx: u64, mask: u16, now_ms: u64) {
+    if mask == 0u16 {
+        return
+    }
+    let begun: u16 = 0u16
+    for i in 0u64..d.peers[idx].long_lived.families.len() {
+        let f: LongLivedFamily = d.peers[idx].long_lived.families[i]
+        if (f.family & mask) == 0u16 { continue }
+        begun = begun | f.family
+        if f.deadline_ms == 0u64 {
+            d.peers[idx].long_lived.families[i].deadline_ms = now_ms + f.stale_ms
+        }
+    }
+    d.peers[idx].long_lived.phase = d.peers[idx].long_lived.phase | begun
+    d.gr_sweep_unicast(idx, mask & (ALL_FAMILIES ^ begun))
+    d.gr_sweep_families(idx, mask & (ALL_FAMILIES ^ begun))
+
+    let peer_ip: u32 = d.peers[idx].config.peer_ip
+    if (begun & GR_V4_UNICAST) != 0u16 {
+        d.broadcast_v4_changes(d.rib.v4.begin_long_lived(peer_ip))
+        d.rs_broadcast_v4(d.rs_rib.v4.begin_long_lived(peer_ip), peer_ip)
+    }
+    if (begun & GR_V6_UNICAST) != 0u16 {
+        d.broadcast_v6_changes(d.rib.v6.begin_long_lived(peer_ip))
+        d.rs_broadcast_v6(d.rs_rib.v6.begin_long_lived(peer_ip), peer_ip)
+    }
+    d.unicast_changed()
+    d.broadcast_family_keys(d.fam_rib.begin_long_lived(peer_ip, begun))
+    d.rs_broadcast_families(d.rs_fam.begin_long_lived(peer_ip, begun), peer_ip)
+}
+
+/// The families of `mask` have no stale routes any more.
+fn DaemonState.long_lived_done(mut d: DaemonState, idx: u64, mask: u16) {
+    if d.peers[idx].long_lived.families.is_empty() {
+        return
+    }
+    d.peers[idx].long_lived.phase = d.peers[idx].long_lived.phase & (ALL_FAMILIES ^ mask)
+    for i in 0u64..d.peers[idx].long_lived.families.len() {
+        if (d.peers[idx].long_lived.families[i].family & mask) != 0u16 {
+            d.peers[idx].long_lived.families[i].deadline_ms = 0u64
+        }
+    }
+}
+
+/// The time of `gr_session_down` or `gr_session_established` is over for the families of `mask`.
+fn DaemonState.gr_time_over(mut d: DaemonState, idx: u64, mask: u16, now_ms: u64) {
+    if d.peers[idx].fsm.state is .Established {
+        // The peer is back, but its End-of-RIB is late. Long-lived routes have a timer of their own.
+        let due: u16 = mask & (ALL_FAMILIES ^ d.peers[idx].long_lived.running())
+        d.gr_sweep_unicast(idx, due)
+        d.gr_sweep_families(idx, due)
+    } else {
+        d.begin_long_lived(idx, mask & (ALL_FAMILIES ^ d.peers[idx].long_lived.phase), now_ms)
+    }
+}
+
+/// Timer work: a Long-Lived Stale Time that ended takes all stale routes of its family along.
+fn DaemonState.tick_long_lived(mut d: DaemonState, now_ms: u64) {
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].long_lived.families.is_empty() { continue }
+        let due: u16 = 0u16
+        for f in d.peers[i].long_lived.families {
+            if f.deadline_ms != 0u64 && now_ms >= f.deadline_ms { due = due | f.family }
+        }
+        if due == 0u16 { continue }
+        if d.peers[i].fsm.state is .Established {
+            d.peers[i].long_lived.expired = d.peers[i].long_lived.expired | due
+        }
+        d.gr_sweep_unicast(i, due)
+        d.gr_sweep_families(i, due)
+    }
+}
+
+/// Whether a neighbor may get long-lived stale routes: only if it sent the Long-Lived Graceful Restart
+/// capability (RFC 9494 §4.3). The optional procedure for other iBGP neighbors (§4.6) is not used.
+fn DaemonState.takes_llgr_stale(d: DaemonState, idx: u64) -> bool {
+    d.peers[idx].fsm.peer_llgr is .Some(_)
+}

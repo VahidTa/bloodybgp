@@ -38,14 +38,14 @@ pub fn render_prometheus_metrics(d: DaemonState) -> str {
     prom_line(mut out, "# HELP bloodybgp_peer_prefixes Live Adj-RIB-In prefixes learned from peer.")
     prom_line(mut out, "# TYPE bloodybgp_peer_prefixes gauge")
     for p in d.peers {
-        let pip_s: str = format_ipv4(p.config.peer_ip)
-        let ras: u32 = p.config.remote_as
+        let pip_s: str = if p.config.is_unnumbered() { p.config.interface.clone() } else { format_ipv4(p.config.peer_ip) }
+        let ras: u32 = p.peer_as()
         let up: u8 = if p.fsm.state is .Established { 1u8 } else { 0u8 }
         prom_line(mut out, "bloodybgp_peer_up{peer=\"$pip_s\",remote_as=\"$ras\"} $up")
         prom_line(mut out, "bloodybgp_peer_messages_in_total{peer=\"$pip_s\",remote_as=\"$ras\"} ${p.fsm.msg_in}")
         prom_line(mut out, "bloodybgp_peer_messages_out_total{peer=\"$pip_s\",remote_as=\"$ras\"} ${p.fsm.msg_out}")
-        let p4: u64 = d.rib.adj_rib_in_v4(p.config.peer_ip).len()
-        let p6: u64 = d.rib.adj_rib_in_v6(p.config.peer_ip).len()
+        let p4: u64 = d.rib.v4.count_from(p.config.peer_ip) + d.rs_rib.v4.count_from(p.config.peer_ip)
+        let p6: u64 = d.rib.v6.count_from(p.config.peer_ip) + d.rs_rib.v6.count_from(p.config.peer_ip)
         prom_line(mut out, "bloodybgp_peer_prefixes{peer=\"$pip_s\",family=\"ipv4\"} $p4")
         prom_line(mut out, "bloodybgp_peer_prefixes{peer=\"$pip_s\",family=\"ipv6\"} $p6")
     }
@@ -60,31 +60,18 @@ pub fn render_prometheus_metrics(d: DaemonState) -> str {
     prom_line(mut out, "bloodybgp_rib_paths{family=\"ipv4\"} ${d.rib.path_count()}")
     prom_line(mut out, "bloodybgp_rib_paths{family=\"ipv6\"} ${d.rib.v6_path_count()}")
 
+    prom_line(mut out, "# HELP bloodybgp_route_server_paths Unicast paths from route server clients, kept apart from the Loc-RIB.")
+    prom_line(mut out, "# TYPE bloodybgp_route_server_paths gauge")
+    prom_line(mut out, "bloodybgp_route_server_paths{family=\"ipv4\"} ${d.rs_rib.path_count()}")
+    prom_line(mut out, "bloodybgp_route_server_paths{family=\"ipv6\"} ${d.rs_rib.v6_path_count()}")
+
     prom_line(mut out, "# HELP bloodybgp_rpki_roas Loaded RPKI ROA/VRP entries.")
     prom_line(mut out, "# TYPE bloodybgp_rpki_roas gauge")
     prom_line(mut out, "bloodybgp_rpki_roas{family=\"ipv4\"} ${d.roas.v4.len()}")
     prom_line(mut out, "bloodybgp_rpki_roas{family=\"ipv6\"} ${d.roas.v6.len()}")
 
-    let v4_valid: u64 = 0u64
-    let v4_invalid: u64 = 0u64
-    let v4_not_found: u64 = 0u64
-    for rp in d.rib.loc_rib() {
-        match rp.rpki_state {
-            .Valid => v4_valid += 1u64,
-            .Invalid => v4_invalid += 1u64,
-            .NotFound => v4_not_found += 1u64,
-        }
-    }
-    let v6_valid: u64 = 0u64
-    let v6_invalid: u64 = 0u64
-    let v6_not_found: u64 = 0u64
-    for rp6 in d.rib.loc_rib_v6() {
-        match rp6.rpki_state {
-            .Valid => v6_valid += 1u64,
-            .Invalid => v6_invalid += 1u64,
-            .NotFound => v6_not_found += 1u64,
-        }
-    }
+    let (v4_valid, v4_invalid, v4_not_found): (u64, u64, u64) = d.rib.v4.rpki_counts()
+    let (v6_valid, v6_invalid, v6_not_found): (u64, u64, u64) = d.rib.v6.rpki_counts()
     prom_line(mut out, "# HELP bloodybgp_rpki_routes Loc-RIB routes grouped by RFC 6811 origin validation state.")
     prom_line(mut out, "# TYPE bloodybgp_rpki_routes gauge")
     prom_line(mut out, "bloodybgp_rpki_routes{family=\"ipv4\",state=\"valid\"} $v4_valid")
@@ -120,6 +107,30 @@ pub fn render_prometheus_metrics(d: DaemonState) -> str {
         let up: u8 = if bc.connected { 1u8 } else { 0u8 }
         prom_line(mut out, "bloodybgp_bmp_collector_connected{address=\"$addr_label\"} $up")
         prom_line(mut out, "bloodybgp_bmp_messages_sent_total{address=\"$addr_label\"} ${bc.messages_sent}")
+    }
+
+    prom_line(mut out, "# HELP bloodybgp_bfd_session_up Whether the BFD session of a peer with BFD is up (1=up, 0=not up).")
+    prom_line(mut out, "# TYPE bloodybgp_bfd_session_up gauge")
+    prom_line(mut out, "# HELP bloodybgp_bfd_failures_total Path failures that BFD detected.")
+    prom_line(mut out, "# TYPE bloodybgp_bfd_failures_total counter")
+    prom_line(mut out, "# HELP bloodybgp_bfd_packets_total BFD packets sent and accepted.")
+    prom_line(mut out, "# TYPE bloodybgp_bfd_packets_total counter")
+    for p in d.peers {
+        if !p.config.bfd { continue }
+        let addr: str = p.config.addr_str()
+        let (up, failures, sent, received): (u8, u64, u64, u64) = match p.bfd_view {
+            .Some(v) => (if v.state is .Up { 1u8 } else { 0u8 }, v.failures, v.packets_sent, v.packets_received),
+            .None => (0u8, 0u64, 0u64, 0u64),
+        }
+        prom_line(mut out, "bloodybgp_bfd_session_up{peer=\"$addr\"} $up")
+        prom_line(mut out, "bloodybgp_bfd_failures_total{peer=\"$addr\"} $failures")
+        prom_line(mut out, "bloodybgp_bfd_packets_total{peer=\"$addr\",direction=\"sent\"} $sent")
+        prom_line(mut out, "bloodybgp_bfd_packets_total{peer=\"$addr\",direction=\"received\"} $received")
+    }
+    prom_line(mut out, "# HELP bloodybgp_bfd_discarded_packets_total Received BFD packets that were discarded, by reason.")
+    prom_line(mut out, "# TYPE bloodybgp_bfd_discarded_packets_total counter")
+    for i in 0u64..BFD_DISCARDS.len() {
+        prom_line(mut out, "bloodybgp_bfd_discarded_packets_total{reason=\"${BFD_DISCARDS[i].to_name()}\"} ${d.bfd_discards[i]}")
     }
 
     prom_line(mut out, "# HELP bloodybgp_kernel_routes Routes for the Linux kernel, by state.")

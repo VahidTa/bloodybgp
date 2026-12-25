@@ -361,7 +361,7 @@ test "family routes: Graceful Restart staleness, End-of-RIB and expiry per famil
     // The 60 s restart timer stopped when the session came back; the wait for End-of-RIB is longer.
     d.sweep_expired_gr(61_000u64)
     assert d.family_routes(FAM_EVPN).len() == 6u64
-    d.sweep_expired_gr(2_002u64 + GR_END_OF_RIB_MS)
+    d.sweep_expired_gr(2_002u64 + 360_000u64)
     assert d.family_routes(FAM_EVPN).is_empty()
     assert d.family_routes(FAM_VPNV4).len() == 1u64
 }

@@ -672,6 +672,7 @@ pub fn CompiledPolicyChain.eval_v4(
             }
             if stmt.actions.next_hop_v4 is .Some(nh) {
                 path.next_hop = nh
+                path.hop6 = .None
                 nh_override = .Some(nh)
             }
             if !(stmt.disposition is .Pass) {
@@ -719,6 +720,7 @@ pub fn CompiledPolicyChain.eval_v6(
             }
             if stmt.actions.next_hop_v6 is .Some(nh) {
                 path.next_hop = nh
+                path.hop6 = .None
                 nh_override = .Some(nh)
             }
             if !(stmt.disposition is .Pass) {
@@ -734,6 +736,8 @@ pub fn CompiledPolicyChain.eval_v6(
 pub struct PolicyEngine {
     pub prefix_sets: Vec<PrefixSet>,
     pub policies: Vec<RoutePolicy>,
+    /// Changes with every edit, so that compiled chains know when they are out of date.
+    pub revision: u64 = 0u64,
 }
 
 pub fn PolicyEngine.new() -> PolicyEngine {
@@ -754,6 +758,7 @@ pub fn PolicyEngine.get_prefix_set(e: PolicyEngine, name: str) -> Option<PrefixS
 
 pub fn PolicyEngine.upsert_prefix_set(mut e: PolicyEngine, move set: PrefixSet) {
     let name: str = set.name.clone()
+    e.revision += 1u64
     for i in 0u64..e.prefix_sets.len() {
         if e.prefix_sets[i].name == name {
             e.prefix_sets[i] = move set
@@ -775,6 +780,7 @@ pub fn PolicyEngine.remove_prefix_set(mut e: PolicyEngine, name: str) -> bool {
     }
     if found {
         e.prefix_sets = kept
+        e.revision += 1u64
     }
     found
 }
@@ -808,6 +814,7 @@ pub fn PolicyEngine.upsert_policy(mut e: PolicyEngine, move policy: RoutePolicy)
         }
     }
     let name: str = policy.name.clone()
+    e.revision += 1u64
     for i in 0u64..e.policies.len() {
         if e.policies[i].name == name {
             e.policies[i] = move policy
@@ -829,6 +836,7 @@ pub fn PolicyEngine.remove_policy(mut e: PolicyEngine, name: str) -> bool {
     }
     if found {
         e.policies = kept
+        e.revision += 1u64
     }
     found
 }

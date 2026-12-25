@@ -1,0 +1,258 @@
+/// Features that meet each other: route server, peer groups, dynamic neighbors, Long-Lived Graceful
+/// Restart, BFD, RFC 8950, and the packing of UPDATEs.
+namespace bloodybgp
+
+/// Route server with clients .2 (AS 65002, may restart), .3 (AS 65003, takes long-lived stale routes),
+/// .4 (AS 65004, does not) and .5 (AS 65005).
+fn cb_llgr_daemon() -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    for n in [2u32, 3u32, 4u32, 5u32] {
+        let c: PeerConfig = ll_cfg(rs_ip(n), 65000u32 + n)
+        c.route_server_client = true
+        assert d.add_peer(c)
+        if n <= 3u32 {
+            gr_connect(mut d, rs_ip(n), ll_open(rs_ip(n), 65000u32 + n, 60u16, LL_HOUR_S, ALL_FAMILIES), 1_000u64)
+        } else {
+            let _ = fam_up(mut d, rs_ip(n), 65000u32 + n, ALL_FAMILIES, 1_000u64)
+        }
+        let _ = d.drain_peer_outbox(rs_ip(n))
+    }
+    d
+}
+
+test "combined: a route server client gets long-lived stale routes only if it knows them (RFC 9494 section 4.3)" {
+    let d: DaemonState = cb_llgr_daemon()?
+    // The only route of one prefix, and the better one of another.
+    ll_send(mut d, rs_ip(2u32), "203.0.113.0/24", [], 1_010u64)?
+    ll_send(mut d, rs_ip(2u32), "192.0.2.0/24", [], 1_010u64)?
+    let _ = d.on_peer_message(rs_ip(5u32), .Update(rs_route("192.0.2.0/24", [65005u32, 65100u32], "10.0.0.5", [])?), 1_020u64)
+    let vpn: FamilyNlri = fam_vpn_nlri("65000:1", "10.1.0.0/16", 100u32)?
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .MpReachFamily { family: FAM_VPNV4, next_hop: [10u8, 0u8, 0u8, 2u8], nlri: [vpn.clone()] },
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+    ] }), 1_020u64)
+    for n in [3u32, 4u32] {
+        let (msgs, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(n))
+        assert !msgs.is_empty()
+    }
+    assert d.rs_fam.peer_path_count(rs_ip(2u32)) == 1u64
+    d.on_peer_disconnected(rs_ip(2u32), LL_DOWN)
+    d.sweep_expired_gr(LL_START - 1u64)
+    // Nothing changes for anybody during the restart time.
+    assert rs_got(mut d, 3u32)?.is_empty() && rs_got(mut d, 4u32)?.is_empty()
+    d.sweep_expired_gr(LL_START)
+    let three: Vec<UpdateMessage> = rs_got(mut d, 3u32)?
+    let four: Vec<UpdateMessage> = rs_got(mut d, 4u32)?
+    let (kept, dropped): (bool, bool) = (false, false)
+    for u in three {
+        assert u.withdrawn.is_empty()
+        if u.nlri.contains(parse_prefix("203.0.113.0/24")?) { kept = ll_communities(u) == [LL_STALE] && rs_as_path(u) == "65002" }
+    }
+    for u in four {
+        if u.withdrawn.contains(parse_prefix("203.0.113.0/24")?) { dropped = true }
+        assert !u.nlri.contains(parse_prefix("203.0.113.0/24")?) && !ll_communities(u).contains(LL_STALE)
+    }
+    assert kept && dropped
+    // Both now use the route of the other client for the second prefix.
+    for list in [three, four] {
+        let other: bool = false
+        for u in list { other = other || (u.nlri.contains(parse_prefix("192.0.2.0/24")?) && rs_as_path(u) == "65005 65100") }
+        assert other
+    }
+    // The routes of the other families follow the same rule.
+    assert d.rs_fam.peer_path_count(rs_ip(2u32)) == 1u64
+    let c3: RsClient = RsClient { peer_ip: rs_ip(3u32), asn: 65003u32, llgr: true }
+    let c4: RsClient = RsClient { peer_ip: rs_ip(4u32), asn: 65004u32 }
+    let key: Vec<u8> = vpn.table_key()
+    assert d.rs_fam.client_path(key, c3, d.family_export_ctx(1u64), .None) is .Some((_, u3)) && ll_communities(u3) == [LL_STALE]
+    assert d.rs_fam.client_path(key, c4, d.family_export_ctx(2u64), .None) is .None
+    // The client is back: its routes are as before, and the stale ones that it does not send go.
+    gr_connect(mut d, rs_ip(2u32), ll_open(rs_ip(2u32), 65002u32, 60u16, LL_HOUR_S, ALL_FAMILIES), LL_START + 1_000u64)
+    ll_send(mut d, rs_ip(2u32), "203.0.113.0/24", [], LL_START + 1_100u64)?
+    let back: Vec<UpdateMessage> = rs_got(mut d, 4u32)?
+    assert back.len() == 1u64 && back[0u64].nlri == [parse_prefix("203.0.113.0/24")?] && ll_communities(back[0u64]).is_empty()
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(UpdateMessage.eor_v4()), LL_START + 1_200u64)
+    assert d.rs_rib.peer_prefix_count(rs_ip(2u32)) == 1u64
+}
+
+/// Route server with clients .2, .3 and .4; .4 does not offer RFC 8950.
+fn cb_ext_daemon() -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    for n in [2u32, 3u32, 4u32] {
+        let c: PeerConfig = rs_cfg(rs_ip(n), 65000u32 + n, true)
+        c.extended_next_hop = true
+        assert d.add_peer(c)
+        let open: OpenMessage = fam_open_msg(rs_ip(n), 65000u32 + n, 0u16)
+        open.capabilities.push(.MultiProtocol { afi: AFI_IPV6, safi: SAFI_UNICAST })
+        if n != 4u32 { open.capabilities.push(.ExtendedNextHop([ExtNextHopCap { afi: 1u16, safi: 1u16, next_hop_afi: 2u16 }])) }
+        gr_connect(mut d, rs_ip(n), open, 1u64)
+        let _ = d.drain_peer_outbox(rs_ip(n))
+    }
+    d
+}
+
+test "combined: a route server passes both addresses of an IPv6 next hop on (RFC 7947 section 2.2.1)" {
+    let d: DaemonState = cb_ext_daemon()?
+    let both: Vec<u8> = ut_octets("2001:db8::2", "fe80::2")?
+    let _ = d.on_peer_message(rs_ip(2u32), ut_v6_update(65002u32, "2001:db8:5::/48", both)?, 10u64)
+    for n in [3u32, 4u32] {
+        let (msgs, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(n))
+        assert ut_sent_hop(msgs) == both
+    }
+    // IPv4 routes too, but only to a client that can read them.
+    let _ = d.on_peer_message(rs_ip(2u32), ut_v4_update(65002u32, "192.0.2.0/24", both)?, 11u64)
+    let (three, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(3u32))
+    assert ut_sent_hop(three) == both
+    let (four, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(4u32))
+    assert four.is_empty()
+    // That client gets the best route it can read instead.
+    let _ = d.on_peer_message(rs_ip(3u32), .Update(rs_route("192.0.2.0/24", [65003u32, 65100u32], "10.0.0.3", [])?), 12u64)
+    let (next, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(4u32))
+    assert next.len() == 1u64 && next[0u64] is .Update(u) && rs_as_path(u) == "65003 65100"
+}
+
+test "combined: IPv4 routes with an IPv6 next hop are packed like the others" {
+    let wire: WireOpts = WireOpts { four_byte_as: true, ext_nh_v4: true }
+    let hop: Vec<u8> = ut_octets("2001:db8::2", "fe80::2")?
+    let msgs: Vec<BgpMessage> = []
+    let want: Vec<Prefix> = []
+    for i in 0u32..3000u32 {
+        want.push(sq_prefix(i))
+        msgs.push(.Update(UpdateMessage {
+            withdrawn: [], nlri: [sq_prefix(i)], mp_v4: 1u64,
+            attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .MpNextHopV4(hop.clone())],
+        }))
+    }
+    // The same attributes with another next hop, and with an IPv4 one, need UPDATEs of their own.
+    let other: Vec<u8> = ut_octets("2001:db8::3", "")?
+    msgs.push(ut_v4_update(65002u32, "192.0.2.0/24", other)?)
+    msgs.push(.Update(rs_route("198.51.100.0/24", [65002u32], "10.0.0.2", [])?))
+    let packed: Vec<BgpMessage> = pack_updates(move msgs)
+    assert packed.len() > 3u64 && packed.len() < 10u64
+    let got: Vec<Prefix> = []
+    for i in 0u64..packed.len() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_message_with_opts(packed[i], wire, mut buf)
+        assert buf.view_of().len() <= 4096u64
+        let (msg, _): (BgpMessage, u64) = decode_message_with_opts(buf.view_of(), wire)?
+        let .Update(u) = msg else { assert false; return }
+        if i + 2u64 < packed.len() {
+            assert u.mp_v4 == u.nlri.len() && ut_sent_hop([.Update(u.clone())]) == hop
+            for p in u.nlri { got.push(p) }
+        } else if i + 1u64 < packed.len() {
+            assert ut_sent_hop([.Update(u.clone())]) == other
+        } else {
+            assert u.mp_v4 == 0u64 && u.attrs.contains(PathAttr.NextHop(parse_ipv4("10.0.0.2")?))
+        }
+    }
+    assert got == want
+}
+
+test "combined: a BFD failure is a Hard Reset between routers with RFC 8538 (RFC 9384 section 4)" {
+    let d: DaemonState = bt_daemon(true)?
+    let ip: u32 = parse_ipv4("192.0.2.1")?
+    d.peers[0u64].config.gr_notification = true
+    d.peers[0u64].config.llgr_enabled = true
+    d.peers[0u64].config.llgr_families = GR_V4_UNICAST
+    let _ = d.on_peer_connected(ip, 1_000u64)
+    let open: OpenMessage = ll_open(ip, 65002u32, 120u16, LL_HOUR_S, ALL_FAMILIES)
+    open.set_gr_flag(GR_FLAG_NOTIFICATION)
+    let _ = d.on_peer_message(ip, .Open(open), 1_000u64)
+    let _ = d.on_peer_message(ip, .Keepalive, 1_000u64)
+    ll_send(mut d, ip, "203.0.113.0/24", [], 1_010u64)?
+    assert d.rib.prefix_count() == 1u64 && d.peers[0u64].fsm.gr_covers_notifications()
+    d.peers[0u64].outbox.clear()
+    d.on_bfd_event(BfdEvent { key: ip, up: false, diag: 1u8, heard_ms: 2_000u64 }, 2_150u64)
+    assert d.peers[0u64].outbox.len() == 1u64
+    assert d.peers[0u64].outbox[0u64] is .Notification(n) && n.subcode == CEASE_SUB_HARD_RESET && n.data == [ERR_CEASE, CEASE_SUB_BFD_DOWN]
+    // The path does not work, so no restart of any kind keeps the routes.
+    assert d.rib.prefix_count() == 0u64 && !d.peers[0u64].gr_active
+}
+
+const CB_CLIENTS: str = r#"{
+  "global": {"local_as": 65001, "router_id": "1.1.1.1"},
+  "peer_groups": [{"name": "ixp", "route_server_client": true, "bfd": true}],
+  "peers": [{"peer_ip": "10.1.0.9", "peer_group": "ixp", "remote_as": 65009}],
+  "dynamic_neighbors": [{"prefix": "10.0.0.0/24", "peer_group": "ixp"}]
+}"#
+
+test "combined: dynamic neighbors can be route server clients, except from our own AS" {
+    let d: DaemonState = pg_daemon(CB_CLIENTS)?
+    let _ = d.on_peer_connected(d.peers[0u64].config.peer_ip, 1u64)
+    let _ = d.on_peer_message(d.peers[0u64].config.peer_ip, .Open(OpenMessage.new(65009u32, 90u16, 9u32)), 1u64)
+    let _ = d.on_peer_message(d.peers[0u64].config.peer_ip, .Keepalive, 1u64)
+    // A client in our own AS cannot be a client: Bad Peer AS.
+    assert d.accept_incoming_addr(.V4(rs_ip(2u32)), 2u64) is .Accepted { .. }
+    assert dn_notif(d.on_peer_message(rs_ip(2u32), .Open(OpenMessage.new(65001u32, 90u16, 2u32)), 3u64)) == (ERR_OPEN, OPEN_SUB_BAD_PEER_AS)
+    d.on_peer_disconnected(rs_ip(2u32), 4u64)
+    assert d.accept_incoming_addr(.V4(rs_ip(2u32)), 5u64) is .Accepted { .. }
+    let _ = d.on_peer_message(rs_ip(2u32), .Open(OpenMessage.new(65002u32, 90u16, 2u32)), 6u64)
+    let _ = d.on_peer_message(rs_ip(2u32), .Keepalive, 6u64)
+    let _ = d.drain_peer_outbox(d.peers[0u64].config.peer_ip)
+    // Its AS is the one of its OPEN, for the loop check of the selection too.
+    assert d.rs_client(1u64).asn == 65002u32
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 7u64)
+    assert d.rs_rib.prefix_count() == 1u64 && d.rib.prefix_count() == 0u64
+    let (sent, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(d.peers[0u64].config.peer_ip)
+    assert sent.len() == 1u64 && sent[0u64] is .Update(u) && rs_as_path(u) == "65002"
+    // BFD runs with both, and ends with the dynamic one.
+    assert d.bfd_wanted(1u64).len() == 2u64
+    d.on_peer_disconnected(rs_ip(2u32), 8u64)
+    d.reap_dynamic_neighbors(10u64)
+    d.reap_dynamic_neighbors(10_000u64)
+    assert d.peers.len() == 1u64 && d.bfd_wanted(1u64).len() == 1u64 && d.rs_rib.prefix_count() == 0u64
+}
+
+test "combined: a peer group cannot make a member an impossible route server client" {
+    let d: DaemonState = pg_daemon(CB_CLIENTS)?
+    let own_as: AddPeerRequest = AddPeerRequest { peer_ip: "10.1.0.8", own: .Some(UpdatePeerRequest { peer_group: .Some("ixp"), remote_as: .Some(65001u32) }) }
+    assert d.add_neighbor(own_as) is .Err((code, _)) && code == "invalid_route_server"
+    // The change of the group is refused as a whole.
+    let next: UpdatePeerRequest = UpdatePeerRequest { route_server_client: .Some(true), rr_client: .Some(true) }
+    assert d.set_peer_group("ixp", next, false, 5u64) is .Err((code2, _)) && code2 == "invalid_route_server"
+    assert d.peers[0u64].config.route_server_client && !d.peers[0u64].config.rr_client
+    assert d.change_neighbor(0u64, UpdatePeerRequest { next_hop: .Some("self") }, 6u64) is .Err(_)
+}
+
+test "combined: a peer group that turns its members into clients moves their routes" {
+    let d: DaemonState = pg_daemon(r#"{"peer_groups": [{"name": "g"}], "peers": [{"peer_ip": "10.0.0.2", "peer_group": "g", "remote_as": 65002}]}"#)?
+    let ip: u32 = rs_ip(2u32)
+    pg_up(mut d, 0u64, 65002u32)
+    let _ = d.on_peer_message(ip, .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 40u64)
+    assert d.rib.prefix_count() == 1u64
+    let .Ok(done) = d.set_peer_group("g", UpdatePeerRequest { route_server_client: .Some(true) }, false, 50u64) else { assert false; return }
+    assert done.sessions_reset == 1u64 && d.rib.prefix_count() == 0u64
+    pg_up(mut d, 0u64, 65002u32)
+    let _ = d.on_peer_message(ip, .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 70u64)
+    assert d.rib.prefix_count() == 0u64 && d.rs_rib.prefix_count() == 1u64
+}
+
+test "combined: BFD follows an unnumbered neighbor" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let c: PeerConfig = ut_config("eth0", 0u32)
+    c.bfd = true
+    assert d.add_peer(c)
+    // There is no address yet.
+    assert d.bfd_wanted(1u64).is_empty()
+    let _ = d.unnumbered_update(ut_tables([(2u32, UT_PEER, 2u16)])?, 100u64)
+    let first: Vec<BfdSpec> = d.bfd_wanted(100u64)
+    assert first.len() == 1u64 && first[0u64].interface == "eth0" && first[0u64].peer == .V6(parse_ipv6(UT_PEER)?)
+    assert first[0u64].local is .None && first[0u64].min_ttl == 255u8 && !first[0u64].multihop
+    ut_connect(mut d, 0u64, 65002u32, true, 200u64)?
+    d.peers[0u64].session_up = true
+    let up: Vec<BfdSpec> = d.bfd_wanted(300u64)
+    assert up.len() == 1u64 && up[0u64].local == .Some(.V6(parse_ipv6(UT_OWN)?))
+}
+
+test "combined: a neighbor by interface takes its settings from a peer group" {
+    if !(std.os.target() is .Linux) { return }
+    let d: DaemonState = pg_daemon(r#"{"peer_groups": [{"name": "fabric", "bfd": true, "hold_time": 9}], "peers": [{"interface": "eth0", "peer_group": "fabric"}]}"#)?
+    let c: PeerConfig = d.peers[0u64].config
+    assert c.is_unnumbered() && c.remote_as == 0u32 && c.hold_time == 9u16 && c.bfd
+    let text: str = std.json.encode<DaemonConfig>(export_daemon_config(d))
+    assert text.contains(r#""interface":"eth0""#)
+    let .Ok(sum) = pg_reload(mut d, text)? else { assert false; return }
+    assert sum.peers_updated == 1u64 && d.peers.len() == 1u64
+    assert d.change_neighbor(0u64, UpdatePeerRequest { hold_time: .Some(30u16) }, 6u64) is .Ok(_)
+    assert d.peers[0u64].config.hold_time == 30u16 && d.peers[0u64].config.interface == "eth0"
+}

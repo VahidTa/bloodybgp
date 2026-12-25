@@ -1,0 +1,191 @@
+/// Next hops that the address in a route record cannot express: an IPv6 one of an IPv4 route
+/// (RFC 8950), and a link-local one, which means nothing without its interface (RFC 2545 §3).
+/// They are kept beside the shared attributes, so other routes pay nothing for them.
+namespace bloodybgp
+
+@derive(Copy, Eq, Show)
+pub struct Hop6 {
+    /// The address that other routers can use too, or `::`.
+    pub global: Ipv6Addr = V6_UNSPECIFIED,
+    /// The link-local address, or `::`, and the interface it belongs to. Interface 0 is unknown.
+    pub link: Ipv6Addr = V6_UNSPECIFIED,
+    pub ifindex: u32 = 0u32,
+}
+
+pub fn Ipv6Addr.is_link_local(ip: Ipv6Addr) -> bool {
+    ip.hi >> 54u64 == 0x3FAu64
+}
+
+/// The next hop field of MP_REACH_NLRI, 16 or 32 octets, from a session on interface `ifindex`.
+/// Without a global address some routers send `::` or the link-local address in its place. A second
+/// address that is not link-local is ignored, as GoBGP does.
+pub fn Hop6.from_wire(raw: [u8], ifindex: u32) -> Option<Hop6> {
+    if raw.len() != 16u64 && raw.len() != 32u64 { return .None }
+    let first: Ipv6Addr = Ipv6Addr { hi: read_uint_be(raw[0u64..8u64]), lo: read_uint_be(raw[8u64..16u64]) }
+    let h: Hop6 = if first.is_link_local() { Hop6 { link: first, ifindex } } else { Hop6 { global: first } }
+    if raw.len() == 32u64 {
+        let second: Ipv6Addr = Ipv6Addr { hi: read_uint_be(raw[16u64..24u64]), lo: read_uint_be(raw[24u64..32u64]) }
+        if second.is_link_local() {
+            h.link = second
+            h.ifindex = ifindex
+        }
+    }
+    .Some(h)
+}
+
+/// The address to show: the global one if there is one.
+pub fn Hop6.main(h: Hop6) -> Ipv6Addr {
+    if h.global == V6_UNSPECIFIED { h.link } else { h.global }
+}
+
+/// The next hop field of MP_REACH_NLRI (RFC 2545 §3).
+pub fn Hop6.octets(h: Hop6) -> Vec<u8> {
+    let out: Vec<u8> = h.main().to_bytes()
+    if h.global != V6_UNSPECIFIED && h.link != V6_UNSPECIFIED { push_all(h.link.to_bytes().view_of(), mut out) }
+    out
+}
+
+/// What decides whether the next hop can be reached: the link-local address and its interface, or
+/// the global address.
+pub fn Hop6.key(h: Hop6) -> IpKey {
+    if h.link == V6_UNSPECIFIED { return IpKey.v6(h.global) }
+    let k: IpKey = IpKey.v6(h.link)
+    k.scope = h.ifindex
+    k
+}
+
+/// The next hop as a neighbor on interface `ifindex` can use it, or `None` if our own address has to
+/// take its place: a link-local address is only good on its own link (RFC 2545 §3).
+fn Hop6.passed_on(h: Hop6, ifindex: u32) -> Option<Hop6> {
+    if h.link == V6_UNSPECIFIED || (ifindex != 0u32 && ifindex == h.ifindex) { return .Some(h) }
+    if h.global == V6_UNSPECIFIED { .None } else { .Some(Hop6 { global: h.global }) }
+}
+
+@inline
+fn unbox_hop6(b: Option<Box<Hop6>>) -> Option<Hop6> {
+    if b is .Some(x) {
+        for h in x.view_of() { return .Some(h) }
+    }
+    .None
+}
+
+/// Next hop of IPv4 routes in MP_REACH_NLRI: the address for `Path.next_hop`, and `Path.hop6`. An
+/// IPv4 address comes in 4 octets, or mapped into IPv6 (RFC 8950 §3, §8).
+fn v4_hop_from_wire(raw: [u8], ifindex: u32) -> (u32, Option<Box<Hop6>>) {
+    if raw.len() == 4u64 { return (read_uint_be(raw).to_u32(), .None) }
+    let .Some(h) = Hop6.from_wire(raw, ifindex) else { return (0u32, .None) }
+    let k: IpKey = IpKey.v6(h.global).unmapped()
+    if k.v6 { (0u32, .Some(Box.new(h))) } else { (k.lo.to_u32(), .None) }
+}
+
+/// Next hop that an operator gives to an IPv4 route: IPv4, or an IPv6 address other than `::` and
+/// link-local ones, which would need an interface.
+pub fn v4_hop_from_text(s: str) -> (u32, Option<Box<Hop6>>) fails { std.Malformed } {
+    if !s.contains(":") { return (parse_ipv4(s)?, .None) }
+    let ip: Ipv6Addr = parse_ipv6(s)?
+    if ip == V6_UNSPECIFIED || ip.is_link_local() { fail std.Malformed { at: 0u64 } }
+    v4_hop_from_wire(ip.to_bytes().view_of(), 0u32)
+}
+
+/// Our own next hops on a session, and what the peer accepts.
+@derive(Copy, Eq, Show)
+pub struct OwnHops {
+    pub v4: u32 = 0u32,
+    pub v6: Option<Ipv6Addr> = .None,
+    /// Set on an unnumbered session.
+    pub link: Option<Hop6> = .None,
+    /// The peer accepts IPv4 routes with an IPv6 next hop.
+    pub ext_v4: bool = false,
+}
+
+/// Our IPv6 next hop for IPv4 routes, if one belongs there: RFC 8950 §5 keeps to the IP version of
+/// the session. An unnumbered session has no IPv4 address, so nothing else can stand in.
+fn OwnHops.for_v4(o: OwnHops) -> Option<Hop6> {
+    if o.link is .Some(h) { return .Some(h) }
+    match o.v6 {
+        .Some(ip) if o.ext_v4 && IpKey.v6(ip).unmapped().v6 => .Some(Hop6 { global: ip }),
+        _ => .None,
+    }
+}
+
+fn OwnHops.ifindex(o: OwnHops) -> u32 {
+    if o.link is .Some(h) { h.ifindex } else { 0u32 }
+}
+
+/// What the next hop is when `w` goes to a peer without next hop self.
+fn OwnHops.relay_v4(o: OwnHops, mut w: Path) {
+    let .Some(h) = unbox_hop6(w.hop6) else { return }
+    match h.passed_on(o.ifindex()) {
+        .Some(kept) => if kept != h { w.hop6 = .Some(Box.new(kept)) },
+        .None => o.put_v4(mut w),
+    }
+}
+
+fn OwnHops.relay_v6(o: OwnHops, mut w: Ipv6Path) {
+    let .Some(h) = unbox_hop6(w.hop6) else { return }
+    match h.passed_on(o.ifindex()) {
+        .Some(kept) => if kept != h { w.hop6 = .None },
+        .None => o.put_v6(mut w),
+    }
+}
+
+/// Next hop self.
+fn OwnHops.put_v4(o: OwnHops, mut w: Path) {
+    match o.for_v4() {
+        .Some(h) => {
+            w.next_hop = 0u32
+            w.hop6 = .Some(Box.new(h))
+        },
+        .None => {
+            w.next_hop = o.v4
+            w.hop6 = .None
+        },
+    }
+}
+
+fn OwnHops.put_v6(o: OwnHops, mut w: Ipv6Path) {
+    if o.link is .Some(h) {
+        w.next_hop = h.main()
+        w.hop6 = .Some(Box.new(h))
+    } else if o.v6 is .Some(ip) {
+        w.next_hop = ip
+        w.hop6 = .None
+    }
+}
+
+pub fn Path.next_hop_text(p: Path) -> str {
+    if unbox_hop6(p.hop6) is .Some(h) { format_ipv6(h.main()) } else { format_ipv4(p.next_hop) }
+}
+
+/// The attribute that carries the next hop of `p` in an UPDATE.
+fn Path.next_hop_attr(p: Path) -> PathAttr {
+    if unbox_hop6(p.hop6) is .Some(h) { .MpNextHopV4(h.octets()) } else { .NextHop(p.next_hop) }
+}
+
+/// The next hop field of MP_REACH_NLRI for `p`.
+fn Ipv6Path.next_hop_octets(p: Ipv6Path) -> Vec<u8> {
+    if unbox_hop6(p.hop6) is .Some(h) { h.octets() } else { p.next_hop.to_bytes() }
+}
+
+fn v4_hop_key(a: UniAttrs<u32>) -> IpKey {
+    if a.rare is .Some(b) {
+        for x in b.view_of() { if unbox_hop6(x.hop6) is .Some(h) { return h.key() } }
+    }
+    IpKey.v4(a.next_hop)
+}
+
+fn v6_hop_key(a: UniAttrs<Ipv6Addr>) -> IpKey {
+    if a.rare is .Some(b) {
+        for x in b.view_of() { if unbox_hop6(x.hop6) is .Some(h) { return h.key() } }
+    }
+    IpKey.v6(a.next_hop).unmapped()
+}
+
+/// Which next hop a system route for `p` needs.
+fn Path.hop_key(p: Path) -> IpKey {
+    if unbox_hop6(p.hop6) is .Some(h) { h.key() } else { IpKey.v4(p.next_hop) }
+}
+
+fn Ipv6Path.hop_key(p: Ipv6Path) -> IpKey {
+    if unbox_hop6(p.hop6) is .Some(h) { h.key() } else { IpKey.v6(p.next_hop).unmapped() }
+}

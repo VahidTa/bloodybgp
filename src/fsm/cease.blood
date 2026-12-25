@@ -1,0 +1,49 @@
+/// Cease NOTIFICATIONs, and which of them end the session for good although Graceful Restart covers
+/// NOTIFICATIONs too (RFC 8538).
+namespace bloodybgp
+
+/// `true` if Cease `subcode` is sent inside a Hard Reset: the session is not expected back soon.
+/// This is the table in RFC 8538 §5.1. It leaves Administrative Reset to the implementation, and
+/// GoBGP and we use a Hard Reset. BFD Down (RFC 9384) means that the path does not work.
+pub fn cease_is_hard(subcode: u8) -> bool {
+    subcode == CEASE_SUB_MAX_PREFIXES
+        || subcode == CEASE_SUB_ADMIN_SHUTDOWN
+        || subcode == CEASE_SUB_PEER_DECONFIGURED
+        || subcode == CEASE_SUB_ADMIN_RESET
+        || subcode == CEASE_SUB_BFD_DOWN
+}
+
+/// Both sides sent the "N" bit, so a NOTIFICATION leads to Graceful Restart, unless it is a Hard
+/// Reset (RFC 8538 §3).
+pub fn PeerFsm.gr_covers_notifications(f: PeerFsm) -> bool {
+    f.adv_gr_restart_time is .Some(_) && f.adv_gr_notification && f.peer_gr_notification
+}
+
+/// Send Cease `subcode` if the connection is far enough for a NOTIFICATION. All Cease messages of the
+/// state machine go through here.
+fn send_cease(mut f: PeerFsm, subcode: u8, mut actions: Vec<FsmAction>) {
+    if !(f.state is .Established || f.state is .OpenSent || f.state is .OpenConfirm) {
+        return
+    }
+    let msg: NotificationMessage = NotificationMessage { code: ERR_CEASE, subcode, data: [] }
+    if f.gr_covers_notifications() && cease_is_hard(subcode) {
+        // The original NOTIFICATION travels in the data field (RFC 8538 §3.1).
+        msg = NotificationMessage { code: ERR_CEASE, subcode: CEASE_SUB_HARD_RESET, data: [ERR_CEASE, subcode] }
+        f.hard_reset = true
+    }
+    actions.push(.Send(.Notification(move msg)))
+    f.msg_out += 1u64
+}
+
+fn is_hard_reset(n: NotificationMessage) -> bool {
+    n.code == ERR_CEASE && n.subcode == CEASE_SUB_HARD_RESET
+}
+
+/// `code/subcode`, with the reason inside a Hard Reset if the sender put one there (RFC 8538 §6).
+fn describe_notification(n: NotificationMessage) -> str {
+    let outer: str = "notification ${n.code}/${n.subcode}"
+    if !is_hard_reset(n) {
+        return outer
+    }
+    if n.data.len() < 2u64 { "$outer (hard reset)" } else { "$outer (hard reset, ${n.data[0u64]}/${n.data[1u64]})" }
+}

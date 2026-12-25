@@ -1,0 +1,326 @@
+/// Peer groups and dynamic neighbors in the gRPC API.
+///
+/// The API cannot tell a zero from a field that was left out, so as in GoBGP a zero value never counts
+/// as a setting: the peer group supplies it.
+namespace bloodybgp
+
+/// Status for an error of neighbors and peer groups: code and message.
+fn grpc_settings_error(code: str, why: str) -> grpc.Status {
+    if code.ends_with("_exists") {
+        grpc.Status.already_exists(why)
+    } else if code.ends_with("_in_use") || code == "dynamic_neighbor" {
+        grpc.Status.failed_precondition(why)
+    } else if code == "not_found" || code.starts_with("unknown_p") {
+        grpc.Status.not_found(why)
+    } else {
+        grpc.Status.invalid_argument(why)
+    }
+}
+
+fn grpc_check_settings(e: Option<(str, str)>) fails { grpc.Status } {
+    if e is .Some((code, why)) { fail grpc_settings_error(code, why) }
+}
+
+fn grpc_config(r: Result<PeerConfig, (str, str)>) -> PeerConfig fails { grpc.Status } {
+    match r {
+        .Ok(c) => c.clone(),
+        .Err((code, why)) => fail grpc_settings_error(code, why),
+    }
+}
+
+/// The settings that a request names, from the configuration `cfg` that it was turned into: what
+/// differs from a request without any, and what the request names with the default value.
+fn grpc_named_settings(p: Option<api.Peer>, cfg: PeerConfig, local_as: u32, router_id: u32) -> UpdatePeerRequest fails { grpc.Status } {
+    let blank: api.Peer = api.Peer { conf: .Some(api.PeerConf { neighbor_address: "::1", peer_group: "any" }) }
+    let plain: PeerConfig = grpc_peer_from_api(.Some(blank), local_as, router_id, .None)?.cfg
+    let out: UpdatePeerRequest = own_settings_of_config(cfg, peer_config_to_request(plain))
+    out.peer_group = if cfg.peer_group.is_empty() { .None } else { .Some(cfg.peer_group.clone()) }
+    let .Some(peer) = p else { return out }
+    if peer.timers is .Some(t) && t.config is .Some(c) && c.hold_time != 0u64 { out.hold_time = .Some(cfg.hold_time) }
+    if peer.transport is .Some(t) && t.remote_port != 0u32 { out.peer_port = .Some(cfg.peer_port) }
+    if peer.graceful_restart is .Some(g) && g.restart_time != 0u32 { out.gr_restart_time = .Some(cfg.gr_restart_time) }
+    for af in peer.afi_safis {
+        if af.long_lived_graceful_restart is .Some(x) && x.config is .Some(c) && c.enabled && c.restart_time != 0u32 { out.llgr_stale_time = .Some(cfg.llgr_stale_time) }
+    }
+    if peer.bfd is .Some(b) {
+        if b.desired_minimum_tx_interval != 0u32 { out.bfd_min_tx_ms = .Some(cfg.bfd_min_tx_ms) }
+        if b.required_minimum_receive != 0u32 { out.bfd_min_rx_ms = .Some(cfg.bfd_min_rx_ms) }
+        if b.detection_multiplier != 0u32 { out.bfd_multiplier = .Some(cfg.bfd_multiplier) }
+    }
+    if !peer.afi_safis.is_empty() {
+        // The list counts as a whole, with the ADD-PATH settings in it.
+        out.families = .Some(family_mask_names(cfg.families))
+        out.add_path_recv = .Some(cfg.add_path_recv)
+        out.add_path_send = .Some(cfg.add_path_send)
+        if cfg.add_path_send { out.add_path_max_paths = .Some(cfg.add_path_max_paths) }
+    }
+    if peer.apply_policy is .Some(a) {
+        if a.import_policy is .Some(x) && x.default_action is .Accept { out.default_import_accept = .Some(true) }
+        if a.export_policy is .Some(x) && x.default_action is .Accept { out.default_export_accept = .Some(true) }
+    }
+    out
+}
+
+/// The own settings of a neighbor that a request describes. Clients of this API expect its port and its
+/// active mode where neither the neighbor nor the group says otherwise.
+fn DaemonState.grpc_own_settings(d: DaemonState, p: Option<api.Peer>, cfg: PeerConfig) -> UpdatePeerRequest fails { grpc.Status } {
+    let own: UpdatePeerRequest = grpc_named_settings(p, cfg, d.local.local_as, d.local.router_id)?
+    let group: UpdatePeerRequest = if find_group(d.peer_groups, cfg.peer_group) is .Some(g) { g.clone() } else { UpdatePeerRequest {} }
+    if group.peer_port is .None { own.peer_port = .Some(cfg.peer_port) }
+    if group.passive is .None { own.passive = .Some(cfg.passive) }
+    own
+}
+
+/// `AddPeer` for a member of a peer group.
+fn DaemonState.grpc_add_member(mut d: DaemonState, p: Option<api.Peer>, spec: GrpcPeerSpec) fails { grpc.Status } {
+    let own: UpdatePeerRequest = d.grpc_own_settings(p, spec.cfg)?
+    let cfg: PeerConfig = grpc_config(member_config(d.peer_groups, peer_config_to_request(spec.cfg), own, false))?
+    d.grpc_check_policies(cfg)?
+    grpc_check_settings(route_server_error(cfg, d.local.local_as))?
+    let addr: str = cfg.addr_str()
+    if !d.add_peer_with_retry(move cfg, spec.retry_ms) {
+        fail grpc.Status.already_exists("neighbor $addr already exists")
+    }
+    d.peers[d.peers.len() - 1u64].own = own
+}
+
+/// The configuration of neighbor number `i` after `UpdatePeer`, and the settings of its own.
+fn DaemonState.grpc_changed_peer(d: DaemonState, i: u64, p: Option<api.Peer>) -> (GrpcPeerSpec, UpdatePeerRequest) fails { grpc.Status } {
+    let old: PeerConfig = d.peers[i].config.clone()
+    if d.peers[i].dynamic {
+        fail grpc.Status.failed_precondition("neighbor ${old.addr_str()} is dynamic: change its peer group ${old.peer_group} instead")
+    }
+    let spec: GrpcPeerSpec = grpc_peer_from_api(p, d.local.local_as, d.local.router_id, .Some(old.clone()))?
+    if old.peer_group.is_empty() && spec.cfg.peer_group.is_empty() {
+        return (spec, own_settings_of_config(spec.cfg, AddPeerRequest { peer_ip: "" }))
+    }
+    // Without the old configuration, which has the settings of the old group in it.
+    let asked: PeerConfig = grpc_peer_from_api(p, d.local.local_as, d.local.router_id, .None)?.cfg
+    let own: UpdatePeerRequest = merge_settings(d.grpc_own_settings(p, asked)?, grpc_inexpressible(d.peers[i].own))
+    if asked.peer_group.is_empty() { own.peer_group = .None }
+    let cfg: PeerConfig = grpc_config(d.neighbor_config(d.peer_groups, i, own))?
+    cfg.admin_down = asked.admin_down
+    (GrpcPeerSpec { cfg, retry_ms: spec.retry_ms }, own)
+}
+
+// Peer groups ----------------------------------------------------------------------------------
+
+/// A peer group from the API. Its settings are those of a neighbor, so it goes through the same checks.
+pub fn grpc_peer_group_from_api(o: Option<api.PeerGroup>, local_as: u32, router_id: u32) -> PeerGroup fails { grpc.Status } {
+    let .Some(g) = o else { fail grpc_bad("peer_group is required") }
+    let .Some(c) = g.conf else { fail grpc_bad("peer_group.conf is required") }
+    grpc_no_unknown(g.unknown.len(), "peer_group")?
+    grpc_no_unknown(c.unknown.len(), "peer_group.conf")?
+    if c.peer_group_name.is_empty() { fail grpc_bad("peer_group.conf.peer_group_name is required") }
+    if g.timers is .Some(t) && t.config is .Some(tc) && tc.connect_retry != 0u64 {
+        fail grpc_unsupported("timers.config.connect_retry of a peer group")
+    }
+    let peer: api.Peer = api.Peer {
+        conf: .Some(api.PeerConf {
+            // Any address will do; it is not part of the result.
+            neighbor_address: "::1",
+            peer_group: c.peer_group_name.clone(),
+            auth_password: c.auth_password.clone(),
+            description: c.description.clone(),
+            local_asn: c.local_asn,
+            peer_asn: c.peer_asn,
+            r#type: c.r#type,
+            remove_private: c.remove_private,
+            route_flap_damping: c.route_flap_damping,
+            send_community: c.send_community,
+            send_software_version: c.send_software_version,
+            allow_own_asn: c.allow_own_asn,
+            replace_peer_asn: c.replace_peer_asn,
+            allow_aspath_loop_local: c.allow_aspath_loop_local,
+        }),
+        apply_policy: g.apply_policy.clone(),
+        ebgp_multihop: g.ebgp_multihop.clone(),
+        route_reflector: g.route_reflector.clone(),
+        timers: g.timers.clone(),
+        transport: g.transport.clone(),
+        route_server: g.route_server.clone(),
+        graceful_restart: g.graceful_restart.clone(),
+        afi_safis: g.afi_safis.clone(),
+        ttl_security: g.ttl_security.clone(),
+        bfd: g.bfd.clone(),
+        tcp_ao: g.tcp_ao.clone(),
+    }
+    let spec: GrpcPeerSpec = grpc_peer_from_api(.Some(peer.clone()), local_as, router_id, .None)?
+    let settings: UpdatePeerRequest = grpc_named_settings(.Some(peer), spec.cfg, local_as, router_id)?
+    settings.peer_group = .None
+    PeerGroup { name: c.peer_group_name.clone(), settings }
+}
+
+fn grpc_group_policy(names: Option<Vec<str>>, accept: Option<bool>, direction: api.PolicyDirection) -> Option<api.PolicyAssignment> {
+    if names is .None && accept is .None { return .None }
+    let default_action: api.RouteAction = match accept {
+        .None => .Unspecified,
+        .Some(true) => .Accept,
+        .Some(false) => .Reject,
+    }
+    .Some(api.PolicyAssignment { direction, policies: grpc_policy_refs(names ?? []), default_action })
+}
+
+fn grpc_group_long_lived(s: UpdatePeerRequest, bit: u16) -> Option<api.LongLivedGracefulRestart> {
+    if bit == 0u16 { return .None }
+    .Some(api.LongLivedGracefulRestart { config: .Some(api.LongLivedGracefulRestartConfig { enabled: true, restart_time: s.llgr_stale_time ?? 0u32 }) })
+}
+
+/// A peer group as `ListPeerGroup` shows it: only what the group sets, and never the password.
+pub fn grpc_peer_group_to_api(g: PeerGroup) -> api.PeerGroup {
+    let s: UpdatePeerRequest = g.settings.clone()
+    let asn: u32 = s.remote_as ?? 0u32
+    let description: str = (s.description ?? "").clone()
+    let out: api.PeerGroup = api.PeerGroup {
+        conf: .Some(api.PeerGroupConf { peer_group_name: g.name.clone(), description: description.clone(), peer_asn: asn }),
+        info: .Some(api.PeerGroupState { peer_group_name: g.name.clone(), description, peer_asn: asn }),
+    }
+    let import_policy: Option<api.PolicyAssignment> = grpc_group_policy(s.import_policies, s.default_import_accept, .Import)
+    let export_policy: Option<api.PolicyAssignment> = grpc_group_policy(s.export_policies, s.default_export_accept, .Export)
+    if import_policy is .Some(_) || export_policy is .Some(_) { out.apply_policy = .Some(api.ApplyPolicy { import_policy, export_policy }) }
+    if s.hold_time is .Some(h) { out.timers = .Some(api.Timers { config: .Some(api.TimersConfig { hold_time: h.to_u64() }) }) }
+    if s.passive is .Some(_) || s.peer_port is .Some(_) {
+        out.transport = .Some(api.Transport { passive_mode: s.passive ?? false, remote_port: (s.peer_port ?? 0u16).to_u32() })
+    }
+    if s.rr_client is .Some(on) { out.route_reflector = .Some(api.RouteReflector { route_reflector_client: on }) }
+    if s.route_server_client is .Some(on) { out.route_server = .Some(api.RouteServer { route_server_client: on, secondary_route: on }) }
+    if s.gr_enabled is .Some(_) || s.gr_restart_time is .Some(_) || s.gr_notification is .Some(_) || s.llgr_enabled is .Some(_) {
+        out.graceful_restart = .Some(api.GracefulRestart {
+            enabled: s.gr_enabled ?? false,
+            restart_time: (s.gr_restart_time ?? 0u16).to_u32(),
+            notification_enabled: s.gr_notification ?? false,
+            longlived_enabled: s.llgr_enabled ?? false,
+        })
+    }
+    if s.bfd is .Some(_) || s.bfd_multihop is .Some(_) || s.bfd_min_tx_ms is .Some(_) || s.bfd_min_rx_ms is .Some(_) || s.bfd_multiplier is .Some(_) {
+        out.bfd = .Some(api.BfdPeerConfig {
+            enabled: s.bfd ?? false,
+            multihop: s.bfd_multihop ?? false,
+            desired_minimum_tx_interval: (s.bfd_min_tx_ms ?? 0u32) * 1_000u32,
+            required_minimum_receive: (s.bfd_min_rx_ms ?? 0u32) * 1_000u32,
+            detection_multiplier: (s.bfd_multiplier ?? 0u8).to_u32(),
+        })
+    }
+    if s.multihop_ttl is .Some(n) { out.ebgp_multihop = .Some(api.EbgpMultihop { enabled: n != 0u8, multihop_ttl: n.to_u32() }) }
+    if s.ttl_security is .Some(n) { out.ttl_security = .Some(api.TtlSecurity { enabled: n != 0u8, ttl_min: n.to_u32() }) }
+    let long_lived: u16 = if s.llgr_families is .Some(names) { match (try parse_gr_families(names)) { .Ok(m) => m, .Err(_) => 0u16 } } else { 0u16 }
+    if s.families is .Some(_) || long_lived != 0u16 || s.add_path_recv is .Some(_) || s.add_path_send is .Some(_) {
+        let ap: api.AddPathsConfig = api.AddPathsConfig {
+            receive: s.add_path_recv ?? false,
+            send_max: if s.add_path_send ?? false { (s.add_path_max_paths ?? 4u8).to_u32() } else { 0u32 },
+        }
+        for f in [GrpcFamily.V4, GrpcFamily.V6] {
+            out.afi_safis.push(api.AfiSafi {
+                config: .Some(api.AfiSafiConfig { family: .Some(grpc_family_to_api(f)), enabled: true }),
+                add_paths: if ap == (api.AddPathsConfig {}) { .None } else { .Some(api.AddPaths { config: .Some(ap.clone()) }) },
+                long_lived_graceful_restart: grpc_group_long_lived(s, long_lived & f.gr_bit()),
+            })
+        }
+        for name in s.families ?? [] {
+            let f: GrpcFamily = .Other(family_from_name(name))
+            out.afi_safis.push(api.AfiSafi {
+                config: .Some(api.AfiSafiConfig { family: .Some(grpc_family_to_api(f)), enabled: true }),
+                long_lived_graceful_restart: grpc_group_long_lived(s, long_lived & f.gr_bit()),
+            })
+        }
+    }
+    out
+}
+
+fn grpc_do_add_peer_group(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddPeerGroupRequest) fails { grpc.Status } {
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_add_peer_group(req) }))?
+}
+
+fn DaemonState.grpc_add_peer_group(mut d: DaemonState, req: api.AddPeerGroupRequest) fails { grpc.Status } {
+    let g: PeerGroup = grpc_peer_group_from_api(req.peer_group, d.local.local_as, d.local.router_id)?
+    grpc_check_settings(d.add_peer_group(g))?
+}
+
+fn grpc_do_delete_peer_group(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeletePeerGroupRequest) fails { grpc.Status } {
+    if req.name.is_empty() { fail grpc_bad("name is required") }
+    grpc_check_settings(std.sync.Shared.with_mutex(store, { mut d => d.delete_peer_group(req.name) }))?
+}
+
+fn grpc_do_list_peer_group(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListPeerGroupRequest) -> Vec<api.ListPeerGroupResponse> {
+    let out: Vec<api.ListPeerGroupResponse> = []
+    for g in std.sync.Shared.with_mutex(store, { d => d.peer_groups.clone() }) {
+        if req.peer_group_name.is_empty() || req.peer_group_name == g.name {
+            out.push(api.ListPeerGroupResponse { peer_group: .Some(grpc_peer_group_to_api(g)) })
+        }
+    }
+    out
+}
+
+/// `UpdatePeerGroup` replaces the group, as in GoBGP. An absent password or family list and the settings
+/// that this API cannot express keep their value, as in `UpdatePeer`.
+fn DaemonState.grpc_update_peer_group(mut d: DaemonState, req: api.UpdatePeerGroupRequest, now_ms: u64) -> api.UpdatePeerGroupResponse fails { grpc.Status } {
+    let g: PeerGroup = grpc_peer_group_from_api(req.peer_group, d.local.local_as, d.local.router_id)?
+    let old: UpdatePeerRequest = find_group(d.peer_groups, g.name) ?? UpdatePeerRequest {}
+    let next: UpdatePeerRequest = merge_settings(g.settings, grpc_inexpressible(old))
+    match d.set_peer_group(g.name, next, req.do_soft_reset_in, now_ms) {
+        .Ok(c) => api.UpdatePeerGroupResponse { needs_soft_reset_in: c.needs_soft_reset_in },
+        .Err((code, why)) => fail grpc_settings_error(code, why),
+    }
+}
+
+/// The settings that a request without a password and a family list says nothing about.
+fn grpc_inexpressible(s: UpdatePeerRequest) -> UpdatePeerRequest {
+    let out: UpdatePeerRequest = s.clone()
+    out.remote_as = .None
+    out.peer_port = .None
+    out.hold_time = .None
+    out.passive = .None
+    out.rr_client = .None
+    out.route_server_client = .None
+    out.description = .None
+    out.import_policies = .None
+    out.export_policies = .None
+    out.default_import_accept = .None
+    out.default_export_accept = .None
+    out.gr_enabled = .None
+    out.gr_restart_time = .None
+    out.gr_notification = .None
+    out.llgr_enabled = .None
+    out.add_path_send = .None
+    out.add_path_recv = .None
+    out.add_path_max_paths = .None
+    out.multihop_ttl = .None
+    out.ttl_security = .None
+    out.bfd = .None
+    out.bfd_min_tx_ms = .None
+    out.bfd_min_rx_ms = .None
+    out.bfd_multiplier = .None
+    out.bfd_multihop = .None
+    out
+}
+
+fn grpc_do_update_peer_group(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.UpdatePeerGroupRequest, now_ms: u64) -> api.UpdatePeerGroupResponse fails { grpc.Status } {
+    match std.sync.Shared.with_mutex(store, { mut d => try d.grpc_update_peer_group(req, now_ms) }) {
+        .Ok(v) => v,
+        .Err(st) => fail st.clone(),
+    }
+}
+
+// Dynamic neighbors ----------------------------------------------------------------------------
+
+fn grpc_do_add_dynamic_neighbor(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.AddDynamicNeighborRequest) fails { grpc.Status } {
+    let .Some(n) = req.dynamic_neighbor else { fail grpc_bad("dynamic_neighbor is required") }
+    grpc_no_unknown(n.unknown.len(), "dynamic_neighbor")?
+    let entry: DynamicNeighbor = DynamicNeighbor { prefix: n.prefix.clone(), peer_group: n.peer_group.clone() }
+    grpc_check_settings(std.sync.Shared.with_mutex(store, { mut d => d.add_dynamic_prefix(entry) }))?
+}
+
+fn grpc_do_delete_dynamic_neighbor(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeleteDynamicNeighborRequest) fails { grpc.Status } {
+    if req.peer_group.is_empty() { fail grpc_bad("peer_group is required") }
+    grpc_check_settings(std.sync.Shared.with_mutex(store, { mut d => d.delete_dynamic_prefix(req.prefix, req.peer_group) }))?
+}
+
+fn grpc_do_list_dynamic_neighbor(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListDynamicNeighborRequest) -> Vec<api.ListDynamicNeighborResponse> {
+    let out: Vec<api.ListDynamicNeighborResponse> = []
+    for n in std.sync.Shared.with_mutex(store, { d => d.dynamic_neighbors() }) {
+        if req.peer_group.is_empty() || req.peer_group == n.peer_group {
+            out.push(api.ListDynamicNeighborResponse { dynamic_neighbor: .Some(api.DynamicNeighbor { prefix: n.prefix.clone(), peer_group: n.peer_group.clone() }) })
+        }
+    }
+    out
+}

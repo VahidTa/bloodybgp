@@ -30,8 +30,8 @@ fn drop_non_transitive(mut ecs: Vec<ExtCommunity>) {
 /// Box the attributes a route has to carry along. Returns `false` if one makes the route unusable.
 /// PREFIX_SID on unicast routes stays inside the AS: it is ignored from external peers and not sent
 /// to them (RFC 8669 §4, §8).
-fn keep_other_attrs(attrs: Vec<PathAttr>, is_ibgp: bool, mut out: Option<Box<Vec<PathAttr>>>) -> bool {
-    match relay_attrs(FAM_NONE, attrs, is_ibgp) {
+fn keep_other_attrs(attrs: Vec<PathAttr>, is_ibgp: bool, transparent: bool, mut out: Option<Box<Vec<PathAttr>>>) -> bool {
+    match relay_attrs(FAM_NONE, attrs, is_ibgp || transparent, transparent) {
         .Some(kept) => {
             if !kept.is_empty() { out = .Some(Box.new(kept.clone())) }
             true
@@ -40,11 +40,11 @@ fn keep_other_attrs(attrs: Vec<PathAttr>, is_ibgp: bool, mut out: Option<Box<Vec
     }
 }
 
-fn push_other_attrs(other: Option<Box<Vec<PathAttr>>>, to_ibgp: bool, mut attrs: Vec<PathAttr>) {
+fn push_other_attrs(other: Option<Box<Vec<PathAttr>>>, prefix_sid: bool, mut attrs: Vec<PathAttr>) {
     if other is .Some(b) {
         for list in b.view_of() {
             for a in list {
-                if !to_ibgp && a is .Unknown { code, .. } && code == ATTR_PREFIX_SID { continue }
+                if !prefix_sid && a is .Unknown { code, .. } && code == ATTR_PREFIX_SID { continue }
                 attrs.push(a.clone())
             }
         }
@@ -61,7 +61,7 @@ fn path_may_go(from_ip: u32, is_ibgp: bool, is_local: bool, from_rr_client: bool
 /// well-known community, or export policy keeps it back.
 pub fn export_v4_path(
     local_as: u32,
-    local_ip: u32,
+    own: OwnHops,
     peer_ip: u32,
     peer_is_ibgp: bool,
     peer_is_rr_client: bool,
@@ -69,17 +69,17 @@ pub fn export_v4_path(
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<Path> {
     if !path_may_go(path.peer_ip, path.is_ibgp, path.is_local, path.from_rr_client, path.communities, peer_ip, peer_is_ibgp, peer_is_rr_client)
-        || !v4_path_as_sent(local_as, local_ip, peer_ip, peer_is_ibgp, export_policy, mut path)
+        || !v4_path_as_sent(local_as, own, peer_ip, peer_is_ibgp, export_policy, mut path)
     {
         return .None
     }
     .Some(path)
 }
 
-/// IPv6 counterpart of [[export_v4_path]]. Without a known `local_v6` the next hop is left alone.
+/// IPv6 counterpart of [[export_v4_path]]. Without a known own address the next hop is left alone.
 pub fn export_v6_path(
     local_as: u32,
-    local_v6: Option<Ipv6Addr>,
+    own: OwnHops,
     peer_ip: u32,
     peer_is_ibgp: bool,
     peer_is_rr_client: bool,
@@ -87,7 +87,7 @@ pub fn export_v6_path(
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<Ipv6Path> {
     if !path_may_go(path.peer_ip, path.is_ibgp, path.is_local, path.from_rr_client, path.communities, peer_ip, peer_is_ibgp, peer_is_rr_client)
-        || !v6_path_as_sent(local_as, local_v6, peer_ip, peer_is_ibgp, export_policy, mut path)
+        || !v6_path_as_sent(local_as, own, peer_ip, peer_is_ibgp, export_policy, mut path)
     {
         return .None
     }
@@ -97,7 +97,7 @@ pub fn export_v6_path(
 /// Change `w` into what the peer gets. Returns `false` if export policy keeps it back.
 fn v4_path_as_sent(
     local_as: u32,
-    local_ip: u32,
+    own: OwnHops,
     peer_ip: u32,
     peer_is_ibgp: bool,
     export_policy: Option<CompiledPolicyChain>,
@@ -107,8 +107,10 @@ fn v4_path_as_sent(
         // RFC 4271 §5.1.4: a MED from one neighboring AS stays out of others. Policy may set a new one.
         w.med = .None
     }
-    if uses_self_next_hop(w.is_local, w.next_hop == 0u32, peer_is_ibgp) {
-        w.next_hop = local_ip
+    if uses_self_next_hop(w.is_local, w.next_hop == 0u32 && w.hop6 is .None, peer_is_ibgp) {
+        own.put_v4(mut w)
+    } else {
+        own.relay_v4(mut w)
     }
     if export_policy is .Some(chain) {
         let (disp, _): (PolicyDisposition, Option<u32>) = chain.eval_v4(mut w, peer_ip)
@@ -116,6 +118,10 @@ fn v4_path_as_sent(
             return false
         }
     }
+    // Policy must not take the mark away (RFC 9494 §4.3).
+    if w.least_preferred { attach_llgr_stale(mut w.communities) }
+    // RFC 8950 §4: only a peer that sent the capability gets an IPv6 next hop.
+    if !own.ext_v4 && !(w.hop6 is .None) { return false }
     if !peer_is_ibgp {
         prepend_own_as(mut w.as_path, local_as)
         drop_non_transitive(mut w.ext_communities)
@@ -126,7 +132,7 @@ fn v4_path_as_sent(
 /// Change `w` into what the peer gets. Returns `false` if export policy keeps it back.
 fn v6_path_as_sent(
     local_as: u32,
-    local_v6: Option<Ipv6Addr>,
+    own: OwnHops,
     peer_ip: u32,
     peer_is_ibgp: bool,
     export_policy: Option<CompiledPolicyChain>,
@@ -136,8 +142,10 @@ fn v6_path_as_sent(
         // RFC 4271 §5.1.4: a MED from one neighboring AS stays out of others. Policy may set a new one.
         w.med = .None
     }
-    if local_v6 is .Some(own) && uses_self_next_hop(w.is_local, w.next_hop == V6_UNSPECIFIED, peer_is_ibgp) {
-        w.next_hop = own
+    if uses_self_next_hop(w.is_local, w.next_hop == V6_UNSPECIFIED, peer_is_ibgp) {
+        own.put_v6(mut w)
+    } else {
+        own.relay_v6(mut w)
     }
     if export_policy is .Some(chain) {
         let (disp, _): (PolicyDisposition, Option<Ipv6Addr>) = chain.eval_v6(mut w, peer_ip)
@@ -145,6 +153,8 @@ fn v6_path_as_sent(
             return false
         }
     }
+    // Policy must not take the mark away (RFC 9494 §4.3).
+    if w.least_preferred { attach_llgr_stale(mut w.communities) }
     if !peer_is_ibgp {
         prepend_own_as(mut w.as_path, local_as)
         drop_non_transitive(mut w.ext_communities)
@@ -180,6 +190,7 @@ fn update_len_bound(u: UpdateMessage) -> u64 {
             .LargeCommunities(cs) => 4u64 + 12u64 * cs.len(),
             .ClusterList(ids) => 4u64 + 4u64 * ids.len(),
             .MpReachNlri { next_hop, nlri, .. } => 9u64 + next_hop.len() + 21u64 * nlri.len(),
+            .MpNextHopV4(nh) => 9u64 + nh.len(),
             .MpUnreachNlri { withdrawn, .. } => 7u64 + 21u64 * withdrawn.len(),
             .Unknown { data, .. } => 16u64 + data.len(),
             .MpReachFamily { .. } | .MpUnreachFamily { .. } => BGP_MAX_MSG_LEN,

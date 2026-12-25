@@ -165,7 +165,7 @@ fn core_send(fd: std.os.Fd, msg: BgpMessage) needs { std.sys.Net } {
 }
 
 test "core: live, a silent connection does not lock the peer out; restart and removal work" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?

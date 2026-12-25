@@ -10,6 +10,8 @@ pub struct IpKey {
     pub hi: u64,
     /// An IPv4 address uses the low 32 bits only.
     pub lo: u64,
+    /// Interface of a link-local address, if it is known: two links can have the same address.
+    pub scope: u32 = 0u32,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -110,6 +112,9 @@ pub const RTM_GETADDR: u16 = 22u16
 pub const RTM_NEWROUTE: u16 = 24u16
 pub const RTM_DELROUTE: u16 = 25u16
 pub const RTM_GETROUTE: u16 = 26u16
+pub const RTM_NEWNEIGH: u16 = 28u16
+pub const RTM_DELNEIGH: u16 = 29u16
+pub const RTM_GETNEIGH: u16 = 30u16
 
 const NLM_F_REQUEST: u16 = 0x1u16
 const NLM_F_ACK: u16 = 0x4u16
@@ -166,6 +171,11 @@ const IFF_UP: u32 = 1u32
 const IFA_ADDRESS: u16 = 1u16
 const IFA_LOCAL: u16 = 2u16
 
+const NDA_DST: u16 = 1u16
+/// States of an entry in the neighbor table in which its address can be used: `REACHABLE`, `STALE`,
+/// `DELAY`, `PROBE` and `PERMANENT`.
+pub const NUD_USABLE: u16 = 0x9eu16
+
 /// Attribute types carry flags in the two highest bits.
 const NLA_TYPE_MASK: u16 = 0x3fffu16
 const NLA_F_NESTED: u16 = 0x8000u16
@@ -207,6 +217,15 @@ pub struct KernelAddr {
     pub len: u8,
 }
 
+/// An entry of the IPv6 neighbor table.
+@derive(Copy, Eq, Show)
+pub struct KernelNeighbor {
+    pub index: u32,
+    pub addr: Ipv6Addr,
+    /// `NUD_*` bits.
+    pub state: u16,
+}
+
 @derive(Eq, Show)
 pub enum KernelEvent {
     RouteAdded(KernelRoute),
@@ -215,6 +234,8 @@ pub enum KernelEvent {
     LinkRemoved(u32),
     AddrAdded(KernelAddr),
     AddrRemoved(KernelAddr),
+    NeighborAdded(KernelNeighbor),
+    NeighborRemoved(KernelNeighbor),
     /// Answer to a request: 0, or an errno.
     Ack { seq: u32, errno: i32 },
     /// End of a listing.
@@ -390,10 +411,10 @@ pub fn encode_noop() -> Vec<u8> {
     nl_message(NLMSG_NOOP, 0u16, 0u32, [])
 }
 
-/// Ask for a listing: `RTM_GETROUTE`, `RTM_GETADDR` or `RTM_GETLINK`.
+/// Ask for a listing: `RTM_GETROUTE`, `RTM_GETADDR`, `RTM_GETNEIGH` or `RTM_GETLINK`.
 pub fn encode_dump(typ: u16, family: u8, seq: u32) -> Vec<u8> {
     let b: Vec<u8> = [family]
-    let size: u64 = if typ == RTM_GETROUTE { 12u64 } else if typ == RTM_GETADDR { 8u64 } else { 16u64 }
+    let size: u64 = if typ == RTM_GETROUTE || typ == RTM_GETNEIGH { 12u64 } else if typ == RTM_GETADDR { 8u64 } else { 16u64 }
     while b.len() < size { b.push(0u8) }
     nl_message(typ, NLM_F_DUMP, seq, b)
 }
@@ -528,6 +549,16 @@ fn decode_addr(b: [u8]) -> Option<KernelAddr> {
     .Some(KernelAddr { index: read_le(b[4u64..8u64]).to_u32(), addr, len: b[1u64] })
 }
 
+fn decode_neighbor(b: [u8]) -> Option<KernelNeighbor> {
+    if b.len() < 12u64 || b[0u64] != AF_INET6 { return .None }
+    for (t, from_at, to_at) in parse_attrs(b, 12u64) {
+        if t == NDA_DST && to_at - from_at == 16u64 && IpKey.from_octets(b[from_at..to_at]) is .Some(ip) {
+            return .Some(KernelNeighbor { index: read_le(b[4u64..8u64]).to_u32(), addr: Ipv6Addr { hi: ip.hi, lo: ip.lo }, state: read_le(b[8u64..10u64]).to_u16() })
+        }
+    }
+    .None
+}
+
 /// Everything in one datagram from the kernel. Messages we have no use for are left out.
 pub fn decode_netlink(b: [u8]) -> Vec<KernelEvent> {
     let out: Vec<KernelEvent> = []
@@ -562,6 +593,10 @@ pub fn decode_netlink(b: [u8]) -> Vec<KernelEvent> {
         } else if typ == RTM_NEWADDR || typ == RTM_DELADDR {
             if decode_addr(body) is .Some(a) {
                 out.push(if typ == RTM_NEWADDR { .AddrAdded(a) } else { .AddrRemoved(a) })
+            }
+        } else if typ == RTM_NEWNEIGH || typ == RTM_DELNEIGH {
+            if decode_neighbor(body) is .Some(n) {
+                out.push(if typ == RTM_NEWNEIGH { .NeighborAdded(n) } else { .NeighborRemoved(n) })
             }
         }
         at += (len + 3u64) / 4u64 * 4u64

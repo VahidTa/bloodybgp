@@ -10,11 +10,14 @@ fn DaemonState.bmp_time(d: DaemonState, mono_ms: u64) -> u64 {
 fn DaemonState.bmp_meta(d: DaemonState, idx: u64) -> BmpPeerMeta {
     BmpPeerMeta {
         peer_ip: d.peers[idx].config.peer_ip,
-        peer_as: d.peers[idx].config.remote_as,
+        peer_as: d.peers[idx].peer_as(),
         peer_bgp_id: d.peers[idx].fsm.remote_bgp_id,
-        peer_ip_v6: d.peers[idx].config.peer_ip_v6,
+        peer_ip_v6: match d.peers[idx].link {
+            .Some(l) => .Some(l.addr),
+            .None => d.peers[idx].config.peer_ip_v6,
+        },
         local_ip_v6: match d.peers[idx].local_addr {
-            .Some(.V6(ip)) => .Some(ip),
+            .Some(.V6(ip)) | .Some(.V6Link { ip, .. }) => .Some(ip),
             _ => .None,
         },
     }
@@ -34,15 +37,15 @@ fn DaemonState.bmp_monitor_frame(d: DaemonState, idx: u64, post_policy: bool, up
 }
 
 fn stored_v4_update(p: Path) -> UpdateMessage {
-    let attrs: Vec<PathAttr> = [.Origin(p.origin), .AsPath(p.as_path.clone()), .NextHop(p.next_hop)]
+    let attrs: Vec<PathAttr> = [.Origin(p.origin), .AsPath(p.as_path.clone()), p.next_hop_attr()]
     push_stored_attrs(mut attrs, p.med, p.local_pref, p.is_ibgp, p.communities, p.ext_communities, p.large_communities, p.originator_id, p.cluster_list, p.other_attrs)
-    UpdateMessage { withdrawn: [], attrs, nlri: [p.prefix], nlri_path_ids: [p.path_id] }
+    UpdateMessage { withdrawn: [], attrs, nlri: [p.prefix], nlri_path_ids: [p.path_id], mp_v4: if p.hop6 is .None { 0u64 } else { 1u64 } }
 }
 
 fn stored_v6_update(p: Ipv6Path) -> UpdateMessage {
     let attrs: Vec<PathAttr> = [
         .Origin(p.origin), .AsPath(p.as_path.clone()),
-        .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: p.next_hop.to_bytes(), nlri: [p.prefix] },
+        .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: p.next_hop_octets(), nlri: [p.prefix] },
     ]
     push_stored_attrs(mut attrs, p.med, p.local_pref, p.is_ibgp, p.communities, p.ext_communities, p.large_communities, p.originator_id, p.cluster_list, p.other_attrs)
     UpdateMessage { withdrawn: [], attrs, nlri: [], mp_reach_path_ids: [p.path_id] }
@@ -63,11 +66,11 @@ fn push_stored_attrs(
 }
 
 fn DaemonState.stored_v4(d: DaemonState, p: Prefix, ip: u32, pid: u32) -> Option<Path> {
-    d.rib.stored_v4_path(p, ip, pid)
+    if d.is_rs_client(ip) { d.rs_rib.stored_v4_path(p, ip, pid) } else { d.rib.stored_v4_path(p, ip, pid) }
 }
 
 fn DaemonState.stored_v6(d: DaemonState, p: Ipv6Prefix, ip: u32, pid: u32) -> Option<Ipv6Path> {
-    d.rib.stored_v6_path(p, ip, pid)
+    if d.is_rs_client(ip) { d.rs_rib.stored_v6_path(p, ip, pid) } else { d.rib.stored_v6_path(p, ip, pid) }
 }
 
 /// Mirror one received UPDATE, already applied to the RIB, to every station.
@@ -173,8 +176,8 @@ pub fn DaemonState.bmp_snapshot(d: DaemonState, idx: u64, now_ms: u64, policy: s
         post_policy: bmp_wants(policy, true),
         has_v4,
         has_v6,
-        v4: if has_v4 { d.rib.adj_rib_in_v4(ip) } else { [] },
-        v6: if has_v6 { d.rib.adj_rib_in_v6(ip) } else { [] },
+        v4: if has_v4 { d.received_v4(ip) } else { [] },
+        v6: if has_v6 { d.received_v6(ip) } else { [] },
         offset_ms: d.wall_offset_ms,
         now_ms,
     }

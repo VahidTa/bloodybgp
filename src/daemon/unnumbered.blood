@@ -1,0 +1,202 @@
+/// Unnumbered neighbors, without system calls: a neighbor is configured by interface, and the
+/// link-local address at the other end of the link comes from the kernel's neighbor table.
+/// `unnumbered_task.blood` reads the tables and sends the solicitations.
+///
+/// GoBGP and RustyBGP look once, when the neighbor is added. That fails after a boot, when the table
+/// is still empty, and after the other router was replaced. Here the search goes on while there is no
+/// session, and an address in use is kept while there is one.
+namespace bloodybgp
+
+/// Longest interface name in Linux (`IFNAMSIZ` without the final zero).
+const IFNAME_MAX: u64 = 15u64
+
+/// Where an unnumbered neighbor is now.
+@derive(Copy, Eq, Show)
+pub struct PeerLink {
+    pub addr: Ipv6Addr,
+    pub ifindex: u32,
+    /// Our own global address on the interface, or `::`. It goes first in a next hop (RFC 2545 §3).
+    pub own_global: Ipv6Addr = V6_UNSPECIFIED,
+}
+
+/// An interface without a session yet: ask everybody on it, or the given addresses only.
+@derive(Eq, Show)
+pub struct LinkProbe {
+    pub ifindex: u32,
+    pub ask: Vec<Ipv6Addr>,
+}
+
+pub fn is_interface_name(s: str) -> bool {
+    if s.is_empty() || s.len() > IFNAME_MAX || s == "." || s == ".." { return false }
+    for b in std.bytes.of_str(s) {
+        if b <= ' ' || b >= 0x7Fu8 || b == '/' || b == ':' || b == '%' { return false }
+    }
+    true
+}
+
+/// A neighbor that is found by its interface.
+pub fn PeerConfig.is_unnumbered(c: PeerConfig) -> bool {
+    !c.interface.is_empty()
+}
+
+/// IPv4 routes need an IPv6 next hop on a link without IPv4 addresses, so it is always on there.
+pub fn PeerConfig.wants_ext_next_hop(c: PeerConfig) -> bool {
+    c.extended_next_hop || c.is_unnumbered()
+}
+
+/// Preferred internal key: from the name, because the address can change while routes are stored.
+pub fn unnumbered_peer_key(interface: str) -> u32 {
+    v6_peer_key(unnumbered_key_seed(interface))
+}
+
+fn unnumbered_key_seed(interface: str) -> Ipv6Addr {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for b in std.bytes.of_str(interface) { h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+    Ipv6Addr { hi: h, lo: 0u64 }
+}
+
+/// Settings of an unnumbered neighbor that cannot work: error code and message.
+fn unnumbered_settings_error(c: PeerConfig) -> Option<(str, str)> {
+    if !c.is_unnumbered() { return .None }
+    if !(std.os.target() is .Linux) { return .Some(("invalid_interface", "a neighbor by interface is supported on Linux only")) }
+    if !is_interface_name(c.interface) { return .Some(("invalid_interface", "invalid interface name")) }
+    if c.multihop_ttl > 0u8 || c.bfd_multihop { return .Some(("invalid_interface", "a neighbor by interface is directly connected, so multihop is not possible")) }
+    if c.route_server_client { return .Some(("invalid_interface", "a route server client cannot be a neighbor by interface")) }
+    .None
+}
+
+/// Remote end to connect to, or that BFD has to watch. `None` while an unnumbered neighbor has not
+/// been found.
+pub fn PeerSession.transport_addr(p: PeerSession) -> Option<std.sys.SocketAddr> {
+    if !p.config.is_unnumbered() { return .Some(p.config.socket_addr()) }
+    let .Some(l) = p.link else { return .None }
+    .Some(std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.from_octets(v6_to_octets(l.addr)), port: p.config.peer_port, scope_id: l.ifindex })
+}
+
+/// How a neighbor is shown: `fe80::1%eth0`, or `eth0` before it is found.
+pub fn peer_address_text(c: PeerConfig, link: Option<PeerLink>) -> str {
+    match link {
+        .Some(l) if c.is_unnumbered() => "${format_ipv6(l.addr)}%${c.interface}",
+        _ => c.addr_str(),
+    }
+}
+
+pub fn PeerSession.addr_text(p: PeerSession) -> str {
+    peer_address_text(p.config, p.link)
+}
+
+/// By interface name (`eth0`), or by the address in use (`fe80::1%eth0`).
+pub fn DaemonState.find_unnumbered(d: DaemonState, name: str) -> Option<u64> {
+    let parts: Vec<str> = name.split("%")
+    if parts.len() > 2u64 { return .None }
+    let iface: str = parts[parts.len() - 1u64].clone()
+    for i in 0u64..d.peers.len() {
+        if !d.peers[i].config.is_unnumbered() || d.peers[i].config.interface != iface { continue }
+        if parts.len() == 1u64 { return .Some(i) }
+        let at: Result<Ipv6Addr, std.Malformed> = try parse_ipv6(parts[0u64])
+        return if d.peers[i].link is .Some(l) && at is .Ok(ip) && ip == l.addr { .Some(i) } else { .None }
+    }
+    .None
+}
+
+fn DaemonState.has_unnumbered(d: DaemonState) -> bool {
+    for p in d.peers { if p.config.is_unnumbered() && !p.config.admin_down { return true } }
+    false
+}
+
+/// Our own next hops towards a peer, and what it accepts.
+pub fn DaemonState.session_hops(d: DaemonState, idx: u64) -> OwnHops {
+    let own: OwnHops = OwnHops { v4: d.session_self_v4(idx), v6: d.session_self_v6(idx), ext_v4: d.peers[idx].fsm.ext_next_hop_v4 }
+    if d.peers[idx].link is .Some(l) && d.peers[idx].local_addr is .Some(.V6Link { ip, ifindex }) {
+        own.link = .Some(Hop6 { global: l.own_global, link: ip, ifindex })
+    }
+    own
+}
+
+/// The interface on which link-local next hops from this peer are valid, or 0.
+fn DaemonState.session_ifindex(d: DaemonState, idx: u64) -> u32 {
+    if d.peers[idx].local_addr is .Some(.V6Link { ifindex, .. }) { ifindex } else { 0u32 }
+}
+
+/// What the kernel knows about the other end of `interface`.
+enum LinkSearch {
+    Found(PeerLink),
+    /// Nobody is known, or too many: the interface, and whom to ask.
+    Ask { ifindex: u32, among: Vec<Ipv6Addr> },
+    /// Nothing can be asked now.
+    NotReady(str),
+}
+
+fn search_link(s: KernelSnapshot, interface: str) -> LinkSearch {
+    let ifindex: u32 = 0u32
+    for l in s.links {
+        if l.name == interface {
+            if !l.up { return .NotReady("interface $interface is down") }
+            ifindex = l.index
+        }
+    }
+    if ifindex == 0u32 { return .NotReady("there is no interface $interface") }
+    let own: Vec<Ipv6Addr> = []
+    let own_global: Ipv6Addr = V6_UNSPECIFIED
+    for a in s.addrs {
+        if a.index != ifindex || !a.addr.v6 { continue }
+        let ip: Ipv6Addr = Ipv6Addr { hi: a.addr.hi, lo: a.addr.lo }
+        if ip.is_link_local() { own.push(ip) } else if own_global == V6_UNSPECIFIED { own_global = ip }
+    }
+    if own.is_empty() { return .NotReady("interface $interface has no link-local address") }
+    let among: Vec<Ipv6Addr> = []
+    for n in s.neighbors {
+        if n.index == ifindex && n.addr.is_link_local() && n.state & NUD_USABLE != 0u16 && !own.contains(n.addr) && !among.contains(n.addr) { among.push(n.addr) }
+    }
+    if among.len() == 1u64 { .Found(PeerLink { addr: among[0u64], ifindex, own_global }) } else { .Ask { ifindex, among } }
+}
+
+/// Take over what the kernel tables say. Returns the interfaces without a session, where somebody has
+/// to be asked, so that the table fills up or loses the ones that are gone.
+pub fn DaemonState.unnumbered_update(mut d: DaemonState, s: KernelSnapshot, now_ms: u64) -> Vec<LinkProbe> {
+    let probes: Vec<LinkProbe> = []
+    for i in 0u64..d.peers.len() {
+        if !d.peers[i].config.is_unnumbered() || d.peers[i].config.admin_down { continue }
+        let found: LinkSearch = search_link(s, d.peers[i].config.interface)
+        if d.peers[i].connected && d.peers[i].link is .Some(at) {
+            // Its TCP connection belongs to an interface that does not exist any more.
+            let exists: bool = false
+            for l in s.links { exists = exists || l.index == at.ifindex }
+            if exists {
+                if found is .Found(l) && l.addr == at.addr { d.peers[i].link = .Some(l) }
+                continue
+            }
+            let _ = d.reset_peer(d.peers[i].config.peer_ip, now_ms)
+        }
+        match found {
+            .Found(l) => {
+                // Whoever was heard first need not be the only one: others have to show up too.
+                probes.push(LinkProbe { ifindex: l.ifindex, ask: [] })
+                if d.peers[i].link is .Some(old) && old.addr == l.addr && old.ifindex == l.ifindex {
+                    d.peers[i].link = .Some(l)
+                    continue
+                }
+                d.peers[i].link = .Some(l)
+                d.peers[i].next_connect_ms = 0u64
+                d.peers[i].fsm.last_error = ""
+                d.md5_revision += 1u64
+            },
+            .Ask { ifindex, among } => {
+                d.lose_link(i, if among.is_empty() {
+                    "no neighbor found on ${d.peers[i].config.interface} yet"
+                } else {
+                    "${among.len()} neighbors on ${d.peers[i].config.interface}; only a link with two routers can be used"
+                })
+                probes.push(LinkProbe { ifindex, ask: among.clone() })
+            },
+            .NotReady(why) => d.lose_link(i, why),
+        }
+    }
+    probes
+}
+
+fn DaemonState.lose_link(mut d: DaemonState, i: u64, why: str) {
+    if d.peers[i].link is .Some(_) { d.md5_revision += 1u64 }
+    d.peers[i].link = .None
+    d.peers[i].fsm.last_error = why.clone()
+}

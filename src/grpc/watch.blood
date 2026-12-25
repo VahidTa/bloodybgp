@@ -187,7 +187,7 @@ pub fn grpc_watch_open(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req:
         if t.filters.len() > 64u64 { fail grpc.Status.invalid_argument("at most 64 table.filters are allowed") }
         for f in t.filters {
             if f.unknown.len() != 0u64 { fail grpc.Status.invalid_argument("table.filters has a field unknown to this API version") }
-            if !f.peer_group.is_empty() { fail grpc.Status.unimplemented("table.filters.peer_group is not supported: the daemon has no peer groups") }
+            if !f.peer_group.is_empty() { fail grpc.Status.unimplemented("table.filters.peer_group is not supported") }
             let kind: GrpcWatchKind = match f.r#type {
                 .Best => .Best,
                 .Adjin => .AdjIn,
@@ -393,7 +393,8 @@ fn grpc_update_routes(u: WatchUpdate) -> Vec<GrpcRoute> {
     let v4_attrs: GrpcAttrs = attrs.clone()
     v4_attrs.set_next_hop([])
     for a in u.upd.attrs {
-        if a is .NextHop(nh) { v4_attrs.next_hop_v4 = .Some(nh) }
+        if a is .NextHop(nh) && u.upd.mp_v4 == 0u64 { v4_attrs.next_hop_v4 = .Some(nh) }
+        if a is .MpNextHopV4(raw) { v4_attrs.set_next_hop(raw.view_of()) }
     }
     let base: GrpcRoute = GrpcRoute {
         nlri: .V4(Prefix { addr: 0u32, len: 0u8 }),

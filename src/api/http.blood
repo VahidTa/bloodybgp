@@ -76,17 +76,17 @@ fn resolve_peer_key(
     raw: str,
 ) -> Result<u32, http.Response> {
     let ip_s: str = url_decode_param(raw)
-    if ip_s.contains(":") {
-        if (try parse_ipv6(ip_s)) is .Err(_) {
-            return .Err(http.Response.error_json(400u16, "invalid_ip", "invalid IPv6 peer address"))
-        }
-    } else if (try parse_ipv4(ip_s)) is .Err(_) {
-        return .Err(http.Response.error_json(400u16, "invalid_ip", "invalid IPv4 peer address"))
-    }
     let key_opt: Option<u32> = std.sync.Shared.with_mutex(store, { d => d.parse_peer_key(ip_s) })
     match key_opt {
         .Some(k) => .Ok(k),
-        .None => .Err(http.Response.error_json(404u16, "not_found", "peer not found")),
+        .None => {
+            let v4: Result<u32, std.Malformed> = try parse_ipv4(ip_s)
+            let v6: Result<Ipv6Addr, std.Malformed> = try parse_ipv6(ip_s)
+            if v4 is .Err(_) && v6 is .Err(_) {
+                return .Err(http.Response.error_json(400u16, "invalid_ip", "not the address or interface of a peer"))
+            }
+            .Err(http.Response.error_json(404u16, "not_found", "peer not found"))
+        },
     }
 }
 
@@ -117,6 +117,13 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                     "GET /peers/{ip}/adj-in",
                     "GET /peers/{ip}/adj-out",
                     "POST /peers/{ip}/policy",
+                    "GET /peer-groups",
+                    "POST /peer-groups",
+                    "PATCH /peer-groups/{name}",
+                    "DELETE /peer-groups/{name}",
+                    "GET /dynamic-neighbors",
+                    "POST /dynamic-neighbors",
+                    "DELETE /dynamic-neighbors",
                     "GET /rpki/roas",
                     "POST /rpki/roas",
                     "DELETE /rpki/roas",
@@ -164,101 +171,22 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
             } catch {
                 http.Answered { answer } => return answer,
             }
-            let (peer_ip, peer_ip_v6): (u32, Option<Ipv6Addr>) = if payload.peer_ip.contains(":") {
-                let v6: Ipv6Addr = try {
-                    parse_ipv6(payload.peer_ip)?
-                } catch {
-                    std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ip", "invalid IPv6 peer_ip"),
-                }
-                (v6_peer_key(v6), .Some(v6))
-            } else {
-                let v4: u32 = try {
-                    parse_ipv4(payload.peer_ip)?
-                } catch {
-                    std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_ip", "invalid IPv4 peer_ip"),
-                }
-                (v4, .None)
-            }
             if payload.auth_password_set && payload.auth_password.is_empty() {
                 return http.Response.error_json(400u16, "invalid_auth_password", "auth_password_set is true but auth_password is missing")
             }
-            let unknown_pol: Option<str> = std.sync.Shared.with_mutex(store, { d =>
-                let missing: Option<str> = .None
-                for pn in payload.import_policies {
-                    if !d.policy.has_policy(pn) {
-                        missing = .Some(pn.clone())
-                        break
-                    }
-                }
-                if missing is .None {
-                    for pn in payload.export_policies {
-                        if !d.policy.has_policy(pn) {
-                            missing = .Some(pn.clone())
-                            break
-                        }
-                    }
-                }
-                missing
-            })
-            if unknown_pol is .Some(pname) {
-                return http.Response.error_json(400u16, "unknown_policy", "policy not found: $pname")
-            }
-            let families: u16 = match (try parse_families(payload.families)) {
-                .Ok(m) => m,
-                .Err(_) => return http.Response.error_json(400u16, "invalid_family", "unknown address family in families"),
-            }
-            let next_hop: NextHopMode = match (try parse_next_hop_mode(payload.next_hop)) {
-                .Ok(m) => m,
-                .Err(_) => return http.Response.error_json(400u16, "invalid_next_hop", "next_hop must be unchanged or self"),
-            }
-            let cfg: PeerConfig = PeerConfig {
-                families,
-                flowspec_validate: payload.flowspec_validate,
-                prefix_sid: payload.prefix_sid,
-                next_hop,
-                peer_ip,
-                peer_port: payload.peer_port,
-                remote_as: payload.remote_as,
-                hold_time: payload.hold_time,
-                passive: payload.passive,
-                description: payload.description.clone(),
-                rr_client: payload.rr_client,
-                import_policies: payload.import_policies.clone(),
-                export_policies: payload.export_policies.clone(),
-                default_import_accept: payload.default_import_accept,
-                default_export_accept: payload.default_export_accept,
-                gr_enabled: payload.gr_enabled,
-                gr_restart_time: payload.gr_restart_time,
-                add_path_send: payload.add_path_send,
-                add_path_recv: payload.add_path_recv,
-                add_path_max_paths: payload.add_path_max_paths,
-                max_prefixes: payload.max_prefixes,
-                admin_down: payload.admin_down,
-                peer_ip_v6,
-                max_tx_bytes: payload.max_tx_bytes,
-                auth: PeerSecret.new(payload.auth_password),
-                multihop_ttl: payload.multihop_ttl,
-                ttl_security: payload.ttl_security,
-            }
-            if peer_settings_error(cfg, payload.auth_password) is .Some((code, why)) {
-                return http.Response.error_json(400u16, code, why)
-            }
-            let added: bool = std.sync.Shared.with_mutex(store, { mut d => d.add_peer(move cfg) })
-            if !added {
-                return http.Response.error_json(409u16, "peer_exists", "peer already configured")
-            }
-            let summary: Option<PeerSummary> = std.sync.Shared.with_mutex(store, { d =>
-                match d.find_peer_index_str(payload.peer_ip) {
-                    .Some(i) => .Some(peer_to_summary(d.peers[i])),
-                    .None => .None,
+            let added: Result<PeerSummary, (str, str)> = std.sync.Shared.with_mutex(store, { mut d =>
+                match d.add_neighbor(payload) {
+                    .Ok(i) => .Ok(peer_to_summary(d.peers[i])),
+                    .Err(why) => .Err(why.clone()),
                 }
             })
-            match summary {
-                .Some(s) => http.Response.json(201u16, s),
-                .None => http.Response.error_json(500u16, "internal", "peer disappeared"),
+            match added {
+                .Ok(s) => http.Response.json(201u16, s),
+                .Err((code, why)) => settings_error_response(code, why),
             }
         },
         37u32 | 38u32 | 39u32 | 40u32 => handle_vrf_request(store, req),
+        41u32 | 42u32 | 43u32 | 44u32 | 45u32 | 46u32 | 47u32 => handle_peer_group_request(store, req, now_ms),
         36u32 => {
             if req.body_bytes().len() == 0u64 {
                 return http.Response.error_json(400u16, "empty_body", "request body is required")
@@ -274,17 +202,15 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
             }
             let done: Option<Result<UpdatePeerResponse, (str, str)>> = std.sync.Shared.with_mutex(store, { mut d =>
                 let .Some(i) = d.find_peer_index(peer_ip) else { return .None }
-                match d.merge_peer_update(d.peers[i].config, change) {
+                match d.change_neighbor(i, change, now_ms) {
                     .Err(why) => .Some(.Err(why.clone())),
-                    .Ok(cfg) => {
-                        let (session_reset, needs_soft_reset_in): (bool, bool) = d.update_peer(i, cfg, false, now_ms)
-                        .Some(.Ok(UpdatePeerResponse { peer: peer_to_summary(d.peers[i]), session_reset, needs_soft_reset_in }))
-                    },
+                    .Ok((session_reset, needs_soft_reset_in)) =>
+                        .Some(.Ok(UpdatePeerResponse { peer: peer_to_summary(d.peers[i]), session_reset, needs_soft_reset_in })),
                 }
             })
             match done {
                 .Some(.Ok(r)) => http.Response.json(200u16, r),
-                .Some(.Err((code, why))) => http.Response.error_json(400u16, code, why),
+                .Some(.Err((code, why))) => settings_error_response(code, why),
                 .None => http.Response.error_json(404u16, "not_found", "peer not found"),
             }
         },
@@ -403,10 +329,10 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
             } catch {
                 std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_prefix", "invalid IPv4 CIDR prefix"),
             }
-            let next_hop: u32 = try {
-                parse_ipv4(payload.next_hop)?
+            let (next_hop, hop6): (u32, Option<Box<Hop6>>) = try {
+                v4_hop_from_text(payload.next_hop)?
             } catch {
-                std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_next_hop", "invalid IPv4 next_hop"),
+                std.Malformed { .. } => return http.Response.error_json(400u16, "invalid_next_hop", "invalid IPv4 or global IPv6 next_hop"),
             }
             let view: RouteView = std.sync.Shared.with_mutex(store, { mut d =>
                 let local_ip: u32 = d.local.router_id
@@ -418,6 +344,7 @@ fn handle_api_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: 
                     origin,
                     as_path: [],
                     next_hop,
+                    hop6: hop6.clone(),
                     med: payload.med,
                     local_pref: payload.local_pref,
                     communities: comms,
@@ -950,6 +877,13 @@ fn add_api_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Post, "/vrfs", 38u32)?
     b.add(http.Method.Delete, "/vrfs/{name}", 39u32)?
     b.add(http.Method.Get, "/vrfs/{name}/rib", 40u32)?
+    b.add(http.Method.Get, "/peer-groups", 41u32)?
+    b.add(http.Method.Post, "/peer-groups", 42u32)?
+    b.add(http.Method.Patch, "/peer-groups/{name}", 43u32)?
+    b.add(http.Method.Delete, "/peer-groups/{name}", 44u32)?
+    b.add(http.Method.Get, "/dynamic-neighbors", 45u32)?
+    b.add(http.Method.Post, "/dynamic-neighbors", 46u32)?
+    b.add(http.Method.Delete, "/dynamic-neighbors", 47u32)?
 }
 
 /// `GET /health`, the only route served without a token.

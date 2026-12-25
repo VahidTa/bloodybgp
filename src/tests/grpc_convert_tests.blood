@@ -107,7 +107,6 @@ test "gRPC conversion: peer fields, and the password is never repeated in an err
 
     for bad in [
         api.Peer { conf: .Some(conf.clone()), tcp_ao: .Some(api.TcpAoPeerConfig {}) },
-        api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, peer_group: "pg" }) },
         api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, vrf: "red" }) },
         api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_asn: 65002u32, local_asn: 64999u32 }) },
     ] {
@@ -123,7 +122,7 @@ test "gRPC conversion: peer fields, and the password is never repeated in an err
 }
 
 test "gRPC conversion: capabilities from a peer, whole and truncated" {
-    assert grpc_other_cap_to_api(5u8, [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 9u8]) is .ExtendedNexthop(e) && e.tuples.len() == 1u64
+    assert grpc_other_cap_to_api(5u8, [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 9u8]) is .ExtendedNexthop(e) && e.tuples.is_empty()
     assert grpc_other_cap_to_api(73u8, [2u8, 97u8, 98u8, 1u8, 99u8]) is .Fqdn(f) && f.host_name == "ab" && f.domain_name == "c"
     assert grpc_other_cap_to_api(73u8, [200u8, 97u8]) is .Fqdn(g) && g.host_name == ""
     assert grpc_other_cap_to_api(73u8, []) is .Fqdn(_)

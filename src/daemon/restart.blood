@@ -74,8 +74,13 @@ fn DaemonState.tick_deferral(mut d: DaemonState, now_ms: u64) {
 
 /// What the next OPEN to this neighbor says about our restart. The operator asked for Graceful
 /// Restart, and BloodyBGP does not forward traffic itself, so forwarding was not interrupted
-/// (RFC 4724 §4.1 leaves the Forwarding State bit to configuration).
+/// (RFC 4724 §4.1 leaves the Forwarding State bit to configuration). The Long-Lived capability gets the
+/// same bits. Both extensions need the Graceful Restart capability (RFC 8538 §2, RFC 9494 §4.1).
 fn DaemonState.load_restart_state(d: DaemonState, idx: u64, mut f: PeerFsm) {
     f.adv_gr_restarting = d.gr_deferred != 0u16
     f.adv_gr_forwarding = if f.adv_gr_restarting { ALL_FAMILIES } else { d.peers[idx].gr_forwarding }
+    let c: PeerConfig = d.peers[idx].config
+    f.adv_gr_notification = c.gr_enabled && c.gr_notification
+    f.adv_llgr_time = if c.gr_enabled && c.llgr_enabled { .Some(c.llgr_stale_time) } else { .None }
+    f.adv_llgr_families = c.llgr_families
 }

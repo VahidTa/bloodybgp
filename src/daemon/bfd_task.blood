@@ -1,0 +1,479 @@
+/// The task that sends and receives BFD packets. It has its own thread and lock, so that a busy BGP
+/// engine cannot delay a packet or a timer.
+namespace bloodybgp
+
+/// `recvmsg` is the only way to get the TTL of a UDP packet: `IP_MINTTL` works for TCP only, and
+/// `std` returns no ancillary data. Linux and macOS.
+shareable extern service BfdSys {
+    fn recvmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    /// Address of a buffer, if its first byte is `byte`.
+    fn address(@ptr buf: [u8], byte: i32, len: u64) -> u64 = "memchr";
+}
+
+/// First source port, and how many there are (RFC 5881 §4).
+const BFD_SOURCE_PORT_MIN: u32 = 49_152u32
+const BFD_SOURCE_PORTS: u32 = 16_384u32
+const BFD_RECV_BUFFER: u32 = 1_048_576u32
+/// Longest wait, so that new requests of the engine are seen soon.
+const BFD_WAIT_US: u64 = 10_000u64
+/// Time between attempts to open a socket, and between updates of the counters.
+const BFD_RETRY_US: u64 = 1_000_000u64
+const BFD_REPORT_US: u64 = 500_000u64
+/// Packets read from one socket before the timers are looked at again.
+const BFD_ROUND: u64 = 2_048u64
+
+/// Parts of the buffer for `recvmsg`: `struct msghdr`, `struct iovec`, sender, ancillary data, payload.
+const BFD_IOV_AT: u64 = 64u64
+const BFD_NAME_AT: u64 = 80u64
+const BFD_NAME_LEN: u64 = 32u64
+const BFD_CONTROL_AT: u64 = 112u64
+const BFD_CONTROL_LEN: u64 = 144u64
+const BFD_DATA_AT: u64 = 256u64
+const BFD_DATA_LEN: u64 = 256u64
+
+/// Socket options that ask for ancillary data, and the types of that data.
+struct BfdSockNames {
+    recv_ttl: i32,
+    ttl: i32,
+    recv_pktinfo: i32,
+    pktinfo: i32,
+    v6only: i32,
+}
+
+fn bfd_sock_names(v6: bool) -> BfdSockNames {
+    match (std.os.target() is .Linux, v6) {
+        (true, false) => BfdSockNames { recv_ttl: 12, ttl: 2, recv_pktinfo: 8, pktinfo: 8, v6only: 0 },
+        (true, true) => BfdSockNames { recv_ttl: 51, ttl: 52, recv_pktinfo: 49, pktinfo: 50, v6only: 26 },
+        (false, false) => BfdSockNames { recv_ttl: 24, ttl: 24, recv_pktinfo: 26, pktinfo: 26, v6only: 0 },
+        (false, true) => BfdSockNames { recv_ttl: 37, ttl: 47, recv_pktinfo: 61, pktinfo: 46, v6only: 27 },
+    }
+}
+
+fn bfd_addr(b: [u8], at: u64, v6: bool) -> RemotePeerAddr {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0u64..(if v6 { 8u64 } else { 4u64 }) {
+        hi = (hi << 8u64) | b[at + i].to_u64()
+        if v6 { lo = (lo << 8u64) | b[at + 8u64 + i].to_u64() }
+    }
+    if v6 { .V6(Ipv6Addr { hi, lo }) } else { .V4(hi.to_u32()) }
+}
+
+/// Take the TTL, the destination address, and the interface from ancillary data.
+fn read_bfd_control(control: [u8], v6: bool, mut d: BfdDatagram) {
+    let names: BfdSockNames = bfd_sock_names(v6)
+    let linux: bool = std.os.target() is .Linux
+    // `struct cmsghdr` starts with a `size_t` on Linux and with a `socklen_t` on macOS.
+    let (len_size, align): (u64, u64) = if linux { (8u64, 8u64) } else { (4u64, 4u64) }
+    let head: u64 = len_size + 8u64
+    let at: u64 = 0u64
+    while at + head <= control.len() {
+        let len: u64 = read_le(control[at..at + len_size])
+        if len < head || at + len > control.len() { return }
+        let level: i32 = read_le(control[at + len_size..at + len_size + 4u64]).to_i32()
+        let kind: i32 = read_le(control[at + len_size + 4u64..at + len_size + 4u64 + 4u64]).to_i32()
+        let body: u64 = at + head
+        if level == (if v6 { IPPROTO_IPV6 } else { IPPROTO_IP }) {
+            if kind == names.ttl && len > head {
+                d.ttl = control[body]
+            } else if kind == names.pktinfo && v6 && len >= head + 20u64 {
+                d.dst = .Some(bfd_addr(control, body, true))
+                d.ifindex = read_le(control[body + 16u64..body + 16u64 + 4u64]).to_u32()
+            } else if kind == names.pktinfo && !v6 && len >= head + 12u64 {
+                d.ifindex = read_le(control[body..body + 4u64]).to_u32()
+                d.dst = .Some(bfd_addr(control, body + 8u64, false))
+            }
+        }
+        at += (len + align - 1u64) / align * align
+    }
+}
+
+/// One waiting packet, or `None`. `buf` is reused between calls.
+fn recv_bfd(fd: std.os.Fd, v6: bool, multihop: bool, mut buf: Vec<u8>) -> Option<BfdDatagram> needs { BfdSys } fails { std.os.Errno } {
+    let linux: bool = std.os.target() is .Linux
+    buf.clear()
+    for _ in 0u64..BFD_DATA_AT + BFD_DATA_LEN { buf.push(0u8) }
+    let base: u64 = BfdSys.address(buf.view_of(), 0i32, 1u64)
+    let head: Vec<u8> = []
+    push_le(base + BFD_NAME_AT, 8u64, mut head)
+    push_le(BFD_NAME_LEN, 8u64, mut head)
+    push_le(base + BFD_IOV_AT, 8u64, mut head)
+    push_le(1u64, 8u64, mut head)
+    push_le(base + BFD_CONTROL_AT, 8u64, mut head)
+    push_le(BFD_CONTROL_LEN, 8u64, mut head)
+    while head.len() < BFD_IOV_AT { head.push(0u8) }
+    push_le(base + BFD_DATA_AT, 8u64, mut head)
+    push_le(BFD_DATA_LEN, 8u64, mut head)
+    for i in 0u64..head.len() { buf[i] = head[i] }
+    let got: Result<i64, std.os.Errno> = try { BfdSys.recvmsg(fd.borrow().raw_fd(), mut buf, 0i32)? }
+    let len: u64 = match got {
+        .Ok(n) => n.to_u64(),
+        .Err(std.os.Errno { code }) => if code == std.os.EAGAIN { return .None } else { fail std.os.Errno { code } },
+    }
+    let all: [u8] = buf.view_of()
+    let control_len: u64 = std.num.min(read_le(all[40u64..(if linux { 48u64 } else { 44u64 })]), BFD_CONTROL_LEN)
+    let d: BfdDatagram = BfdDatagram {
+        src: bfd_addr(all, BFD_NAME_AT + (if v6 { 8u64 } else { 4u64 }), v6),
+        multihop,
+        data: all[BFD_DATA_AT..BFD_DATA_AT + len].to_vec(),
+    }
+    read_bfd_control(all[BFD_CONTROL_AT..BFD_CONTROL_AT + control_len], v6, mut d)
+    .Some(d)
+}
+
+fn bfd_socket_addr(a: RemotePeerAddr, port: u16) -> std.sys.SocketAddr {
+    match a {
+        .V4(ip) => .V4 { ip: std.sys.Ipv4Addr.from_bits(ip), port },
+        .V6(ip) => .V6 { ip: std.sys.Ipv6Addr.from_octets(v6_to_octets(ip)), port },
+        .V6Link { ip, ifindex } => .V6 { ip: std.sys.Ipv6Addr.from_octets(v6_to_octets(ip)), port, scope_id: ifindex },
+    }
+}
+
+/// A receive socket for all sessions of one address family and port.
+linear struct BfdListener {
+    fd: std.os.Fd,
+    v6: bool,
+    multihop: bool,
+}
+
+/// The socket that sends the packets of one session, so that their source port never changes (RFC 5881 §4).
+linear struct BfdSender {
+    id: u64,
+    fd: std.os.Fd,
+    to: std.sys.SocketAddr,
+}
+
+/// Run `setup` on a new UDP socket, and close it again if that fails.
+fn open_bfd_socket(v6: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.socket(if v6 { .V6 } else { .V4 }, .Datagram)?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+fn open_bfd_listener(v6: bool, multihop: bool) -> Result<BfdListener, str> needs { std.sys.Net, SockOptBytes } {
+    let port: u16 = if multihop { BFD_MULTIHOP_PORT } else { BFD_PORT }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try open_bfd_socket(v6)
+    let fd: std.os.Fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => return .Err("no UDP socket: ${std.text.show(e)}"),
+    }
+    let names: BfdSockNames = bfd_sock_names(v6)
+    let level: i32 = if v6 { IPPROTO_IPV6 } else { IPPROTO_IP }
+    // Many sessions can send at the same time. Without permission the default size is used.
+    let _ = try nl_option(fd.borrow().raw_fd(), std.os.SOL_SOCKET, std.os.SO_RCVBUF, BFD_RECV_BUFFER)
+    let why: str = ""
+    let options: Result<(), std.os.Errno> = try {
+        nl_option(fd.borrow().raw_fd(), level, names.recv_ttl, 1u32)?
+        nl_option(fd.borrow().raw_fd(), level, names.recv_pktinfo, 1u32)?
+        if v6 { nl_option(fd.borrow().raw_fd(), level, names.v6only, 1u32)? }
+    }
+    if options is .Err(std.os.Errno { code }) { why = "cannot read the TTL of UDP packets: ${errno_text(code)}" }
+    if why.is_empty() {
+        let any: RemotePeerAddr = if v6 { .V6(V6_UNSPECIFIED) } else { .V4(0u32) }
+        if (try std.sys.Net.bind(fd, bfd_socket_addr(any, port))) is .Err(e) { why = "cannot open UDP port $port: ${std.text.show(e)}" }
+    }
+    if !why.is_empty() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(why)
+    }
+    .Ok(BfdListener { fd, v6, multihop })
+}
+
+/// Our address on a socket. For a link-local address, its scope is the index of the interface.
+fn bfd_own_addr(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.os.Libc } fails { std.os.Errno } {
+    let sin: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
+    let slen: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(), mut sin, mut slen)?
+    std.os.sockaddr_decode(sin, slen.len)?
+}
+
+fn bfd_bind_device(fd: std.os.Fd, interface: str) needs { SockOptBytes } fails { std.os.Errno } {
+    if interface.is_empty() { return }
+    // SO_BINDTODEVICE
+    let _ = SockOptBytes.set(fd.borrow().raw_fd(), SOL_SOCKET_LINUX, 25, std.bytes.of_str(interface).view_of())?
+}
+
+/// The source address that the kernel uses for the neighbor. `connect` on a UDP socket sends nothing.
+fn bfd_route_source(spec: BfdSpec) -> Result<RemotePeerAddr, str> needs { std.sys.Net, std.os.Libc, SockOptBytes } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try open_bfd_socket(spec.peer is .V6(_))
+    let fd: std.os.Fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => return .Err("no UDP socket: ${std.text.show(e)}"),
+    }
+    let own: Result<std.sys.SocketAddr, std.os.Errno> = try {
+        bfd_bind_device(fd, spec.interface)?
+        let (sa, sa_len): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(bfd_socket_addr(spec.peer, spec.port()))
+        let _ = std.os.Libc.connect(fd.borrow().raw_fd(), sa, sa_len)?
+        bfd_own_addr(fd)?
+    }
+    std.sys.Net.close_quiet(move fd)
+    match own {
+        .Ok(.V4 { ip, .. }) => .Ok(.V4(ip.bits())),
+        .Ok(.V6 { ip, .. }) => .Ok(bfd_addr(ip.octets(), 0u64, true)),
+        .Err(std.os.Errno { code }) => .Err("no route to the neighbor: ${errno_text(code)}"),
+    }
+}
+
+/// A socket for the packets of a session, our address on it, and the index of its interface.
+linear struct BfdSocket {
+    fd: std.os.Fd,
+    local: RemotePeerAddr,
+    ifindex: u32,
+}
+
+/// Socket for a new session: TTL 255 (RFC 5881 §5), our address, and a random source port that is free.
+fn open_bfd_sender(spec: BfdSpec) -> Result<BfdSocket, str> needs { std.sys.Net, std.sys.Random, std.os.Libc, SockOptBytes } {
+    let local: RemotePeerAddr = match spec.local {
+        .Some(a) => a,
+        .None => match bfd_route_source(spec) {
+            .Ok(a) => a,
+            .Err(why) => return .Err(why),
+        },
+    }
+    let v6: bool = local is .V6(_)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try open_bfd_socket(v6)
+    let fd: std.os.Fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => return .Err("no UDP socket: ${std.text.show(e)}"),
+    }
+    let why: str = "no free source port"
+    let bound: bool = false
+    let ifindex: u32 = 0u32
+    let ready: Result<(), std.os.Errno> = try {
+        set_send_ttl(fd, v6, 255u8)?
+        bfd_bind_device(fd, spec.interface)?
+        for _ in 0u64..64u64 {
+            let port: u32 = BFD_SOURCE_PORT_MIN + random_u32()? % BFD_SOURCE_PORTS
+            match (try std.sys.Net.bind(fd, bfd_socket_addr(local, port.to_u16()))) {
+                .Ok(_) => {
+                    bound = true
+                    break
+                },
+                .Err(e) => why = "cannot send from our address: ${std.text.show(e)}",
+            }
+        }
+        if bfd_own_addr(fd)? is .V6 { scope_id, .. } { ifindex = scope_id }
+    }
+    if ready is .Err(std.os.Errno { code }) {
+        why = "cannot set up the socket: ${errno_text(code)}"
+        bound = false
+    }
+    if !bound {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(why)
+    }
+    .Ok(BfdSocket { fd, local, ifindex })
+}
+
+fn random_u32() -> u32 needs { std.sys.Random } fails { std.os.Errno } {
+    read_le(std.sys.Random.bytes(4u64)?.view_of()).to_u32()
+}
+
+fn close_bfd_listener(move l: BfdListener) needs { std.sys.Net } {
+    let BfdListener { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn close_bfd_sender(move s: BfdSender) needs { std.sys.Net } {
+    let BfdSender { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn release_bfd_mail(move m: std.sync.Shared<std.sync.Mutex<BfdMail>>) {
+    std.sync.Shared.release_mutex<BfdMail>(move m)
+}
+
+/// Send the packets of `out` and turn the changes of state into events. Returns the sessions whose
+/// socket does not work.
+fn bfd_deliver(table: BfdTable, senders: Vec<BfdSender>, out: Vec<(u64, BfdAction)>, mut events: Vec<BfdEvent>) -> Vec<u64> needs { std.sys.Net } {
+    let broken: Vec<u64> = []
+    for (id, action) in out {
+        match action {
+            .Send(p) => {
+                for s in std.Vec.view_linear<BfdSender>(senders) {
+                    if s.id != id { continue }
+                    if (try std.sys.Net.send_to(s.fd, s.to, p.encode().view_of())) is .Err(_) { broken.push(id) }
+                    break
+                }
+            },
+            .Changed { to_state, path_failed, .. } => {
+                if table.find(id) is .Some(i) && (path_failed || to_state is .Up) {
+                    let s: BfdSession = table.entries[i].session
+                    events.push(BfdEvent { key: table.entries[i].spec.key, up: to_state is .Up, diag: s.local_diag, heard_ms: s.last_up_us / 1_000u64 })
+                }
+            },
+        }
+    }
+    broken
+}
+
+/// Send and receive BFD packets for the sessions in `mail` until `cancel_src` is cancelled.
+pub fn run_bfd_worker(
+    move mail: std.sync.Shared<std.sync.Mutex<BfdMail>>,
+    move cancel_src: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, SockOptBytes, BfdSys } {
+    defer release_bfd_mail(move mail)
+    defer std.tasks.CancelSource.close(move cancel_src)
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match opened {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let table: BfdTable = BfdTable {}
+    let listeners: Vec<BfdListener> = std.Vec.new_linear<BfdListener>()
+    defer std.Vec.drain_with<BfdListener>(move listeners) { move l => close_bfd_listener(move l) }
+    let senders: Vec<BfdSender> = std.Vec.new_linear<BfdSender>()
+    defer std.Vec.drain_with<BfdSender>(move senders) { move s => close_bfd_sender(move s) }
+    let ready: Vec<std.sys.PollEvent> = []
+    let buf: Vec<u8> = []
+    let wanted: Vec<BfdSpec> = []
+    let errors: Vec<(u32, str)> = []
+    // Sessions whose last packet could not be sent.
+    let broken: Vec<u64> = []
+    let (seen, retry_us, report_us): (u64, u64, u64) = (0u64, 0u64, 0u64)
+
+    while !cancel_src.token().is_cancelled() {
+        let before: u64 = std.sys.Clock.now() / 1_000u64
+        let longest: u64 = if table.entries.is_empty() { 5u64 * BFD_WAIT_US } else { BFD_WAIT_US }
+        let next: u64 = table.next_event_us()
+        let wait_us: u64 = if next <= before { 0u64 } else { std.num.min(next - before, longest) }
+        let _ = try std.sys.Poll.wait(mut poller, mut ready, .Some(wait_us * 1_000u64))
+
+        let out: Vec<(u64, BfdAction)> = []
+        // Read what waits in the sockets before the timers are checked: if this task had to wait
+        // itself, the packets of the neighbors are here, and their paths work.
+        for l in std.Vec.view_linear<BfdListener>(listeners) {
+            for _ in 0u64..BFD_ROUND {
+                let got: Result<Option<BfdDatagram>, std.os.Errno> = try recv_bfd(l.fd, l.v6, l.multihop, mut buf)
+                let .Ok(.Some(d)) = got else { break }
+                table.receive(d, std.sys.Clock.now() / 1_000u64, mut out)
+            }
+        }
+        let now: u64 = std.sys.Clock.now() / 1_000u64
+        let gone: Vec<u64> = table.tick(now, mut out)
+
+        let changed: bool = std.sync.Shared.with_mutex(mail, { m =>
+            if m.wanted_rev == seen {
+                false
+            } else {
+                seen = m.wanted_rev
+                wanted = m.wanted.clone()
+                true
+            }
+        })
+        if changed || (now >= retry_us && !(errors.is_empty() && broken.is_empty())) {
+            retry_us = now + BFD_RETRY_US
+            errors.clear()
+            for spec in table.reconcile(wanted, now, mut out) {
+                if open_bfd_session(spec, mut table, mut listeners, mut senders, mut poller) is .Some(why) { errors.push((spec.key, why)) }
+            }
+            // An interface or an address that was removed and added again needs a new socket.
+            for id in broken {
+                if table.find(id) is .Some(i) && table.entries[i].session.state is .Down { renew_bfd_sender(id, mut table.entries[i], mut senders) }
+            }
+            broken.clear()
+            report_us = now
+        }
+        let events: Vec<BfdEvent> = []
+        for id in bfd_deliver(table, senders, out, mut events) {
+            if !broken.contains(id) { broken.push(id) }
+        }
+        for id in gone { drop_bfd_sender(id, mut senders) }
+        if table.entries.is_empty() && std.Vec.len_linear<BfdListener>(listeners) != 0u64 {
+            for l in std.Vec.view_linear<BfdListener>(listeners) { let _ = try std.sys.Poll.deregister_fd(mut poller, l.fd.borrow()) }
+            std.Vec.drain_with<BfdListener>(move listeners) { move l => close_bfd_listener(move l) }
+            listeners = std.Vec.new_linear<BfdListener>()
+        }
+        if !events.is_empty() || !gone.is_empty() || now >= report_us {
+            report_us = now + BFD_REPORT_US
+            let wall_us: u64 = (std.sys.Clock.wall().ns / 1_000i64).to_u64()
+            let views: Vec<BfdView> = table.views(std.num.max(wall_us, now) - now)
+            std.sync.Shared.with_mutex(mail, { mut m =>
+                for e in events { m.events.push(e) }
+                m.views = views.clone()
+                m.errors = errors.clone()
+                m.discards = table.discards
+                m.views_rev += 1u64
+            })
+        }
+    }
+    // The neighbors must not take the end of this program for a path failure (RFC 5882 §3.2).
+    let last: Vec<(u64, BfdAction)> = []
+    let _ = table.reconcile([], std.sys.Clock.now() / 1_000u64, mut last)
+    let _ = bfd_deliver(table, senders, last, mut [])
+}
+
+fn open_bfd_session(
+    spec: BfdSpec,
+    mut table: BfdTable,
+    mut listeners: Vec<BfdListener>,
+    mut senders: Vec<BfdSender>,
+    mut poller: std.sys.Poller,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SockOptBytes } {
+    let v6: bool = spec.peer is .V6(_)
+    let listening: bool = false
+    for l in std.Vec.view_linear<BfdListener>(listeners) { listening = listening || (l.v6 == v6 && l.multihop == spec.multihop) }
+    if !listening {
+        match move open_bfd_listener(v6, spec.multihop) {
+            .Err(why) => return .Some(why),
+            .Ok(l) => {
+                let token: std.sys.Token = std.sys.Token { raw: std.Vec.len_linear<BfdListener>(listeners) }
+                let _ = try std.sys.Poll.register_fd(mut poller, l.fd.borrow(), token, std.sys.Interest.of(.Readable))
+                std.Vec.push_linear<BfdListener>(mut listeners, move l)
+            },
+        }
+    }
+    let discr: u32 = 0u32
+    while !table.discr_free(discr) {
+        discr = match (try random_u32()) {
+            .Ok(x) => x,
+            .Err(_) => return .Some("no random numbers"),
+        }
+    }
+    let seed: u64 = match (try random_u32()) {
+        .Ok(x) => x.to_u64(),
+        .Err(_) => return .Some("no random numbers"),
+    }
+    match move open_bfd_sender(spec) {
+        .Err(why) => .Some(why),
+        .Ok(BfdSocket { fd, local, ifindex }) => {
+            let id: u64 = table.add(spec, local, ifindex, discr, seed)
+            std.Vec.push_linear<BfdSender>(mut senders, BfdSender { id, fd: move fd, to: bfd_socket_addr(spec.peer, spec.port()) })
+            .None
+        },
+    }
+}
+
+fn BfdSpec.port(s: BfdSpec) -> u16 {
+    if s.multihop { BFD_MULTIHOP_PORT } else { BFD_PORT }
+}
+
+fn drop_bfd_sender(id: u64, mut senders: Vec<BfdSender>) needs { std.sys.Net } {
+    let keep: Vec<BfdSender> = std.Vec.new_linear<BfdSender>()
+    while !std.Vec.is_empty_linear<BfdSender>(senders) {
+        let s: BfdSender = std.Vec.pop_linear<BfdSender>(mut senders) catch {
+            std.NotFound => break,
+        }
+        if s.id == id { close_bfd_sender(move s) } else { std.Vec.push_linear<BfdSender>(mut keep, move s) }
+    }
+    std.Vec.drain_with<BfdSender>(move senders) { move s => close_bfd_sender(move s) }
+    senders = move keep
+}
+
+fn renew_bfd_sender(id: u64, mut e: BfdEntry, mut senders: Vec<BfdSender>) needs { std.sys.Net, std.sys.Random, std.os.Libc, SockOptBytes } {
+    match move open_bfd_sender(e.spec) {
+        .Err(_) => (),
+        .Ok(BfdSocket { fd, local, ifindex }) => {
+            drop_bfd_sender(id, mut senders)
+            e.local = local
+            e.ifindex = ifindex
+            std.Vec.push_linear<BfdSender>(mut senders, BfdSender { id, fd: move fd, to: bfd_socket_addr(e.spec.peer, e.spec.port()) })
+        },
+    }
+}

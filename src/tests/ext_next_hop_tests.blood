@@ -1,0 +1,238 @@
+/// IPv4 routes with an IPv6 next hop (RFC 8950): the capability, the encoding, and who gets them.
+namespace bloodybgp
+
+const EN_HOP: str = "2001:db8::2"
+
+fn en_opts(ext: bool, add_path: bool) -> WireOpts {
+    WireOpts { four_byte_as: true, add_path_v4: add_path, add_path_v6: false, ext_nh_v4: ext }
+}
+
+fn en_wire(u: UpdateMessage, opts: WireOpts) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message_with_opts(.Update(u.clone()), opts, mut b)
+    b
+}
+
+fn en_attrs(next_hop: Vec<u8>) -> Vec<PathAttr> {
+    [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .MpNextHopV4(next_hop.clone())]
+}
+
+/// An UPDATE with ORIGIN, AS_PATH and a raw MP_REACH_NLRI, and classic NLRI at the end.
+fn en_raw(mp: Vec<u8>, code: u8, nlri: Vec<u8>) -> Vec<u8> {
+    let attrs: Vec<u8> = [0x40u8, 1u8, 1u8, 0u8, 0x40u8, 2u8, 6u8, 2u8, 1u8, 0u8, 0u8, 0xFDu8, 0xEAu8, 0x80u8, code, mp.len().to_u8()]
+    push_all(mp.view_of(), mut attrs)
+    let out: Vec<u8> = []
+    for _ in 0u64..16u64 { out.push(0xFFu8) }
+    push_u64_bytes(23u64 + attrs.len() + nlri.len(), 2u64, mut out)
+    push_all([2u8, 0u8, 0u8], mut out)
+    push_u64_bytes(attrs.len(), 2u64, mut out)
+    push_all(attrs.view_of(), mut out)
+    push_all(nlri.view_of(), mut out)
+    out
+}
+
+fn en_decode(raw: Vec<u8>, opts: WireOpts) -> Result<UpdateMessage, DecodeError> {
+    match (try decode_message_with_opts(raw.view_of(), opts)) {
+        .Ok((.Update(u), _)) => .Ok(u.clone()),
+        .Ok(_) => .Err(.Truncated),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+test "RFC 8950: the capability on the wire, and lengths that are not allowed" {
+    let open: OpenMessage = OpenMessage.new(65001u32, 90u16, 1u32)
+    open.capabilities = [.ExtendedNextHop([ExtNextHopCap { afi: 1u16, safi: 1u16, next_hop_afi: 2u16 }])]
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message(.Open(open.clone()), true, mut b)
+    // Figure 3 of the RFC: AFI and SAFI of the routes and AFI of the next hop, two octets each.
+    assert b.view_of()[29u64..b.len()].to_vec() == [2u8, 8u8, 5u8, 6u8, 0u8, 1u8, 0u8, 1u8, 0u8, 2u8]
+    assert (try decode_message(b.view_of(), true)) is .Ok((.Open(got), _)) && got == open && got.supports_ext_next_hop_v4()
+    let lists: Vec<(Vec<u8>, bool)> = [
+        ([], false), ([0u8, 1u8, 0u8, 1u8, 0u8], false), ([0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8], false),
+        ([0u8, 1u8, 0u8, 2u8, 0u8, 2u8], false), ([0u8, 1u8, 0u8, 1u8, 0u8, 1u8], false), ([0u8, 2u8, 0u8, 1u8, 0u8, 2u8], false),
+        ([0u8, 1u8, 0u8, 128u8, 0u8, 2u8, 0u8, 1u8, 0u8, 1u8, 0u8, 2u8], true),
+    ]
+    for (data, want) in lists {
+        open.capabilities = [.Unknown { code: 5u8, data: data.clone() }]
+        let c: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_message(.Open(open.clone()), true, mut c)
+        assert (try decode_message(c.view_of(), true)) is .Ok((.Open(o), _)) && o.supports_ext_next_hop_v4() == want
+    }
+    open.capabilities = [.ExtendedNextHop([ExtNextHopCap { afi: 1u16, safi: 1u16, next_hop_afi: 2u16 }])]
+    let caps: Vec<api.Capability> = grpc_caps_to_api(.Some(open))
+    assert caps.len() == 1u64 && caps[0u64].cap is .Some(.ExtendedNexthop(e)) && e.tuples.len() == 1u64
+}
+
+test "RFC 8950: used only when both sides sent the capability" {
+    for (ours, theirs) in [(true, true), (true, false), (false, true), (false, false)] {
+        let f: PeerFsm = PeerFsm.new(65001u32, 1u32, 65002u32, 90u16)
+        f.adv_ext_next_hop = ours
+        let sent: Vec<FsmAction> = f.step(.TcpConnected, 0u64)
+        assert sent[0u64] is .Send(.Open(o)) && o.supports_ext_next_hop_v4() == ours
+        let open: OpenMessage = OpenMessage.new(65002u32, 90u16, 2u32)
+        if theirs { open.capabilities.push(.ExtendedNextHop([ExtNextHopCap { afi: 1u16, safi: 1u16, next_hop_afi: 2u16 }])) }
+        let _ = f.step(.RecvOpen(open), 0u64)
+        assert f.state is .OpenConfirm && f.ext_next_hop_v4 == (ours && theirs) && f.decode_opts().ext_nh_v4 == (ours && theirs)
+    }
+}
+
+test "RFC 8950: IPv4 routes in MP_REACH_NLRI, with each length of next hop and with path IDs" {
+    let nlri: Vec<Prefix> = [parse_prefix("10.0.0.0/8")?, parse_prefix("192.0.2.128/25")?, parse_prefix("0.0.0.0/0")?]
+    let long: Vec<u8> = parse_ipv6(EN_HOP)?.to_bytes()
+    push_all(parse_ipv6("fe80::2")?.to_bytes().view_of(), mut long)
+    let hops: Vec<Vec<u8>> = [parse_ipv6(EN_HOP)?.to_bytes(), long, [192u8, 0u8, 2u8, 1u8]]
+    let id_lists: Vec<Vec<u32>> = [[], [7u32, 8u32, 0u32]]
+    for hop in hops {
+        for ids in id_lists {
+            let opts: WireOpts = en_opts(true, !ids.is_empty())
+            let u: UpdateMessage = UpdateMessage { withdrawn: [], attrs: en_attrs(hop.clone()), nlri: nlri.clone(), nlri_path_ids: ids.clone(), mp_v4: 3u64 }
+            let wire: std.bytes.Bytes = en_wire(u, opts)
+            assert (try decode_message_with_opts(wire.view_of(), opts)) is .Ok((.Update(got), n)) && got == u && n == wire.len()
+            assert update_len_bound(u) >= wire.len()
+        }
+    }
+    // Byte for byte: 10.0.0.0/8 with next hop 2001:db8::2.
+    let mp: Vec<u8> = [0u8, 1u8, 1u8, 16u8, 0x20u8, 1u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 8u8, 10u8]
+    let one: UpdateMessage = UpdateMessage { withdrawn: [], attrs: en_attrs(parse_ipv6(EN_HOP)?.to_bytes()), nlri: [nlri[0u64]], mp_v4: 1u64 }
+    assert en_wire(one, en_opts(true, false)).view_of().to_vec() == en_raw(mp, 14u8, [])
+    // Without the capability the attribute means nothing.
+    assert en_decode(en_raw(mp, 14u8, []), en_opts(false, false)) is .Ok(none) && none.nlri.is_empty() && none.mp_v4 == 0u64
+}
+
+test "RFC 8950: malformed MP_REACH_NLRI for IPv4 ends the session, every cut is an error" {
+    let mp: Vec<u8> = [0u8, 1u8, 1u8, 16u8, 0x20u8, 1u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 8u8, 10u8]
+    let opts: WireOpts = en_opts(true, false)
+    for len in 0u64..mp.len() {
+        // Cut behind the reserved octet there are just no routes.
+        let got: Result<UpdateMessage, DecodeError> = en_decode(en_raw(mp.view_of()[0u64..len].to_vec(), 14u8, []), opts)
+        if len == 21u64 { assert got is .Ok(u) && u.nlri.is_empty() } else { assert got is .Err(.BadUpdate { .. }) }
+    }
+    for wrong in [0u8, 5u8, 12u8, 15u8, 17u8, 24u8, 48u8, 255u8] {
+        let bad: Vec<u8> = [0u8, 1u8, 1u8, wrong]
+        for _ in 0u64..wrong.to_u64() { bad.push(1u8) }
+        push_all([0u8, 8u8, 10u8], mut bad)
+        if bad.len() < 256u64 { assert en_decode(en_raw(bad, 14u8, []), opts) is .Err(.BadUpdate { .. }) }
+    }
+    mp[21u64] = 33u8
+    push_all([0u8, 0u8, 0u8, 0u8], mut mp)
+    assert en_decode(en_raw(mp, 14u8, []), opts) is .Err(_)
+    // The same NLRI with ADD-PATH agreed is too short for a path ID.
+    assert en_decode(en_raw([0u8, 1u8, 1u8, 4u8, 1u8, 1u8, 1u8, 1u8, 0u8, 8u8, 10u8], 14u8, []), en_opts(true, true)) is .Err(_)
+    // ORIGIN and AS_PATH are mandatory, NEXT_HOP is not.
+    let u: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [.Origin(.Igp), .MpNextHopV4(parse_ipv6(EN_HOP)?.to_bytes())], nlri: [parse_prefix("10.0.0.0/8")?], mp_v4: 1u64 }
+    assert en_decode(en_wire(u, opts).view_of().to_vec(), opts) is .Ok(w) && w.rfc7606_action is .TreatAsWithdraw && w.withdrawn == u.nlri && w.nlri.is_empty() && w.mp_v4 == 0u64
+}
+
+test "RFC 8950: withdrawals in MP_UNREACH_NLRI and in the classic field" {
+    let mp: Vec<u8> = [0u8, 1u8, 1u8, 8u8, 10u8, 16u8, 172u8, 16u8]
+    assert en_decode(en_raw(mp, 15u8, []), en_opts(true, false)) is .Ok(u) && u.withdrawn == [parse_prefix("10.0.0.0/8")?, parse_prefix("172.16.0.0/16")?]
+    assert en_decode(en_raw([0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 9u8, 8u8, 10u8], 15u8, []), en_opts(true, true)) is .Ok(p) && p.withdrawn.len() == 1u64 && p.withdrawn_path_ids == [9u32]
+    assert en_decode(en_raw([0u8, 1u8, 1u8, 8u8], 15u8, []), en_opts(true, false)) is .Err(_)
+    assert en_decode(en_raw(mp, 15u8, []), en_opts(false, false)) is .Ok(q) && q.withdrawn.is_empty()
+    let gone: UpdateMessage = UpdateMessage { withdrawn: [parse_prefix("10.0.0.0/8")?], attrs: [], nlri: [] }
+    assert en_decode(en_wire(gone, en_opts(true, false)).view_of().to_vec(), en_opts(true, false)) == .Ok(gone)
+}
+
+test "RFC 7606 section 5.1: classic and MP routes in one UPDATE keep their own next hops" {
+    let u: UpdateMessage = UpdateMessage {
+        withdrawn: [parse_prefix("9.0.0.0/8")?], attrs: en_attrs(parse_ipv6(EN_HOP)?.to_bytes()),
+        nlri: [parse_prefix("10.0.0.0/8")?, parse_prefix("11.0.0.0/8")?], mp_v4: 1u64,
+    }
+    u.attrs.push(.NextHop(0xC000_0202u32))
+    let opts: WireOpts = en_opts(true, false)
+    assert en_decode(en_wire(u, opts).view_of().to_vec(), opts) is .Ok(got) && got.mp_v4 == 1u64 && got.nlri == u.nlri
+    let (d, ip): (DaemonState, u32) = en_daemon(true)?
+    let _ = d.on_peer_message(ip, .Update(u), 100u64)
+    assert d.rib.best_path(parse_prefix("10.0.0.0/8")?) is .Some(a) && a.next_hop_text() == "192.0.2.2" && a.hop6 is .None
+    assert d.rib.best_path(parse_prefix("11.0.0.0/8")?) is .Some(b) && b.next_hop_text() == EN_HOP
+}
+
+/// Internal peer 192.0.2.2 over IPv4 that has the capability, or not.
+fn en_daemon(ext: bool) -> (DaemonState, u32) fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let ip: u32 = parse_ipv4("192.0.2.2")?
+    assert en_peer(mut d, ip, 65001u32, ext)
+    (d, ip)
+}
+
+fn en_peer(mut d: DaemonState, ip: u32, asn: u32, ext: bool) -> bool {
+    let _ = d.add_peer(PeerConfig { peer_ip: ip, peer_port: 179u16, remote_as: asn, hold_time: 90u16, passive: true, description: "", extended_next_hop: ext })
+    let _ = d.on_peer_connected(ip, 1u64)
+    d.set_session_endpoints(ip, .Some((.V4(0xC000_0201u32), 179u16)), .None)
+    let open: OpenMessage = OpenMessage.new(asn, 90u16, ip)
+    if ext { open.capabilities.push(.ExtendedNextHop([ExtNextHopCap { afi: 1u16, safi: 1u16, next_hop_afi: 2u16 }])) }
+    let _ = d.on_peer_message(ip, .Open(open), 1u64)
+    let _ = d.on_peer_message(ip, .Keepalive, 1u64)
+    d.find_peer_index(ip) is .Some(i) && d.peers[i].session_up
+}
+
+test "RFC 8950 section 4: only a peer with the capability gets the IPv6 next hop" {
+    let (d, ip): (DaemonState, u32) = en_daemon(true)?
+    let (plain, able, outside): (u32, u32, u32) = (parse_ipv4("192.0.2.3")?, parse_ipv4("192.0.2.4")?, parse_ipv4("192.0.2.5")?)
+    assert en_peer(mut d, plain, 65001u32, false) && en_peer(mut d, able, 65001u32, true) && en_peer(mut d, outside, 65005u32, false)
+    for i in 0u64..d.peers.len() { d.peers[i].config.rr_client = true }
+    let pfx: Prefix = parse_prefix("10.0.0.0/8")?
+    let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], attrs: en_attrs(parse_ipv6(EN_HOP)?.to_bytes()), nlri: [pfx], mp_v4: 1u64 }), 100u64)
+
+    let (a, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(able)
+    assert a.len() == 1u64 && a[0u64] is .Update(u) && u.mp_v4 == 1u64 && ut_sent_hop(a) == parse_ipv6(EN_HOP)?.to_bytes()
+    let (b, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(plain)
+    assert b.is_empty()
+    // An external peer gets our own address, which is IPv4 on this session.
+    let (c, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(outside)
+    assert c.len() == 1u64 && c[0u64] is .Update(v) && v.mp_v4 == 0u64 && v.attrs[2u64] == .NextHop(0xC000_0201u32)
+
+    // With an IPv4 next hop the route goes to everybody, and back again.
+    let v4: Vec<PathAttr> = en_attrs([])
+    v4[2u64] = .NextHop(0xC000_0209u32)
+    let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], attrs: v4, nlri: [pfx] }), 110u64)
+    let (e, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(plain)
+    assert e.len() == 1u64 && e[0u64] is .Update(w) && w.nlri == [pfx]
+    let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], attrs: en_attrs(parse_ipv6(EN_HOP)?.to_bytes()), nlri: [pfx], mp_v4: 1u64 }), 120u64)
+    let (f, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(plain)
+    assert f.len() == 1u64 && f[0u64] is .Update(x) && x.withdrawn == [pfx] && x.nlri.is_empty()
+}
+
+test "RFC 8950 section 5: our own next hop has the IP version of the session" {
+    let six: Ipv6Addr = parse_ipv6("2001:db8::1")?
+    let p: Path = Path { prefix: parse_prefix("10.0.0.0/8")?, peer_ip: 5u32, peer_bgp_id: 5u32, is_ibgp: false, origin: .Igp, as_path: [], next_hop: 6u32, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64 }
+    assert export_v4_path(1u32, OwnHops { v4: 9u32, v6: .Some(v4_mapped_v6(9u32)), ext_v4: true }, 7u32, false, false, p.clone(), .None) is .Some(a) && a.next_hop == 9u32 && a.hop6 is .None
+    assert export_v4_path(1u32, OwnHops { v4: 9u32, v6: .Some(six), ext_v4: true }, 7u32, false, false, p.clone(), .None) is .Some(b) && b.next_hop_text() == "2001:db8::1"
+    assert export_v4_path(1u32, OwnHops { v4: 9u32, v6: .Some(six) }, 7u32, false, false, p.clone(), .None) is .Some(c) && c.next_hop == 9u32 && c.hop6 is .None
+    // An unchanged IPv4 next hop keeps its encoding.
+    assert export_v4_path(1u32, OwnHops { v4: 9u32, v6: .Some(six), ext_v4: true }, 7u32, true, false, p, .None) is .Some(e) && e.next_hop == 6u32 && e.hop6 is .None
+}
+
+test "RFC 8950: an IPv4 address in the next hop field is an IPv4 next hop" {
+    let (d, ip): (DaemonState, u32) = en_daemon(true)?
+    let raws: Vec<Vec<u8>> = [[192u8, 0u8, 2u8, 9u8], v4_mapped_v6(0xC000_0209u32).to_bytes()]
+    for raw in raws {
+        let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], attrs: en_attrs(raw.clone()), nlri: [parse_prefix("10.0.0.0/8")?], mp_v4: 1u64 }), 100u64)
+        assert d.rib.best_path(parse_prefix("10.0.0.0/8")?) is .Some(p) && p.next_hop == 0xC000_0209u32 && p.hop6 is .None
+        let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [parse_prefix("10.0.0.0/8")?], attrs: [], nlri: [] }), 110u64)
+    }
+}
+
+test "RFC 8950: import policy replaces the IPv6 next hop, and the operator can give one" {
+    let p: Path = Path { prefix: parse_prefix("10.0.0.0/8")?, peer_ip: 5u32, peer_bgp_id: 5u32, is_ibgp: false, origin: .Igp, as_path: [], next_hop: 0u32, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64, hop6: .Some(Box.new(Hop6 { global: parse_ipv6(EN_HOP)? })) }
+    let chain: CompiledPolicyChain = CompiledPolicyChain { statements: [CompiledStatement { conditions: [], actions: PolicyActions { next_hop_v4: .Some(8u32) }, disposition: .Accept }], default_action: .Accept }
+    let _ = chain.eval_v4(mut p, 5u32)
+    assert p.next_hop == 8u32 && p.hop6 is .None
+
+    let (zero, h): (u32, Option<Box<Hop6>>) = v4_hop_from_text("2001:db8::5")?
+    assert zero == 0u32 && unbox_hop6(h) == .Some(Hop6 { global: parse_ipv6("2001:db8::5")? })
+    let (mapped, n): (u32, Option<Box<Hop6>>) = v4_hop_from_text("::ffff:c000:201")?
+    assert mapped == 0xC000_0201u32 && n is .None
+    for bad in ["::", "fe80::1", "", "x"] { assert (try v4_hop_from_text(bad)) is .Err(_) }
+}
+
+test "RFC 8950: BMP stations and the APIs see the IPv6 next hop" {
+    let (d, ip): (DaemonState, u32) = en_daemon(true)?
+    let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], attrs: en_attrs(parse_ipv6(EN_HOP)?.to_bytes()), nlri: [parse_prefix("10.0.0.0/8")?], mp_v4: 1u64 }), 100u64)
+    let stored: Vec<Path> = d.rib.loc_rib()
+    let u: UpdateMessage = stored_v4_update(stored[0u64])
+    assert u.mp_v4 == 1u64 && en_decode(en_wire(u, en_opts(true, false)).view_of().to_vec(), en_opts(true, false)) is .Ok(back) && back.nlri == u.nlri && back.mp_v4 == 1u64
+    assert d.list_routes_filtered("ipv4", "") is .Ok(rows) && rows[0u64].next_hop == EN_HOP
+    let api_route: GrpcRoute = grpc_route_from_v4(stored[0u64], true, false)
+    assert api_route.attrs.next_hop_v4 is .None && api_route.attrs.next_hops_v6 == [parse_ipv6(EN_HOP)?]
+}

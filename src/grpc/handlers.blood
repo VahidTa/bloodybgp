@@ -62,6 +62,7 @@ fn grpc_no_communication(text: str) fails { grpc.Status } {
 
 fn DaemonState.grpc_add_peer(mut d: DaemonState, req: api.AddPeerRequest) fails { grpc.Status } {
     let spec: GrpcPeerSpec = grpc_peer_from_api(req.peer, d.local.local_as, d.local.router_id, .None)?
+    if !spec.cfg.peer_group.is_empty() { return d.grpc_add_member(req.peer, spec)? }
     d.grpc_check_policies(spec.cfg)?
     let addr: str = spec.cfg.addr_str()
     if !d.add_peer_with_retry(spec.cfg.clone(), spec.retry_ms) {
@@ -79,10 +80,8 @@ fn DaemonState.grpc_delete_peer(mut d: DaemonState, address: str) fails { grpc.S
 }
 
 fn grpc_do_delete_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.DeletePeerRequest, _now_ms: u64, _wall_s: i64) fails { grpc.Status } {
-    if !req.interface.is_empty() {
-        fail grpc_unsupported("interface (unnumbered peering)")
-    }
-    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_delete_peer(req.address) }))?
+    let name: str = if req.interface.is_empty() { req.address.clone() } else { req.interface.clone() }
+    grpc_unwrap(std.sync.Shared.with_mutex(store, { mut d => try d.grpc_delete_peer(name) }))?
 }
 
 fn grpc_do_list_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: api.ListPeerRequest, now_ms: u64, wall_s: i64) -> Vec<api.ListPeerResponse> fails { grpc.Status } {
@@ -108,18 +107,19 @@ fn grpc_do_list_peer(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: a
 fn DaemonState.grpc_update_peer(mut d: DaemonState, req: api.UpdatePeerRequest, now_ms: u64) -> api.UpdatePeerResponse fails { grpc.Status } {
     let address: str = match req.peer {
         .Some(p) => match p.conf {
-            .Some(c) => c.neighbor_address.clone(),
+            .Some(c) => if c.neighbor_interface.is_empty() { c.neighbor_address.clone() } else { c.neighbor_interface.clone() },
             .None => "",
         },
         .None => "",
     }
     let i: u64 = d.grpc_need_peer(address)?
     let old: PeerConfig = d.peers[i].config.clone()
-    let spec: GrpcPeerSpec = grpc_peer_from_api(req.peer, d.local.local_as, d.local.router_id, .Some(old.clone()))?
+    let (spec, own): (GrpcPeerSpec, UpdatePeerRequest) = d.grpc_changed_peer(i, req.peer)?
     d.grpc_check_policies(spec.cfg)?
     let key: u32 = old.peer_ip
     d.peers[i].connect_retry_ms = spec.retry_ms
     let (_, needs_soft_reset_in): (bool, bool) = d.update_peer(i, spec.cfg, req.do_soft_reset_in, now_ms)
+    d.peers[i].own = own
     // `admin_down` goes through the same functions as Enable/DisablePeer below.
     if spec.cfg.admin_down && !old.admin_down {
         let _ = d.disable_peer(key, now_ms)
@@ -166,7 +166,7 @@ fn DaemonState.grpc_reset_peer(mut d: DaemonState, req: api.ResetPeerRequest, no
         // A session that is down has nothing to exchange again; that is not an error.
         if d.find_peer_index(key) is .Some(i) && d.peers[i].fsm.state is .Established {
             if inbound && !d.peers[i].fsm.supports_route_refresh {
-                fail grpc.Status.failed_precondition("neighbor ${d.peers[i].config.addr_str()} does not support route refresh; reset the session instead")
+                fail grpc.Status.failed_precondition("neighbor ${d.peers[i].addr_text()} does not support route refresh; reset the session instead")
             }
             targets.push(i)
         }

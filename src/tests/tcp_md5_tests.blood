@@ -88,7 +88,7 @@ test "changing or removing a password resets the session" {
 }
 
 /// Run two daemons over loopback for up to `ticks` * 20 ms and report whether they reached Established.
-fn md5_pair_establishes(pass_a: str, pass_b: str, ip: str, ticks: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, SockOptBytes } {
+fn md5_pair_establishes(pass_a: str, pass_b: str, ip: str, ticks: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, SockOptBytes, BfdSys } {
     let bind: std.sys.SocketAddr = parse_ip_socket_addr(ip, 0u16) catch { std.Malformed { .. } => return false }
     let opened: Option<std.os.Fd> = try std.sys.Net.listen(bind, std.sys.ListenOptions { reuse_addr: true })
     let .Some(la) = opened else { return false }
@@ -131,7 +131,7 @@ fn md5_pair_establishes(pass_a: str, pass_b: str, ip: str, ticks: u64) -> bool n
 }
 
 test "live sessions need matching passwords" {
-    provide { std.sys.Host, std.os.Libc, SockOptBytes, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys, std.tasks.PoolTasks } {
         // Control: the harness itself works without passwords.
         assert md5_pair_establishes("", "", "127.0.0.1", 150u64)
         assert !md5_pair_establishes("alpha", "", "127.0.0.1", 60u64)

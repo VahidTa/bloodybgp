@@ -1,0 +1,622 @@
+/// BFD: packets, state machine, session selection, sockets, and its effect on BGP (RFC 5880-5883, RFC 9384).
+namespace bloodybgp
+
+const MS: u64 = 1_000u64
+const T0: u64 = 5_000_000u64
+
+fn bt_timers(tx_ms: u32, rx_ms: u32, mult: u8) -> BfdTimers {
+    BfdTimers { min_tx_us: tx_ms * 1_000u32, min_rx_us: rx_ms * 1_000u32, multiplier: mult }
+}
+
+fn bt_sent(actions: Vec<BfdAction>) -> Vec<BfdPacket> {
+    let out: Vec<BfdPacket> = []
+    for a in actions {
+        if a is .Send(p) { out.push(p) }
+    }
+    out
+}
+
+fn bt_failed(actions: Vec<BfdAction>) -> bool {
+    let failed: bool = false
+    for a in actions {
+        if a is .Changed { path_failed, .. } { failed = failed || path_failed }
+    }
+    failed
+}
+
+/// A packet from the remote system with discriminator 77.
+fn bt_from(s: BfdSession, state: BfdState) -> BfdPacket {
+    BfdPacket { state, multiplier: 3u8, my_discr: 77u32, your_discr: s.local_discr, min_tx_us: 50_000u32, min_rx_us: 50_000u32 }
+}
+
+fn bt_recv(mut s: BfdSession, p: BfdPacket, at: u64) -> Vec<BfdAction> {
+    let out: Vec<BfdAction> = []
+    s.receive(p, at, mut out)
+    out
+}
+
+fn bt_tick(mut s: BfdSession, at: u64) -> Vec<BfdAction> {
+    let out: Vec<BfdAction> = []
+    s.tick(at, mut out)
+    out
+}
+
+/// A session that came up at [[T0]].
+fn bt_up(timers: BfdTimers) -> BfdSession {
+    let s: BfdSession = BfdSession.new(timers, 11u32, 1u64)
+    let _ = bt_recv(mut s, bt_from(s, .Down), T0)
+    let _ = bt_recv(mut s, bt_from(s, .Init), T0)
+    s
+}
+
+/// Run two sessions against each other in steps of 1 ms. `linked` is false for a cut link.
+fn bt_run(mut a: BfdSession, mut b: BfdSession, from: u64, ms: u64, linked: bool) -> Vec<BfdAction> {
+    let seen: Vec<BfdAction> = []
+    for i in 0u64..ms {
+        let now: u64 = from + i * MS
+        let (qa, qb): (Vec<BfdAction>, Vec<BfdAction>) = (bt_tick(mut a, now), bt_tick(mut b, now))
+        while !(qa.is_empty() && qb.is_empty()) {
+            for x in qa { seen.push(x) }
+            let (na, nb): (Vec<BfdAction>, Vec<BfdAction>) = ([], [])
+            if linked {
+                for p in bt_sent(qa) { b.receive(p, now, mut nb) }
+                for p in bt_sent(qb) { a.receive(p, now, mut na) }
+            }
+            qa = na
+            qb = nb
+        }
+    }
+    seen
+}
+
+test "bfd: packet bytes and round trip" {
+    let p: BfdPacket = BfdPacket { diag: 3u8, state: .Up, poll: true, demand: false, multiplier: 5u8, my_discr: 0x01020304u32, your_discr: 0xA0B0C0D0u32, min_tx_us: 50_000u32, min_rx_us: 1_000_000u32 }
+    let b: Vec<u8> = p.encode()
+    assert b == [0x23u8, 0xE0u8, 5u8, 24u8, 1u8, 2u8, 3u8, 4u8, 0xA0u8, 0xB0u8, 0xC0u8, 0xD0u8, 0u8, 0u8, 0xC3u8, 0x50u8, 0u8, 0x0Fu8, 0x42u8, 0x40u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_bfd(b.view_of()) == .Ok(p)
+    for state in [BfdState.AdminDown, .Down, .Init, .Up] {
+        let q: BfdPacket = BfdPacket { state, is_final: true, demand: true, independent: true, multiplier: 1u8, my_discr: 1u32, your_discr: 9u32, min_tx_us: 1u32, min_rx_us: 0u32, min_echo_rx_us: 7u32 }
+        assert decode_bfd(q.encode().view_of()) == .Ok(q)
+    }
+}
+
+/// A valid packet with one byte replaced.
+fn bt_bad(at: u64, value: u8) -> Result<BfdPacket, BfdDiscard> {
+    let b: Vec<u8> = (BfdPacket { state: .Up, multiplier: 3u8, my_discr: 1u32, your_discr: 2u32, min_tx_us: 1u32, min_rx_us: 1u32 }).encode()
+    b[at] = value
+    decode_bfd(b.view_of())
+}
+
+test "bfd: each discard rule of RFC 5880 section 6.8.6" {
+    assert bt_bad(0u64, 0x20u8) is .Ok(_)
+    assert bt_bad(0u64, 0x00u8) == .Err(.Version) && bt_bad(0u64, 0x40u8) == .Err(.Version)
+    assert bt_bad(3u64, 23u8) == .Err(.Length)
+    assert bt_bad(3u64, 25u8) == .Err(.Length)
+    // With the Authentication bit, the minimum is 26.
+    assert bt_bad(1u64, 0xC4u8) == .Err(.Length)
+    assert bt_bad(2u64, 0u8) == .Err(.Multiplier)
+    assert bt_bad(1u64, 0xC1u8) == .Err(.Multipoint)
+    assert bt_bad(7u64, 0u8) == .Err(.MyDiscriminator)
+    // Your Discriminator 0 is for Down and AdminDown only.
+    assert bt_bad(11u64, 0u8) == .Err(.State)
+    let first: BfdPacket = BfdPacket { state: .Init, multiplier: 3u8, my_discr: 1u32, min_tx_us: 1u32, min_rx_us: 1u32 }
+    assert decode_bfd(first.encode().view_of()) == .Err(.State)
+    first.state = .Down
+    assert decode_bfd(first.encode().view_of()) is .Ok(_)
+    first.state = .AdminDown
+    assert decode_bfd(first.encode().view_of()) is .Ok(_)
+    // Trailing bytes after the Length are not part of the packet.
+    let long: Vec<u8> = first.encode()
+    long.push(0xFFu8)
+    assert decode_bfd(long.view_of()) is .Ok(_)
+}
+
+test "bfd: short and random input never traps" {
+    let rng: std.rand.Rng = std.rand.seeded(7u64)
+    for len in 0u64..60u64 {
+        for _ in 0u64..200u64 {
+            let b: Vec<u8> = []
+            for _ in 0u64..len { b.push(rng.below(256u64).to_u8()) }
+            if len > 0u64 && rng.below(2u64) == 0u64 { b[0u64] = 0x20u8 }
+            let r: Result<BfdPacket, BfdDiscard> = decode_bfd(b.view_of())
+            assert len >= BFD_PACKET_LEN || r is .Err(_)
+        }
+    }
+}
+
+test "bfd: two systems come up with a three-way handshake" {
+    let a: BfdSession = BfdSession.new(bt_timers(50u32, 50u32, 3u8), 1u32, 1u64)
+    let b: BfdSession = BfdSession.new(bt_timers(50u32, 50u32, 3u8), 2u32, 2u64)
+    let _ = bt_run(mut a, mut b, T0, 50u64, true)
+    assert a.state is .Up && b.state is .Up
+    assert a.remote_discr == 2u32 && b.remote_discr == 1u32
+    // The poll sequences that announce the fast interval are complete.
+    assert !a.polling && !b.polling && a.tx_interval_us() == 50_000u64 && a.detection_us() == 150_000u64
+    // About 1000 / (50 * 0.875) packets in a second, and no failure in a minute.
+    let before: u64 = a.packets_sent
+    assert !bt_failed(bt_run(mut a, mut b, T0 + 50u64 * MS, 60_000u64, true))
+    let rate: u64 = (a.packets_sent - before) / 60u64
+    assert rate >= 20u64 && rate <= 27u64
+}
+
+test "bfd: a cut link is found after the detection time, and the session comes back" {
+    let a: BfdSession = BfdSession.new(bt_timers(50u32, 50u32, 3u8), 1u32, 1u64)
+    let b: BfdSession = BfdSession.new(bt_timers(50u32, 50u32, 3u8), 2u32, 2u64)
+    let _ = bt_run(mut a, mut b, T0, 2_000u64, true)
+    let cut: u64 = T0 + 2_000u64 * MS
+    // Nothing yet after 100 ms; the last packet is at most 50 ms old at the cut.
+    assert !bt_failed(bt_run(mut a, mut b, cut, 100u64, false))
+    assert bt_failed(bt_run(mut a, mut b, cut + 100u64 * MS, 51u64, false))
+    assert a.state is .Down && a.local_diag == BFD_DIAG_EXPIRED && a.failures == 1u64 && a.remote_discr == 0u32
+    // At most one packet per second while Down.
+    let before: u64 = a.packets_sent
+    let _ = bt_run(mut a, mut b, cut + 151u64 * MS, 10_000u64, false)
+    assert a.packets_sent - before <= 14u64
+    let _ = bt_run(mut a, mut b, cut + 10_151u64 * MS, 1_100u64, true)
+    assert a.state is .Up && a.local_diag == BFD_DIAG_NONE && a.failures == 1u64
+}
+
+test "bfd: state changes for every pair of states" {
+    let down: BfdSession = BfdSession.new(bt_timers(50u32, 50u32, 3u8), 11u32, 1u64)
+    for (state, want) in [(BfdState.Down, BfdState.Init), (.Init, .Up), (.Up, .Down), (.AdminDown, .Down)] {
+        let s: BfdSession = down.clone()
+        let _ = bt_recv(mut s, bt_from(s, state), T0)
+        assert s.state == want
+    }
+    let init: BfdSession = down.clone()
+    let _ = bt_recv(mut init, bt_from(init, .Down), T0)
+    for (state, want) in [(BfdState.Down, BfdState.Init), (.Init, .Up), (.Up, .Up), (.AdminDown, .Down)] {
+        let s: BfdSession = init.clone()
+        let _ = bt_recv(mut s, bt_from(s, state), T0)
+        assert s.state == want && s.failures == 0u64
+    }
+    for (state, want, failures) in [(BfdState.Down, BfdState.Down, 1u64), (.Init, .Up, 0u64), (.Up, .Up, 0u64), (.AdminDown, .Down, 0u64)] {
+        let s: BfdSession = bt_up(bt_timers(50u32, 50u32, 3u8))
+        let out: Vec<BfdAction> = bt_recv(mut s, bt_from(s, state), T0 + MS)
+        assert s.state == want && s.failures == failures && bt_failed(out) == (failures == 1u64)
+        if want is .Down { assert s.local_diag == BFD_DIAG_NEIGHBOR_DOWN && bt_sent(out).len() == 1u64 }
+    }
+}
+
+test "bfd: a session that never came up does not fail" {
+    let s: BfdSession = BfdSession.new(bt_timers(50u32, 50u32, 3u8), 11u32, 1u64)
+    let _ = bt_recv(mut s, bt_from(s, .Down), T0)
+    assert s.state is .Init
+    let out: Vec<BfdAction> = bt_tick(mut s, T0 + 10_000u64 * MS)
+    assert s.state is .Down && !bt_failed(out) && s.failures == 0u64
+}
+
+test "bfd: slow and with jitter while not Up" {
+    let s: BfdSession = BfdSession.new(bt_timers(50u32, 50u32, 3u8), 11u32, 3u64)
+    let at: u64 = T0
+    let (low, high): (u64, u64) = (std.u64.MAX, 0u64)
+    let last: u64 = 0u64
+    for _ in 0u64..300u64 {
+        let out: Vec<BfdPacket> = bt_sent(bt_tick(mut s, at))
+        assert out.len() == 1u64 && out[0u64].min_tx_us == 1_000_000u32 && !out[0u64].poll
+        if last != 0u64 {
+            low = std.num.min(low, at - last)
+            high = std.num.max(high, at - last)
+        }
+        last = at
+        at = s.next_event_us()
+    }
+    assert low >= 750u64 * MS && low < 800u64 * MS && high <= 1_000u64 * MS && high > 950u64 * MS
+}
+
+test "bfd: a multiplier of 1 limits the interval to 90 percent" {
+    let s: BfdSession = bt_up(bt_timers(100u32, 100u32, 1u8))
+    let _ = bt_recv(mut s, { let p: BfdPacket = bt_from(s, .Up)
+        p.is_final = true
+        p }, T0)
+    let high: u64 = 0u64
+    for _ in 0u64..300u64 {
+        let last: u64 = s.last_tx_us ?? 0u64
+        let next: u64 = s.next_tx_us() ?? 0u64
+        assert next - last >= 75u64 * MS && next - last <= 90u64 * MS
+        high = std.num.max(high, next - last)
+        let _ = bt_recv(mut s, bt_from(s, .Up), next)
+        assert bt_sent(bt_tick(mut s, next)).len() == 1u64
+    }
+    assert high > 88u64 * MS
+}
+
+test "bfd: Poll gets Final at once, and never both bits" {
+    let s: BfdSession = bt_up(bt_timers(50u32, 50u32, 3u8))
+    assert s.polling
+    let p: BfdPacket = bt_from(s, .Up)
+    p.poll = true
+    let out: Vec<BfdPacket> = bt_sent(bt_recv(mut s, p, T0 + MS))
+    assert out.len() == 1u64 && out[0u64].is_final && !out[0u64].poll
+    // The poll of our own continues until a Final bit arrives.
+    let next: Vec<BfdPacket> = bt_sent(bt_tick(mut s, T0 + 60u64 * MS))
+    assert next.len() == 1u64 && next[0u64].poll && !next[0u64].is_final
+    let f: BfdPacket = bt_from(s, .Up)
+    f.is_final = true
+    assert bt_sent(bt_recv(mut s, f, T0 + 61u64 * MS)).is_empty() && !s.polling
+    assert !bt_sent(bt_tick(mut s, T0 + 120u64 * MS))[0u64].poll
+}
+
+/// A session that is Up with no poll sequence.
+fn bt_quiet(timers: BfdTimers) -> BfdSession {
+    let s: BfdSession = bt_up(timers)
+    let f: BfdPacket = bt_from(s, .Up)
+    f.is_final = true
+    let _ = bt_recv(mut s, f, T0 + MS)
+    let _ = bt_recv(mut s, bt_from(s, .Up), T0 + 2u64 * MS)
+    s
+}
+
+test "bfd: a slower transmit and a faster receive interval wait for the Final bit" {
+    let s: BfdSession = bt_quiet(bt_timers(50u32, 200u32, 3u8))
+    assert s.tx_interval_us() == 50_000u64 && s.detection_us() == 600_000u64
+    let out: Vec<BfdAction> = []
+    s.set_timers(bt_timers(300u32, 100u32, 3u8), T0 + 3u64 * MS, mut out)
+    // No additional packet, and the old intervals stay in use.
+    assert out.is_empty() && s.polling && s.tx_interval_us() == 50_000u64 && s.detection_us() == 600_000u64
+    let sent: Vec<BfdPacket> = bt_sent(bt_tick(mut s, T0 + 60u64 * MS))
+    assert sent[0u64].poll && sent[0u64].min_tx_us == 300_000u32 && sent[0u64].min_rx_us == 100_000u32
+    // A second change waits until the first poll sequence is over, with a packet without the Final bit.
+    s.set_timers(bt_timers(20u32, 400u32, 4u8), T0 + 61u64 * MS, mut out)
+    let f: BfdPacket = bt_from(s, .Up)
+    f.is_final = true
+    let _ = bt_recv(mut s, f, T0 + 62u64 * MS)
+    assert !s.polling && s.tx_interval_us() == 300_000u64 && s.detection_us() == 300_000u64 && s.next_timers is .Some(_)
+    let _ = bt_recv(mut s, bt_from(s, .Up), T0 + 70u64 * MS)
+    // A faster transmit and a slower receive interval apply at once. The neighbor wants 50 ms at least.
+    assert s.polling && s.timers.multiplier == 4u8 && s.tx_interval_us() == 50_000u64 && s.detection_us() == 1_200_000u64
+}
+
+test "bfd: the neighbor's intervals rule transmission and detection" {
+    let s: BfdSession = bt_quiet(bt_timers(50u32, 50u32, 3u8))
+    let p: BfdPacket = bt_from(s, .Up)
+    p.min_rx_us = 400_000u32
+    p.min_tx_us = 300_000u32
+    p.multiplier = 4u8
+    let _ = bt_recv(mut s, p, T0 + 5u64 * MS)
+    assert s.tx_interval_us() == 400_000u64 && s.detection_us() == 1_200_000u64
+    assert bt_sent(bt_tick(mut s, T0 + 280u64 * MS)).is_empty()
+    // Its smaller interval applies at once: the packet is overdue.
+    let _ = bt_recv(mut s, bt_from(s, .Up), T0 + 281u64 * MS)
+    assert bt_sent(bt_tick(mut s, T0 + 281u64 * MS)).len() == 1u64
+    // 0 means that it wants no periodic packets.
+    p.min_rx_us = 0u32
+    let _ = bt_recv(mut s, p, T0 + 300u64 * MS)
+    assert s.next_tx_us() is .None && bt_sent(bt_tick(mut s, T0 + 1_000u64 * MS)).is_empty()
+    p.poll = true
+    assert bt_sent(bt_recv(mut s, p, T0 + 1_001u64 * MS))[0u64].is_final
+}
+
+test "bfd: a neighbor in Demand mode gets no periodic packets, but its polls are answered" {
+    let s: BfdSession = bt_quiet(bt_timers(50u32, 50u32, 3u8))
+    let p: BfdPacket = bt_from(s, .Up)
+    p.demand = true
+    let _ = bt_recv(mut s, p, T0 + 5u64 * MS)
+    assert bt_sent(bt_tick(mut s, T0 + 140u64 * MS)).is_empty()
+    p.poll = true
+    let out: Vec<BfdPacket> = bt_sent(bt_recv(mut s, p, T0 + 141u64 * MS))
+    assert out.len() == 1u64 && out[0u64].is_final && !out[0u64].demand
+    // We are not in Demand mode, so silence is still a failure.
+    assert bt_failed(bt_tick(mut s, T0 + 300u64 * MS))
+    // A session that is not Up sends always.
+    assert s.next_tx_us() is .Some(_)
+}
+
+test "bfd: AdminDown on both sides" {
+    let s: BfdSession = bt_quiet(bt_timers(50u32, 50u32, 3u8))
+    let out: Vec<BfdAction> = []
+    s.disable(T0 + 5u64 * MS, mut out)
+    let sent: Vec<BfdPacket> = bt_sent(out)
+    assert !bt_failed(out) && sent.len() == 1u64 && sent[0u64].state is .AdminDown && sent[0u64].diag == BFD_DIAG_ADMIN_DOWN
+    // Packets are ignored in this state, also a Poll.
+    let p: BfdPacket = bt_from(s, .Down)
+    p.poll = true
+    assert bt_recv(mut s, p, T0 + 6u64 * MS).is_empty() && s.state is .AdminDown
+    out.clear()
+    s.enable(T0 + 7u64 * MS, mut out)
+    assert s.state is .Down && bt_sent(out).len() == 1u64
+}
+
+fn bt_spec(peer: str, local: str) -> BfdSpec fails { std.Malformed } {
+    BfdSpec { key: parse_ipv4(peer)?, peer: .V4(parse_ipv4(peer)?), local: .Some(.V4(parse_ipv4(local)?)), timers: bt_timers(50u32, 50u32, 3u8) }
+}
+
+fn bt_dgram(spec: BfdSpec, p: BfdPacket) -> BfdDatagram {
+    BfdDatagram { src: spec.peer, dst: spec.local, ttl: 255u8, multihop: spec.multihop, data: p.encode() }
+}
+
+fn bt_count(t: BfdTable, why: BfdDiscard) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..BFD_DISCARDS.len() {
+        if BFD_DISCARDS[i] == why { n = t.discards[i] }
+    }
+    n
+}
+
+test "bfd: packets find their session" {
+    let t: BfdTable = BfdTable {}
+    let (one, two): (BfdSpec, BfdSpec) = (bt_spec("192.0.2.1", "192.0.2.9")?, bt_spec("192.0.2.2", "192.0.2.9")?)
+    let _ = t.add(one, .V4(0xC0000209u32), 0u32, 101u32, 1u64)
+    let _ = t.add(two, .V4(0xC0000209u32), 0u32, 102u32, 2u64)
+    assert !t.discr_free(0u32) && !t.discr_free(101u32) && t.discr_free(103u32)
+    let out: Vec<(u64, BfdAction)> = []
+    let p: BfdPacket = BfdPacket { state: .Down, multiplier: 3u8, my_discr: 7u32, min_tx_us: 1_000u32, min_rx_us: 1_000u32 }
+    // By address.
+    t.receive(bt_dgram(two, p), T0, mut out)
+    assert t.entries[0u64].session.state is .Down && t.entries[1u64].session.state is .Init
+    // By discriminator, whatever the source address is.
+    p.your_discr = 101u32
+    t.receive(bt_dgram(two, p), T0, mut out)
+    assert t.entries[0u64].session.state is .Init
+    // An unknown discriminator does not fall back to the address.
+    p.your_discr = 999u32
+    t.receive(bt_dgram(two, p), T0, mut out)
+    assert bt_count(t, .NoSession) == 1u64
+    p.your_discr = 0u32
+    t.receive(bt_dgram(bt_spec("192.0.2.3", "192.0.2.9")?, p), T0, mut out)
+    t.receive(bt_dgram(bt_spec("192.0.2.1", "192.0.2.8")?, p), T0, mut out)
+    assert bt_count(t, .NoSession) == 3u64
+}
+
+test "bfd: TTL, port, and authentication checks" {
+    let t: BfdTable = BfdTable {}
+    let spec: BfdSpec = bt_spec("192.0.2.1", "192.0.2.9")?
+    let _ = t.add(spec, .V4(0xC0000209u32), 0u32, 101u32, 1u64)
+    let out: Vec<(u64, BfdAction)> = []
+    let p: BfdPacket = BfdPacket { state: .Down, multiplier: 3u8, my_discr: 7u32, your_discr: 101u32, min_tx_us: 1_000u32, min_rx_us: 1_000u32 }
+    let d: BfdDatagram = bt_dgram(spec, p)
+    d.ttl = 254u8
+    t.receive(d, T0, mut out)
+    assert bt_count(t, .Ttl) == 1u64
+    // The multihop port must not be a way around it.
+    d.ttl = 255u8
+    d.multihop = true
+    t.receive(d, T0, mut out)
+    assert bt_count(t, .NoSession) == 1u64
+    p.auth = true
+    let bytes: Vec<u8> = p.encode()
+    bytes[1u64] = bytes[1u64] | 0x04u8
+    bytes[3u64] = 26u8
+    bytes.push(1u8)
+    bytes.push(2u8)
+    d.multihop = false
+    d.data = bytes
+    t.receive(d, T0, mut out)
+    assert bt_count(t, .Authentication) == 1u64
+    assert out.is_empty() && t.entries[0u64].session.state is .Down && t.entries[0u64].session.packets_received == 0u64
+    d.data = [1u8, 2u8, 3u8]
+    t.receive(d, T0, mut out)
+    d.data = []
+    t.receive(d, T0, mut out)
+    assert bt_count(t, .Version) == 1u64 && bt_count(t, .Length) == 1u64
+}
+
+test "bfd: link-local neighbors with the same address on two interfaces" {
+    let t: BfdTable = BfdTable {}
+    let ll: RemotePeerAddr = .V6(parse_ipv6("fe80::1")?)
+    let us: RemotePeerAddr = .V6(parse_ipv6("fe80::2")?)
+    let a: BfdSpec = BfdSpec { key: 1u32, peer: ll, local: .Some(us), interface: "eth0", timers: bt_timers(50u32, 50u32, 3u8) }
+    let b: BfdSpec = BfdSpec { key: 2u32, peer: ll, local: .Some(us), interface: "eth1", timers: bt_timers(50u32, 50u32, 3u8) }
+    let _ = t.add(a, us, 3u32, 101u32, 1u64)
+    let _ = t.add(b, us, 4u32, 102u32, 2u64)
+    let d: BfdDatagram = bt_dgram(b, BfdPacket { state: .Down, multiplier: 3u8, my_discr: 7u32, min_tx_us: 1_000u32, min_rx_us: 1_000u32 })
+    d.ifindex = 4u32
+    t.receive(d, T0, mut [])
+    assert t.entries[0u64].session.state is .Down && t.entries[1u64].session.state is .Init
+}
+
+test "bfd: sessions follow the settings" {
+    let t: BfdTable = BfdTable {}
+    let out: Vec<(u64, BfdAction)> = []
+    let spec: BfdSpec = bt_spec("192.0.2.1", "192.0.2.9")?
+    assert t.reconcile([spec.clone()], T0, mut out) == [spec.clone()]
+    let id: u64 = t.add(spec, .V4(0xC0000209u32), 0u32, 101u32, 1u64)
+    assert t.reconcile([spec.clone()], T0, mut out).is_empty() && out.is_empty()
+    let _ = bt_recv(mut t.entries[0u64].session, bt_from(t.entries[0u64].session, .Down), T0)
+    let _ = bt_recv(mut t.entries[0u64].session, bt_from(t.entries[0u64].session, .Init), T0)
+    // New timers do not end the session.
+    spec.timers.min_rx_us = 80_000u32
+    assert t.reconcile([spec.clone()], T0 + MS, mut out).is_empty() && t.entries[0u64].session.state is .Up
+    // Removed: AdminDown for a detection time, then gone.
+    assert t.reconcile([], T0 + 2u64 * MS, mut out).is_empty()
+    assert t.entries[0u64].session.state is .AdminDown && out.len() == 2u64 && t.views(0u64).is_empty()
+    assert t.tick(T0 + 1_000u64 * MS, mut out).is_empty()
+    assert t.tick(T0 + 3_002u64 * MS, mut out) == [id] && t.entries.is_empty()
+    // The address of the BGP session is the one that the kernel chose before: nothing changes.
+    spec.local = .None
+    let _ = t.add(spec, .V4(0xC0000209u32), 0u32, 101u32, 1u64)
+    t.entries[0u64].session.remote_discr = 7u32
+    assert t.reconcile([bt_spec("192.0.2.1", "192.0.2.9")?], T0, mut out).is_empty() && t.entries[0u64].leaves_us == 0u64
+    // Another source address needs a new session, and the old one goes at once.
+    let moved: BfdSpec = bt_spec("192.0.2.1", "192.0.2.8")?
+    assert t.reconcile([moved.clone()], T0, mut out) == [moved.clone()]
+    assert t.tick(T0, mut out).len() == 1u64
+}
+
+/// A daemon with an established neighbor 192.0.2.1 that uses BFD.
+fn bt_daemon(gr: bool) -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "10.0.0.1")?
+    let ip: u32 = parse_ipv4("192.0.2.1")?
+    let _ = d.add_peer_with_retry(PeerConfig { peer_ip: ip, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: false, description: "", bfd: true, gr_enabled: gr }, 5_000u64)
+    d
+}
+
+fn bt_establish(mut d: DaemonState, ip: u32, at: u64) {
+    let _ = d.on_peer_connected(ip, at)
+    let open: OpenMessage = OpenMessage.new(65002u32, 90u16, ip)
+    open.capabilities.push(.GracefulRestart { restart_flags: 0u8, restart_time: 120u16, afis: [GrAfiState { afi: 1u16, safi: 1u8, flags: 0x80u8 }] })
+    let _ = d.on_peer_message(ip, .Open(open), at)
+    let _ = d.on_peer_message(ip, .Keepalive, at)
+    d.peers[0u64].local_addr = .Some(.V4(0xC0000209u32))
+}
+
+test "bfd: a failure ends BGP with Cease/10 and removes the routes, also with graceful restart" {
+    for gr in [false, true] {
+        let d: DaemonState = bt_daemon(gr)?
+        let ip: u32 = parse_ipv4("192.0.2.1")?
+        bt_establish(mut d, ip, 1_000u64)
+        assert d.peers[0u64].fsm.state is .Established
+        let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip)], nlri: [parse_prefix("203.0.113.0/24")?] }), 1_010u64)
+        assert d.rib.prefix_count() == 1u64
+        d.peers[0u64].outbox.clear()
+        // The path failed before this BGP session started.
+        d.on_bfd_event(BfdEvent { key: ip, up: false, diag: 1u8, heard_ms: 900u64 }, 1_100u64)
+        d.on_bfd_event(BfdEvent { key: ip, up: true }, 1_100u64)
+        assert d.peers[0u64].fsm.state is .Established
+        d.on_bfd_event(BfdEvent { key: ip, up: false, diag: 1u8, heard_ms: 2_000u64 }, 2_150u64)
+        assert d.peers[0u64].fsm.state is .Idle && !d.peers[0u64].connected && d.peers[0u64].fsm.last_error == "bfd down"
+        assert d.peers[0u64].outbox.len() == 1u64
+        assert d.peers[0u64].outbox[0u64] is .Notification(n) && n.code == ERR_CEASE && n.subcode == 10u8
+        assert d.rib.prefix_count() == 0u64
+        // It connects again after the normal time, whatever BFD says.
+        assert d.take_dial_candidate(7_149u64) is .None && d.take_dial_candidate(7_150u64) is .Some(_)
+    }
+}
+
+test "bfd: a failure does not touch a session that is not established or a running graceful restart" {
+    let d: DaemonState = bt_daemon(true)?
+    let ip: u32 = parse_ipv4("192.0.2.1")?
+    d.on_bfd_event(BfdEvent { key: ip, up: false, diag: 1u8, heard_ms: 50u64 }, 100u64)
+    assert d.peers[0u64].outbox.is_empty() && d.peers[0u64].next_connect_ms == 0u64
+    bt_establish(mut d, ip, 1_000u64)
+    let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip)], nlri: [parse_prefix("203.0.113.0/24")?] }), 1_010u64)
+    d.on_peer_disconnected(ip, 2_000u64)
+    if d.peers[0u64].gr_active {
+        d.on_bfd_event(BfdEvent { key: ip, up: false, diag: 1u8, heard_ms: 1_999u64 }, 2_200u64)
+        assert d.peers[0u64].gr_active && d.rib.prefix_count() == 1u64
+    } else {
+        assert false
+    }
+}
+
+test "bfd: which neighbors get a session" {
+    let d: DaemonState = bt_daemon(false)?
+    let ip: u32 = parse_ipv4("192.0.2.1")?
+    assert d.peers[0u64].bfd_status() is .Some(s) && s.state == "waiting"
+    // It does not wait for BGP; the kernel picks the source address until BGP has one.
+    let first: Vec<BfdSpec> = d.bfd_wanted(0u64)
+    assert first.len() == 1u64 && first[0u64].local is .None
+    bt_establish(mut d, ip, 1_000u64)
+    let w: Vec<BfdSpec> = d.bfd_wanted(0u64)
+    assert w.len() == 1u64 && w[0u64].local == .Some(.V4(0xC0000209u32)) && w[0u64].min_ttl == 255u8 && w[0u64].timers == bt_timers(1_000u32, 1_000u32, 3u8)
+    // It stays when the BGP session ends.
+    d.on_peer_disconnected(ip, 2_000u64)
+    assert d.bfd_wanted(0u64) == w
+    d.peers[0u64].config.admin_down = true
+    assert d.bfd_wanted(0u64).is_empty()
+    d.peers[0u64].config.admin_down = false
+    d.peers[0u64].config.bfd = false
+    assert d.bfd_wanted(0u64).is_empty() && d.peers[0u64].bfd_status() is .None
+    d.peers[0u64].config.bfd = true
+    assert d.bfd_wanted(0u64) == first
+}
+
+test "bfd: a planned restart sends no BFD packet before the neighbor knows of it" {
+    let d: DaemonState = bt_daemon(true)?
+    d.begin_restart()
+    assert d.gr_deferred != 0u16 && d.bfd_wanted(2_999u64).is_empty()
+    // A neighbor that does not come up without BFD must not wait forever.
+    assert d.bfd_wanted(3_000u64).len() == 1u64
+    bt_establish(mut d, parse_ipv4("192.0.2.1")?, 1_000u64)
+    assert d.bfd_wanted(1_000u64).len() == 1u64
+    let plain: DaemonState = bt_daemon(false)?
+    plain.begin_restart()
+    assert plain.bfd_wanted(0u64).len() == 1u64
+}
+
+test "bfd: lowest TTL of multihop sessions" {
+    let c: PeerConfig = PeerConfig { peer_ip: 1u32, peer_port: 179u16, remote_as: 65002u32, hold_time: 90u16, passive: false, description: "", bfd: true, multihop_ttl: 5u8 }
+    assert c.bfd_min_ttl(false) == 255u8
+    c.bfd_multihop = true
+    assert c.bfd_min_ttl(false) == 251u8 && c.bfd_min_ttl(true) == 1u8
+    c.multihop_ttl = 0u8
+    assert c.bfd_min_ttl(false) == 255u8
+    c.multihop_ttl = 255u8
+    assert c.bfd_min_ttl(false) == 1u8
+    c.multihop_ttl = 0u8
+    c.ttl_security = 250u8
+    assert c.bfd_min_ttl(false) == 250u8
+}
+
+fn bt_api_cfg(b: api.BfdPeerConfig) -> Result<PeerConfig, grpc.Status> {
+    let conf: api.PeerConf = api.PeerConf { neighbor_address: "192.0.2.1", peer_asn: 65002u32 }
+    let r: Result<GrpcPeerSpec, grpc.Status> = try grpc_peer_from_api(.Some(api.Peer { conf: .Some(conf), bfd: .Some(b.clone()) }), 65001u32, 1u32, .None)
+    match r {
+        .Ok(s) => .Ok(s.cfg.clone()),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+test "bfd: gRPC settings and state" {
+    assert bt_api_cfg(api.BfdPeerConfig {}) is .Ok(off) && !off.bfd
+    assert bt_api_cfg(api.BfdPeerConfig { enabled: true }) is .Ok(def) && def.bfd && def.bfd_min_tx_ms == 1_000u32 && def.bfd_min_rx_ms == 1_000u32 && def.bfd_multiplier == 3u8
+    let full: api.BfdPeerConfig = api.BfdPeerConfig { enabled: true, port: 4784u32, desired_minimum_tx_interval: 50_000u32, required_minimum_receive: 60_000u32, detection_multiplier: 5u32, multihop: true }
+    assert bt_api_cfg(full.clone()) is .Ok(c) && grpc_bfd_to_api(c) == full
+    assert bt_api_cfg(api.BfdPeerConfig { enabled: true, port: 4784u32 }) is .Err(_)
+    assert bt_api_cfg(api.BfdPeerConfig { enabled: true, desired_minimum_tx_interval: 1_500u32 }) is .Err(_)
+    assert bt_api_cfg(api.BfdPeerConfig { enabled: true, required_minimum_receive: 999u32 }) is .Err(_)
+    assert bt_api_cfg(api.BfdPeerConfig { enabled: true, detection_multiplier: 256u32 }) is .Err(_)
+
+    let d: DaemonState = bt_daemon(false)?
+    let t: BfdTable = BfdTable {}
+    let _ = t.add(bt_spec("192.0.2.1", "192.0.2.9")?, .V4(0xC0000209u32), 0u32, 11u32, 1u64)
+    t.entries[0u64].session = bt_up(bt_timers(50u32, 50u32, 3u8))
+    let _ = bt_tick(mut t.entries[0u64].session, T0 + 400u64 * MS)
+    d.bfd_update_views(t.views(1_000_000u64), [], t.discards)
+    let .Some(b) = grpc_bfd_state_to_api(grpc_peer_row(d, 0u64).bfd) else {
+        assert false
+        return
+    }
+    assert grpc_peer_to_api(grpc_peer_row(d, 0u64), 0u64, 0i64).state is .Some(state) && state.bfd_state == .Some(b.clone())
+    assert b.session_state is .Down && b.failure_transitions == 1u64 && b.local_discriminator == 11u32 && b.local_diagnostic_code is .DetectionTimeout
+    assert b.last_failure_time == (T0 + 400u64 * MS + 1_000_000u64) * 1_000u64
+    let text: str = render_prometheus_metrics(d)
+    assert text.contains("bloodybgp_bfd_session_up{peer=\"192.0.2.1\"} 0") && text.contains("bloodybgp_bfd_failures_total{peer=\"192.0.2.1\"} 1")
+    assert peer_to_summary(d.peers[0u64]).bfd_session is .Some(j) && j.state == "down" && j.last_failure_diagnostic == "control detection time expired"
+}
+
+test "bfd: live, sockets report the TTL, the addresses, and the payload" {
+    provide { std.sys.Host, std.os.Libc, SockOptBytes, BfdSys } {
+        for v6 in [false, true] {
+            let opened: Result<BfdListener, str> = open_bfd_listener(v6, true)
+            let l: BfdListener = match move opened {
+                .Ok(l) => l,
+                .Err(why) => {
+                    assert why == ""
+                    assert false
+                    return
+                },
+            }
+            let me: RemotePeerAddr = if v6 { .V6(Ipv6Addr { hi: 0u64, lo: 1u64 }) } else { .V4(0x7F000001u32) }
+            let spec: BfdSpec = BfdSpec { key: 1u32, peer: me, multihop: true, timers: bt_timers(50u32, 50u32, 3u8) }
+            let sender: Result<BfdSocket, str> = open_bfd_sender(spec)
+            let fd: std.os.Fd = match move sender {
+                .Ok(BfdSocket { fd, .. }) => fd,
+                .Err(_) => {
+                    close_bfd_listener(move l)
+                    assert false
+                    return
+                },
+            }
+            let port: u16 = std.sys.Net.local_port(fd) catch { _ => 0u16 }
+            let got: Vec<BfdDatagram> = []
+            let buf: Vec<u8> = []
+            for ttl in [255u8, 254u8] {
+                let _ = try set_send_ttl(fd, v6, ttl)
+                let _ = try std.sys.Net.send_to(fd, bfd_socket_addr(me, 4784u16), [1u8, 2u8, ttl])
+                for _ in 0u64..1_000u64 {
+                    let r: Result<Option<BfdDatagram>, std.os.Errno> = try recv_bfd(l.fd, v6, true, mut buf)
+                    if r is .Ok(.Some(d)) {
+                        got.push(d)
+                        break
+                    }
+                }
+            }
+            std.sys.Net.close_quiet(move fd)
+            close_bfd_listener(move l)
+            assert port >= 49_152u16 && got.len() == 2u64
+            assert got[0u64].ttl == 255u8 && got[1u64].ttl == 254u8
+            assert got[0u64].src == me && got[0u64].dst == .Some(me) && got[0u64].ifindex != 0u32 && got[0u64].data == [1u8, 2u8, 255u8]
+        }
+    }
+}

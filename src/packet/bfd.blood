@@ -1,0 +1,164 @@
+/// BFD Control packets (RFC 5880 §4.1), without an Authentication Section.
+namespace bloodybgp
+
+/// Length of a packet without authentication, and the shortest one with it.
+pub const BFD_PACKET_LEN: u64 = 24u64
+const BFD_AUTH_MIN_LEN: u64 = 26u64
+
+/// Diagnostic codes that BloodyBGP sends (RFC 5880 §4.1).
+pub const BFD_DIAG_NONE: u8 = 0u8
+pub const BFD_DIAG_EXPIRED: u8 = 1u8
+pub const BFD_DIAG_NEIGHBOR_DOWN: u8 = 3u8
+pub const BFD_DIAG_ADMIN_DOWN: u8 = 7u8
+
+/// Session state, as in the State field.
+@derive(Copy, Eq, Show)
+pub enum BfdState {
+    AdminDown,
+    Down,
+    Init,
+    Up,
+}
+
+pub fn BfdState.to_name(s: BfdState) -> str {
+    match s {
+        .AdminDown => "admin-down",
+        .Down => "down",
+        .Init => "init",
+        .Up => "up",
+    }
+}
+
+/// Names of RFC 5880 §4.1; the codes 9 to 31 are reserved.
+pub fn bfd_diag_name(code: u8) -> str {
+    match code {
+        0u8 => "none",
+        1u8 => "control detection time expired",
+        2u8 => "echo function failed",
+        3u8 => "neighbor signaled session down",
+        4u8 => "forwarding plane reset",
+        5u8 => "path down",
+        6u8 => "concatenated path down",
+        7u8 => "administratively down",
+        8u8 => "reverse concatenated path down",
+        _ => "code $code",
+    }
+}
+
+/// The mandatory section. Intervals are in microseconds.
+@derive(Copy, Eq, Show)
+pub struct BfdPacket {
+    pub diag: u8 = BFD_DIAG_NONE,
+    pub state: BfdState,
+    pub poll: bool = false,
+    pub is_final: bool = false,
+    /// BFD of the sender does not share fate with its control plane.
+    pub independent: bool = false,
+    /// An Authentication Section follows. Never sent.
+    pub auth: bool = false,
+    pub demand: bool = false,
+    pub multiplier: u8,
+    pub my_discr: u32,
+    pub your_discr: u32 = 0u32,
+    pub min_tx_us: u32,
+    pub min_rx_us: u32,
+    pub min_echo_rx_us: u32 = 0u32,
+}
+
+/// Why a received packet is discarded, in the order of the checks in RFC 5880 §6.8.6. The last one is
+/// the check of RFC 5881 §5.
+@derive(Copy, Eq, Show)
+pub enum BfdDiscard {
+    Version,
+    Length,
+    Multiplier,
+    Multipoint,
+    MyDiscriminator,
+    NoSession,
+    State,
+    Authentication,
+    Ttl,
+}
+
+/// All reasons, with the names used in metrics.
+pub const BFD_DISCARDS: [BfdDiscard; 9] = [.Version, .Length, .Multiplier, .Multipoint, .MyDiscriminator, .NoSession, .State, .Authentication, .Ttl]
+
+pub fn BfdDiscard.to_name(d: BfdDiscard) -> str {
+    match d {
+        .Version => "version",
+        .Length => "length",
+        .Multiplier => "multiplier",
+        .Multipoint => "multipoint",
+        .MyDiscriminator => "my-discriminator",
+        .NoSession => "no-session",
+        .State => "state",
+        .Authentication => "authentication",
+        .Ttl => "ttl",
+    }
+}
+
+fn bfd_flag(on: bool, bit: u8) -> u8 {
+    if on { bit } else { 0u8 }
+}
+
+/// Wire form. The Authentication Present and Multipoint bits are always clear.
+pub fn BfdPacket.encode(p: BfdPacket) -> Vec<u8> {
+    let state: u8 = match p.state {
+        .AdminDown => 0u8,
+        .Down => 1u8,
+        .Init => 2u8,
+        .Up => 3u8,
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(BFD_PACKET_LEN)
+    out.push(0x20u8 | (p.diag & 0x1Fu8))
+    out.push((state << 6u8) | bfd_flag(p.poll, 0x20u8) | bfd_flag(p.is_final, 0x10u8) | bfd_flag(p.independent, 0x08u8) | bfd_flag(p.demand, 0x02u8))
+    out.push(p.multiplier)
+    out.push(BFD_PACKET_LEN.to_u8())
+    for word in [p.my_discr, p.your_discr, p.min_tx_us, p.min_rx_us, p.min_echo_rx_us] {
+        for shift in [24u32, 16u32, 8u32, 0u32] { out.push(((word >> shift) & 0xFFu32).to_u8()) }
+    }
+    out
+}
+
+/// Decode the payload of a UDP packet and make the checks of RFC 5880 §6.8.6 that need no session, in
+/// their order. The Authentication Present bit is left to the caller, who has the session by then.
+pub fn decode_bfd(data: [u8]) -> Result<BfdPacket, BfdDiscard> {
+    if data.len() == 0u64 { return .Err(.Length) }
+    if data[0u64] >> 5u8 != 1u8 { return .Err(.Version) }
+    if data.len() < BFD_PACKET_LEN { return .Err(.Length) }
+    let flags: u8 = data[1u64]
+    let auth: bool = (flags & 0x04u8) != 0u8
+    let length: u64 = data[3u64].to_u64()
+    if length < (if auth { BFD_AUTH_MIN_LEN } else { BFD_PACKET_LEN }) || length > data.len() { return .Err(.Length) }
+    if data[2u64] == 0u8 { return .Err(.Multiplier) }
+    if (flags & 0x01u8) != 0u8 { return .Err(.Multipoint) }
+    let words: [u32; 5] = [0u32; 5]
+    for i in 0u64..5u64 {
+        for j in 0u64..4u64 { words[i] = (words[i] << 8u32) | data[4u64 + i * 4u64 + j].to_u32() }
+    }
+    if words[0u64] == 0u32 { return .Err(.MyDiscriminator) }
+    let state: BfdState = match flags >> 6u8 {
+        0u8 => .AdminDown,
+        1u8 => .Down,
+        2u8 => .Init,
+        _ => .Up,
+    }
+    // Whether a session exists for a nonzero Your Discriminator is checked first in the RFC, but the
+    // two checks cannot apply to the same packet.
+    if words[1u64] == 0u32 && !(state is .Down) && !(state is .AdminDown) { return .Err(.State) }
+    .Ok(BfdPacket {
+        diag: data[0u64] & 0x1Fu8,
+        state,
+        poll: (flags & 0x20u8) != 0u8,
+        is_final: (flags & 0x10u8) != 0u8,
+        independent: (flags & 0x08u8) != 0u8,
+        auth,
+        demand: (flags & 0x02u8) != 0u8,
+        multiplier: data[2u64],
+        my_discr: words[0u64],
+        your_discr: words[1u64],
+        min_tx_us: words[2u64],
+        min_rx_us: words[3u64],
+        min_echo_rx_us: words[4u64],
+    })
+}

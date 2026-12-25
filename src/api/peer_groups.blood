@@ -1,0 +1,120 @@
+/// HTTP API for peer groups (`/peer-groups`) and dynamic neighbors (`/dynamic-neighbors`).
+namespace bloodybgp
+
+/// Answer to `PATCH /peer-groups/{name}`.
+@derive(std.Json, Eq, Show)
+pub struct UpdatePeerGroupReply {
+    pub peer_group: PeerGroup,
+    /// Members whose session was reset, because the change only takes effect in a new one.
+    pub sessions_reset: u64,
+    /// The import policy changed, but a member cannot resend its routes. Reset its session to apply it.
+    pub needs_soft_reset_in: bool,
+}
+
+/// JSON body of `DELETE /dynamic-neighbors`.
+@derive(std.Json, Eq, Show)
+pub struct DeleteDynamicNeighbor {
+    pub prefix: str,
+    /// Delete the entry only if it belongs to this group.
+    pub peer_group: str = "",
+}
+
+/// The answer for an error of neighbors and peer groups: code and message.
+fn settings_error_response(code: str, why: str) -> http.Response {
+    let status: u16 = if code == "not_found" {
+        404u16
+    } else if code.ends_with("_exists") || code.ends_with("_in_use") || code == "dynamic_neighbor" {
+        409u16
+    } else {
+        400u16
+    }
+    http.Response.error_json(status, code, why)
+}
+
+fn peer_group_post(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: http.Request) -> http.Response {
+    let g: PeerGroup = try {
+        req.json<PeerGroup>()?
+    } catch {
+        http.Answered { answer } => return answer,
+    }
+    if g.auth_password_set && (g.settings.auth_password ?? "").is_empty() {
+        return http.Response.error_json(400u16, "invalid_auth_password", "auth_password_set is true but auth_password is missing")
+    }
+    g.auth_password_set = false
+    match std.sync.Shared.with_mutex(store, { mut d => d.add_peer_group(g) }) {
+        .None => http.Response.json(201u16, g.public()),
+        .Some((code, why)) => settings_error_response(code, why),
+    }
+}
+
+fn peer_group_patch(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: http.Request, name: str, now_ms: u64) -> http.Response {
+    let change: UpdatePeerRequest = try {
+        req.json<UpdatePeerRequest>()?
+    } catch {
+        http.Answered { answer } => return answer,
+    }
+    if change == (UpdatePeerRequest {}) {
+        return http.Response.error_json(400u16, "nothing_to_change", "the request names no setting to change")
+    }
+    let done: Result<UpdatePeerGroupReply, (str, str)> = std.sync.Shared.with_mutex(store, { mut d =>
+        let .Some(old) = find_group(d.peer_groups, name) else { return .Err(group_not_found(name)) }
+        let settings: UpdatePeerRequest = merge_settings(change, old)
+        match d.set_peer_group(name, settings, false, now_ms) {
+            .Ok(c) => .Ok(UpdatePeerGroupReply {
+                peer_group: PeerGroup { name: name.clone(), settings }.public(),
+                sessions_reset: c.sessions_reset,
+                needs_soft_reset_in: c.needs_soft_reset_in,
+            }),
+            .Err(why) => .Err(why.clone()),
+        }
+    })
+    match done {
+        .Ok(r) => http.Response.json(200u16, r),
+        .Err((code, why)) => settings_error_response(code, why),
+    }
+}
+
+/// `GET`, `POST /peer-groups`, `PATCH`, `DELETE /peer-groups/{name}`, and `GET`, `POST`,
+/// `DELETE /dynamic-neighbors`.
+fn handle_peer_group_request(store: std.sync.Shared<std.sync.Mutex<DaemonState>>, req: http.Request, now_ms: u64) -> http.Response {
+    let route: u32 = req.route_id()
+    let name: str = url_decode_param(req.param(0u64) ?? "")
+    if (route == 42u32 || route == 43u32 || route == 46u32 || route == 47u32) && req.body_bytes().is_empty() {
+        return http.Response.error_json(400u16, "empty_body", "request body is required")
+    }
+    match route {
+        41u32 => {
+            let groups: Vec<PeerGroup> = std.sync.Shared.with_mutex(store, { d => d.peer_groups.map({ g => g.public() }) })
+            http.Response.json(200u16, groups)
+        },
+        42u32 => peer_group_post(store, req),
+        43u32 => peer_group_patch(store, req, name, now_ms),
+        44u32 => match std.sync.Shared.with_mutex(store, { mut d => d.delete_peer_group(name) }) {
+            .None => http.Response.no_content(),
+            .Some((code, why)) => settings_error_response(code, why),
+        },
+        45u32 => http.Response.json(200u16, std.sync.Shared.with_mutex(store, { d => d.dynamic_neighbors() })),
+        46u32 => {
+            let n: DynamicNeighbor = try {
+                req.json<DynamicNeighbor>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            match std.sync.Shared.with_mutex(store, { mut d => d.add_dynamic_prefix(n) }) {
+                .None => http.Response.json(201u16, n),
+                .Some((code, why)) => settings_error_response(code, why),
+            }
+        },
+        _ => {
+            let n: DeleteDynamicNeighbor = try {
+                req.json<DeleteDynamicNeighbor>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            match std.sync.Shared.with_mutex(store, { mut d => d.delete_dynamic_prefix(n.prefix, n.peer_group) }) {
+                .None => http.Response.no_content(),
+                .Some((code, why)) => settings_error_response(code, why),
+            }
+        },
+    }
+}

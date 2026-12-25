@@ -27,7 +27,7 @@ BloodyBGP does not support server reflection. Thus, `grpcurl` must have the `.pr
 
 ## Supported calls
 
-The API has 59 calls. BloodyBGP supports 13 calls fully and 29 calls with limits. The other 17 calls give `UNIMPLEMENTED`.
+The API has 59 calls. BloodyBGP supports 18 calls fully and 31 calls with limits. The other 10 calls give `UNIMPLEMENTED`.
 
 If a request has a field that BloodyBGP cannot use, BloodyBGP refuses the request. The error gives the name of the field. There are two exceptions: `afi_safis[].config.enabled` and the `family` of `ListRpki` have no effect.
 
@@ -47,8 +47,9 @@ If a request has a field that BloodyBGP cannot use, BloodyBGP refuses the reques
 | `EnablePeer` | full | |
 | `DisablePeer` | limits | The peer stays disabled until `EnablePeer`. No `communication` |
 | `WatchEvent` | limits | Refer to [Events](#events) |
-| `AddPeerGroup`, `DeletePeerGroup`, `ListPeerGroup`, `UpdatePeerGroup` | none | |
-| `AddDynamicNeighbor`, `ListDynamicNeighbor`, `DeleteDynamicNeighbor` | none | |
+| `AddPeerGroup`, `UpdatePeerGroup` | limits | Refer to [Peer groups](#peer-groups) |
+| `DeletePeerGroup`, `ListPeerGroup` | full | |
+| `AddDynamicNeighbor`, `ListDynamicNeighbor`, `DeleteDynamicNeighbor` | full | Refer to [Dynamic neighbors](peer-groups.md#dynamic-neighbors) |
 
 ### Routes
 
@@ -93,18 +94,40 @@ If a request has a field that BloodyBGP cannot use, BloodyBGP refuses the reques
 
 `AddPeer` and `UpdatePeer` accept these settings:
 
-- address, AS number, description, password, and port (default 179)
+- address or interface, AS number, peer group, description, password, and port (default 179)
 - passive mode and timers
 - address families
 - multihop and TTL security
-- route reflector client
-- Graceful Restart
+- [BFD](bfd.md)
+- route reflector client or [route server client](route-server.md)
+- Graceful Restart, with `notification_enabled` and `longlived_enabled`
 - ADD-PATH for the unicast families
 - policies
 
-BloodyBGP does not support BFD, TCP-AO, route server clients, a local AS number for each peer, or the removal of private AS numbers. You cannot set a local address, a local port, or a prefix limit through this API.
+BloodyBGP does not support TCP-AO, a local AS number for each peer, or the removal of private AS numbers. You cannot set a local address, a local port, or a prefix limit through this API.
+
+For an [unnumbered peer](unnumbered.md), set `neighbor_interface`. `peer_asn` is then optional. The requests for one peer accept the name of the interface as the address. `ListPeer` shows the address that BloodyBGP found, for example `fe80::2%eth0`.
 
 If the API cannot express a setting of a peer, `UpdatePeer` keeps that setting.
+
+For [Long-Lived Graceful Restart](graceful-restart.md#long-lived-graceful-restart), set `longlived_enabled`, and enable `long_lived_graceful_restart` for each address family that uses it. If the families have different times, BloodyBGP refuses the request. It also refuses `stale_routes_time`. Use `gr_stale_time` in the configuration file.
+
+### Peer groups
+
+A [peer group](peer-groups.md) accepts the same settings as a peer. There is one exception: you cannot set `connect_retry`.
+
+- A value of zero in `AddPeer` or `UpdatePeer` means that the peer has no value. The value of the group then applies.
+- Thus, a client cannot set zero or `false` against the value of the group. For this, use the configuration file, `bldctl`, or the HTTP API.
+- `UpdatePeerGroup` and `UpdatePeer` replace all settings that the API can express. A password and a list of families stay if the request does not have them.
+- `UpdatePeerGroup` also changes the dynamic neighbors of the group.
+- `UpdatePeer` refuses a dynamic neighbor.
+- `DeletePeerGroup` refuses a group that is in use with `FAILED_PRECONDITION`.
+
+### BFD
+
+The intervals in `bfd` are microseconds. An interval must be a multiple of 1000, because BloodyBGP uses milliseconds. The value 0 is the default (1 second, multiplier 3). `port` must be 0 or the port of the RFC: 3784, or 4784 with `multihop`. Other values get the error `UNIMPLEMENTED`.
+
+`ListPeer` shows the session in `state.bfd_state`. The times are nanoseconds after 1970-01-01.
 
 ### Passwords
 
@@ -256,6 +279,8 @@ BloodyBGP obeys the RFCs first, then GoBGP v4.12.0, then RustyBGP.
 | Peer without `afi_safis` | Only the family of the peer address | The two unicast families | BloodyBGP always uses the two families |
 | Empty `afi_safis` in `UpdatePeer` | Default family | Keeps the families | Prevents an accidental change |
 | TTL of more than 255 | Value is cut | `INVALID_ARGUMENT` | A TTL has one octet |
+| `UpdatePeerGroup` with dynamic neighbors | They keep the old settings | They get the new settings | One group has one set of settings |
+| Peer without an AS number, also not in its group | Accepts all AS numbers | Refused. Only [dynamic neighbors](peer-groups.md#accept-all-as-numbers) can have all AS numbers | BloodyBGP must know if it connects to an internal or an external peer |
 | `StartBgp`, `StopBgp` | Start and stop BGP | Not available | BGP operates with the daemon |
 | Soft reset for import | Uses stored routes | Sends Route Refresh (RFC 2918) | BloodyBGP does not keep rejected routes |
 | `enable_filtered` | Shows rejected routes | Refused | Same cause |

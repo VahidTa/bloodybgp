@@ -60,6 +60,8 @@ fn url_encode_query(s: str) -> str {
             out.push_str("%2F")
         } else if b == ':' {
             out.push_str("%3A")
+        } else if b == '%' {
+            out.push_str("%25")
         } else {
             out.push_byte(b)
         }
@@ -90,7 +92,9 @@ fn print_routes_table(routes: Vec<RouteView>) needs { std.sys.Stdio } {
         out_line("Network not in table")
         return
     }
-    out_line("RPKI Network             Next Hop            AS_PATH           Age/Flags  LocPrf MED   Origin     Communities")
+    let hop_width: u64 = 20u64
+    for r in routes { hop_width = std.num.max(hop_width, r.next_hop.len() + 1u64) }
+    out_line("RPKI Network             ${pad_right("Next Hop", hop_width)}AS_PATH           Age/Flags  LocPrf MED   Origin     Communities")
     for r in routes {
         let rpki_ch: str = if r.rpki_state == "valid" {
             "V"
@@ -124,7 +128,7 @@ fn print_routes_table(routes: Vec<RouteView>) needs { std.sys.Stdio } {
             }
             comms_s.push(lc.clone())
         }
-        let line: str = "$mark${pad_right(r.prefix, 20u64)}${pad_right(r.next_hop, 20u64)}${pad_right(r.as_path, 18u64)}${pad_right(flag_s, 11u64)}${pad_right("${r.local_pref}", 7u64)}${pad_right(med_s, 6u64)}${pad_right(r.origin, 11u64)}$comms_s"
+        let line: str = "$mark${pad_right(r.prefix, 20u64)}${pad_right(r.next_hop, hop_width)}${pad_right(r.as_path, 18u64)}${pad_right(flag_s, 11u64)}${pad_right("${r.local_pref}", 7u64)}${pad_right(med_s, 6u64)}${pad_right(r.origin, 11u64)}$comms_s"
         out_line(line)
     }
 }
@@ -145,22 +149,36 @@ fn print_peers_table(peers: Vec<PeerSummary>) needs { std.sys.Stdio } {
         out_line("No neighbors configured")
         return
     }
-    out_line("Peer             AS          State        Admin  In/Out    Hold  Caps              Description")
+    // An address with an interface name does not fit in the usual column.
+    let wide: u64 = 17u64
+    for p in peers { wide = std.num.max(wide, p.peer_ip.len() + 1u64) }
+    out_line("${pad_right("Peer", wide)}AS          State        Admin  In/Out    Hold  Caps              Description")
     for p in peers {
         let admin_s: str = if p.admin_down { "down" } else { "up" }
         let io_s: str = "${p.msg_in}/${p.msg_out}"
-        let line: str = "${pad_right(p.peer_ip, 17u64)}${pad_right("${p.remote_as}", 12u64)}${pad_right(p.state, 13u64)}${pad_right(admin_s, 7u64)}${pad_right(io_s, 10u64)}${pad_right("${p.negotiated_hold_time}", 6u64)}${pad_right(peer_caps_label(p), 18u64)}${p.description}"
+        let line: str = "${pad_right(p.peer_ip, wide)}${pad_right("${p.remote_as}", 12u64)}${pad_right(p.state, 13u64)}${pad_right(admin_s, 7u64)}${pad_right(io_s, 10u64)}${pad_right("${p.negotiated_hold_time}", 6u64)}${pad_right(peer_caps_label(p), 18u64)}${p.description}"
         out_line(line)
     }
 }
 
+fn words_or_none(words: Vec<str>) -> str {
+    if words.is_empty() { "none" } else { join_words(words) }
+}
+
 fn print_peer_detail(p: PeerSummary) needs { std.sys.Stdio } {
     out_line("BGP neighbor is ${p.peer_ip}:${p.peer_port}, remote AS ${p.remote_as}")
+    if !p.interface.is_empty() { out_line("  Interface:        ${p.interface}") }
     out_line("  Remote Router ID: ${p.remote_bgp_id}")
     out_line("  State:            ${p.state} (admin_down=${p.admin_down}, iBGP=${p.is_ibgp}, rr_client=${p.rr_client})")
     out_line("  Hold time:        configured=${p.hold_time}s negotiated=${p.negotiated_hold_time}s")
     out_line("  Messages:         in=${p.msg_in} out=${p.msg_out}")
-    out_line("  Capabilities:     4byte_as=${p.four_byte_as} ipv6=${p.supports_ipv6} rr=${p.supports_route_refresh} gr=${p.gr_enabled} (active=${p.gr_active}) add_path_send=${p.add_path_send} add_path_recv=${p.add_path_recv}")
+    out_line("  Capabilities:     4byte_as=${p.four_byte_as} ipv6=${p.supports_ipv6} rr=${p.supports_route_refresh} gr=${p.gr_enabled} (active=${p.gr_active}) add_path_send=${p.add_path_send} add_path_recv=${p.add_path_recv} ext_next_hop=${p.extended_next_hop}")
+    if p.gr_notification || p.llgr_enabled {
+        out_line("  Graceful Restart: notification=${p.gr_notification_negotiated} long_lived=${words_or_none(p.llgr_negotiated)}")
+    }
+    if !p.gr_stale_families.is_empty() {
+        out_line("  Stale routes:     ${join_words(p.gr_stale_families)} (long-lived: ${words_or_none(p.llgr_stale_families)})")
+    }
     if !p.families.is_empty() {
         out_line("  Families:         configured=${join_words(p.families)} negotiated=${join_words(p.negotiated_families)}")
         out_line("  Family options:   flowspec_validate=${p.flowspec_validate} prefix_sid=${p.prefix_sid} next_hop=${if p.next_hop.is_empty() { "default" } else { p.next_hop }}")
@@ -171,11 +189,21 @@ fn print_peer_detail(p: PeerSummary) needs { std.sys.Stdio } {
     if !p.import_policies.is_empty() || !p.export_policies.is_empty() {
         out_line("  Default policy:   import_accept=${p.default_import_accept} export_accept=${p.default_export_accept}")
     }
+    if !p.peer_group.is_empty() {
+        out_line("  Peer group:       ${p.peer_group}${if p.dynamic { " (dynamic neighbor)" } else { "" }}")
+    }
     if !p.description.is_empty() {
         out_line("  Description:      ${p.description}")
     }
     if !p.last_error.is_empty() {
         out_line("  Last error:       ${p.last_error}")
+    }
+    if p.bfd_session is .Some(b) {
+        out_line("  BFD:              ${b.state} (remote=${b.remote_state}, multihop=${p.bfd_multihop}, sends every ${b.tx_interval_us / 1_000u64} ms, detects a failure in ${b.detection_time_us / 1_000u64} ms)")
+        out_line("  BFD diagnostics:  local=${b.local_diagnostic}; remote=${b.remote_diagnostic}")
+        out_line("  BFD packets:      in=${b.packets_received} out=${b.packets_sent}")
+        out_line("  BFD failures:     ${b.failures}${if b.failures == 0u64 { "" } else { " (last: ${b.last_failure_diagnostic})" }}")
+        if !b.error.is_empty() { out_line("  BFD error:        ${b.error}") }
     }
 }
 
@@ -202,15 +230,13 @@ fn print_usage() needs { std.sys.Stdio } {
     print_family_usage()
     out_line("  neighbor")
     out_line("  neighbor <ip>")
-    out_line("  neighbor add <ip> as <asn> [--port P] [--hold H] [--active] [--rr-client]")
-    out_line("               [--gr] [--gr-time T] [--add-path-send] [--add-path-recv] [--max-prefix N] [--desc TEXT]")
-    out_line("               [--families F1,F2] [--no-flowspec-validation] [--prefix-sid]")
-    out_line("               [--next-hop unchanged|self]")
-    out_line("               [--password-file PATH] [--multihop TTL] [--ttl-security MIN]")
+    out_line("  neighbor add <ip> as <asn>|--peer-group <name> [options]")
+    out_line("  neighbor add interface <name> [as <asn>] [options]")
     print_neighbor_update_usage()
     out_line("  neighbor del <ip>")
     out_line("  neighbor <ip> softreset|reset|disable|enable")
     out_line("  neighbor <ip> adj-in|adj-out [-a ipv4|ipv6]")
+    print_peer_group_usage()
     out_line("  policy prefix")
     out_line("  policy prefix add <name> <cidr> [<min>..<max>]")
     out_line("  policy prefix del <name>")
@@ -439,152 +465,40 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
                 1u8
             },
         }
+    } else if args[0u64] == "interface" || (args.len() > 1u64 && args[1u64] == "interface") {
+        // An unnumbered neighbor. The word is only there to be read; `add` tells names from addresses.
+        let rest: Vec<str> = []
+        let word: bool = true
+        for a in args {
+            if a != "interface" || !word { rest.push(a.clone()) } else { word = false }
+        }
+        if rest.is_empty() || (rest.len() == 1u64 && args[0u64] != "interface") {
+            err_line("usage: bldctl neighbor add interface <name> [as <asn>] [options]")
+            return 2u8
+        }
+        handle_neighbor(base, rest, json_mode)
     } else if args[0u64] == "add" {
         if args.len() < 2u64 {
-            err_line("usage: bldctl neighbor add <ip> as <asn> [options]")
+            err_line("usage: bldctl neighbor add <ip> as <asn>|--peer-group <name> [options]")
             return 2u8
         }
         let peer_ip: str = args[1u64].clone()
-        let remote_as: u32 = 0u32
-        let peer_port: u16 = 1790u16
-        let hold_time: u16 = 90u16
-        let passive: bool = true
-        let rr_client: bool = false
-        let gr_enabled: bool = false
-        let gr_restart_time: u16 = 120u16
-        let add_path_send: bool = false
-        let add_path_recv: bool = false
-        let max_prefixes: u64 = 0u64
-        let description: str = ""
-        let families: Vec<str> = []
-        let flowspec_validate: bool = true
-        let prefix_sid: bool = false
-        let next_hop: str = ""
-        let auth_password: str = ""
-        let multihop_ttl: u8 = 0u8
-        let ttl_security: u8 = 0u8
-        let i: u64 = 2u64
-        while i < args.len() {
-            let a: str = args[i].clone()
-            if (a == "as" || a == "--as") && i + 1u64 < args.len() {
-                let .Some(asn) = parse_u64_arg(args[i + 1u64].clone()) else {
-                    err_line("invalid AS number")
-                    return 2u8
-                }
-                remote_as = asn.to_u32()
-                i += 2u64
-            } else if a == "--port" && i + 1u64 < args.len() {
-                let .Some(p) = parse_u64_arg(args[i + 1u64].clone()) else {
-                    err_line("invalid --port")
-                    return 2u8
-                }
-                peer_port = p.to_u16()
-                i += 2u64
-            } else if a == "--hold" && i + 1u64 < args.len() {
-                let .Some(h) = parse_u64_arg(args[i + 1u64].clone()) else {
-                    err_line("invalid --hold")
-                    return 2u8
-                }
-                hold_time = h.to_u16()
-                i += 2u64
-            } else if a == "--active" {
-                passive = false
-                i += 1u64
-            } else if a == "--rr-client" {
-                rr_client = true
-                i += 1u64
-            } else if a == "--gr" {
-                gr_enabled = true
-                i += 1u64
-            } else if a == "--gr-time" && i + 1u64 < args.len() {
-                let .Some(gt) = parse_u64_arg(args[i + 1u64].clone()) else {
-                    err_line("invalid --gr-time")
-                    return 2u8
-                }
-                gr_enabled = true
-                gr_restart_time = gt.to_u16()
-                i += 2u64
-            } else if a == "--add-path-send" {
-                add_path_send = true
-                i += 1u64
-            } else if a == "--add-path-recv" {
-                add_path_recv = true
-                i += 1u64
-            } else if a == "--max-prefix" && i + 1u64 < args.len() {
-                let .Some(mp) = parse_u64_arg(args[i + 1u64].clone()) else {
-                    err_line("invalid --max-prefix")
-                    return 2u8
-                }
-                max_prefixes = mp
-                i += 2u64
-            } else if a == "--families" && i + 1u64 < args.len() {
-                families = split_csv(args[i + 1u64].clone())
-                i += 2u64
-            } else if a == "--no-flowspec-validation" {
-                flowspec_validate = false
-                i += 1u64
-            } else if a == "--prefix-sid" {
-                prefix_sid = true
-                i += 1u64
-            } else if a == "--next-hop" && i + 1u64 < args.len() {
-                next_hop = args[i + 1u64].clone()
-                i += 2u64
-            } else if (a == "--multihop" || a == "--ttl-security") && i + 1u64 < args.len() {
-                let ttl: u64 = parse_u64_arg(args[i + 1u64].clone()) ?? 0u64
-                if ttl == 0u64 || ttl > 255u64 {
-                    err_line("$a needs a number from 1 to 255")
-                    return 2u8
-                }
-                if a == "--multihop" { multihop_ttl = ttl.to_u8() } else { ttl_security = ttl.to_u8() }
-                i += 2u64
-            } else if a == "--password-file" && i + 1u64 < args.len() {
-                // Read from a file: arguments are visible to every user in the process list.
-                let path: str = args[i + 1u64].clone()
-                let read: Option<str> = try std.sys.Fs.read_text(path)
-                match read {
-                    .Some(text) => auth_password = text.trim_end().clone(),
-                    .None => {
-                        err_line("cannot read password file: $path")
-                        return 2u8
-                    },
-                }
-                if auth_password.is_empty() {
-                    err_line("password file is empty: $path")
-                    return 2u8
-                }
-                i += 2u64
-            } else if a == "--desc" && i + 1u64 < args.len() {
-                description = args[i + 1u64].clone()
-                i += 2u64
-            } else {
-                err_line("unknown neighbor add argument: $a")
-                return 2u8
-            }
-        }
-        if remote_as == 0u32 {
+        let by_interface: bool = !peer_ip.contains(":") && (try parse_ipv4(peer_ip)) is .Err(_)
+        let .Some(change) = parse_neighbor_options(args[2u64..].to_vec()) else { return 2u8 }
+        let peer_group: str = change.peer_group ?? ""
+        if change.remote_as is .None && peer_group.is_empty() && !by_interface {
             err_line("missing remote AS: as <asn>")
             return 2u8
         }
-        let payload: AddPeerRequest = AddPeerRequest {
-            peer_ip: peer_ip.clone(),
-            remote_as,
-            peer_port,
-            hold_time,
-            passive,
-            rr_client,
-            description,
-            gr_enabled,
-            gr_restart_time,
-            add_path_send,
-            add_path_recv,
-            max_prefixes,
-            families,
-            flowspec_validate,
-            prefix_sid,
-            next_hop,
-            auth_password,
-            multihop_ttl,
-            ttl_security,
+        // Naming a restart time or an extension asks for Graceful Restart.
+        if change.llgr_enabled is .None && change.llgr_families is .Some(_) { change.llgr_enabled = .Some(true) }
+        let wants_gr: bool = change.gr_restart_time is .Some(_) || change.gr_notification == .Some(true) || change.llgr_enabled == .Some(true)
+        if change.gr_enabled is .None && wants_gr { change.gr_enabled = .Some(true) }
+        // Only the given settings, so that a peer group can supply the others.
+        let payload: AddPeerRequest = AddPeerRequest { peer_ip: peer_ip.clone(), own: .Some(change.clone()) }
+        if by_interface {
+            payload.peer_ip = ""
+            payload.interface = peer_ip.clone()
         }
         let req: http.ClientRequest = http.ClientRequest.post("$base/peers").with_json<AddPeerRequest>(payload)
         let (status, body): (u16, str) = match exec_req(req) {
@@ -599,7 +513,8 @@ fn handle_neighbor(base: str, args: Vec<str>, json_mode: bool) -> u8 needs { htt
         if json_mode {
             out_line(body)
         } else {
-            out_line("added neighbor $peer_ip (AS $remote_as)")
+            let from: str = if change.remote_as is .Some(n) { "AS $n" } else if peer_group.is_empty() { "any AS" } else { "peer group $peer_group" }
+            out_line("added neighbor $peer_ip ($from)")
         }
         0u8
     } else if args[0u64] == "update" {
@@ -1677,6 +1592,10 @@ pub fn run_bldctl(argv: Vec<str>, default_addr: str) -> u8 needs { http.Client, 
         }
     } else if cmd == "neighbor" {
         handle_neighbor(base, rest, json_mode)
+    } else if cmd == "peer-group" {
+        handle_peer_group(base, rest, json_mode)
+    } else if cmd == "dynamic-neighbor" {
+        handle_dynamic_neighbor(base, rest, json_mode)
     } else if cmd == "policy" {
         handle_policy(base, rest, json_mode)
     } else if cmd == "rpki" {

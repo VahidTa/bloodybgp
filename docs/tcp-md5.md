@@ -48,6 +48,8 @@ Add `auth_password` to the peer:
 
 The HTTP API accepts the same field in `POST /peers`.
 
+A [peer group](peer-groups.md#passwords) can also have a password. It applies to the peers and the dynamic neighbors of the group.
+
 ## Change or remove a password
 
 1. Write the new password to a file.

@@ -30,16 +30,17 @@ fn nl_option(raw: i32, level: i32, name: i32, value: u32) needs { SockOptBytes }
     let _ = SockOptBytes.set(raw, level, name, b.view_of())?
 }
 
-fn open_netlink(events: bool) -> std.os.Fd needs { std.os.Libc, SockOptBytes, std.sys.Net } fails { std.os.Errno } {
+/// A socket for requests, or for the events of these multicast groups.
+fn open_netlink(groups: [u32]) -> std.os.Fd needs { std.os.Libc, SockOptBytes, std.sys.Net } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
     let raw: i32 = std.os.Libc.socket(AF_NETLINK_FAMILY, SOCK_RAW_TYPE | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC, 0)?
     let fd: std.os.Fd = std.os.from_raw(raw)
     let done: Result<(), std.os.Errno> = try {
         std.os.fcntl_nonblocking(raw, true)?
-        if events {
+        if groups.len() > 0u64 {
             // Without permission the default size is used.
             let _ = try nl_option(raw, SOL_SOCKET_LINUX, SO_RCVBUFFORCE, 4_194_304u32)
-            for g in NL_GROUPS { nl_option(raw, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, g)? }
+            for g in groups { nl_option(raw, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, g)? }
             // Linux sends no events to a socket without an address.
             let _ = std.os.Libc.write(raw, encode_noop().view_of())?
         } else {
@@ -255,9 +256,9 @@ pub fn run_fib_worker(
             continue
         }
         let ended: Result<(), std.os.Errno> = try {
-            let events: std.os.Fd = open_netlink(true)?
+            let events: std.os.Fd = open_netlink(NL_GROUPS)?
             defer std.sys.Net.close_quiet(move events)
-            let q: NlRequests = NlRequests { fd: open_netlink(false)?, seq: 0u32 }
+            let q: NlRequests = NlRequests { fd: open_netlink([])?, seq: 0u32 }
             defer close_requests(move q)
             run_fib_session(store, cancel_src, events, mut q, poll_ms)?
         }

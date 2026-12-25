@@ -1,0 +1,295 @@
+/// Dynamic neighbors: a connection from an address inside a configured prefix creates a passive neighbor
+/// with the settings of a peer group. The neighbor goes away when its session has ended for good.
+///
+/// The prefix lets unknown systems in, so there is a limit on the number of these neighbors, a short
+/// time to complete the OPEN exchange, and no connection without the password of the group.
+namespace bloodybgp
+
+/// Default for `max_dynamic_neighbors`, the same as FRR's `bgp listen limit`.
+pub const DYNAMIC_NEIGHBORS_MAX: u32 = 100u32
+
+/// How long a dynamic neighbor may take for each step before the session is up. RFC 4271 only suggests
+/// 4 minutes for a configured neighbor (section 8.2.2).
+const DYNAMIC_OPEN_HOLD_MS: u64 = 15_000u64
+
+/// How long a dynamic neighbor stays after its connection has ended, to show why it did.
+const DYNAMIC_LINGER_MS: u64 = 5_000u64
+
+/// One entry of `dynamic_neighbors`, also in the HTTP API.
+@derive(std.Json, Eq, Show)
+pub struct DynamicNeighbor {
+    pub prefix: str,
+    pub peer_group: str,
+}
+
+/// A checked [[DynamicNeighbor]].
+@derive(Eq, Show)
+pub struct DynamicPrefix {
+    pub net: RemotePeerAddr,
+    pub len: u8,
+    pub peer_group: str,
+}
+
+/// Runtime state for dynamic neighbors.
+@derive(Eq, Show)
+pub struct DynamicPeers {
+    pub prefixes: Vec<DynamicPrefix> = [],
+    /// Largest number of dynamic neighbors, 0 for no limit.
+    pub max: u32 = DYNAMIC_NEIGHBORS_MAX,
+    /// The limit was reached and logged.
+    pub full: bool = false,
+}
+
+fn mask_addr(a: RemotePeerAddr, len: u8) -> RemotePeerAddr {
+    match a {
+        .V4(ip) => .V4(mask_ipv4(ip, len)),
+        .V6(ip) | .V6Link { ip, .. } => .V6(mask_ipv6(ip, len)),
+    }
+}
+
+fn addr_text(a: RemotePeerAddr) -> str {
+    match a {
+        .V4(ip) => format_ipv4(ip),
+        .V6(ip) | .V6Link { ip, .. } => format_ipv6(ip),
+    }
+}
+
+pub fn DynamicPrefix.to_cidr(p: DynamicPrefix) -> str {
+    "${addr_text(p.net)}/${p.len}"
+}
+
+pub fn DynamicPrefix.contains(p: DynamicPrefix, a: RemotePeerAddr) -> bool {
+    mask_addr(a, p.len) == p.net
+}
+
+/// Check one entry. The error is a code and a message. Whether the group exists is not checked here.
+pub fn parse_dynamic_neighbor(n: DynamicNeighbor) -> Result<DynamicPrefix, (str, str)> {
+    if n.peer_group.is_empty() {
+        return .Err(("invalid_peer_group", "a dynamic neighbor needs a peer group"))
+    }
+    let bad: (str, str) = ("invalid_prefix", "invalid prefix for dynamic neighbors: ${n.prefix}")
+    let (addr, len): (RemotePeerAddr, u8) = if n.prefix.contains(":") {
+        let .Ok(p) = (try parse_ipv6_prefix(n.prefix)) else { return .Err(bad) }
+        if p.len >= 10u8 && p.addr.is_link_local() {
+            return .Err(("invalid_prefix", "dynamic neighbors cannot use link-local addresses: ${n.prefix}"))
+        }
+        if p.len >= 96u8 && p.addr.hi == 0u64 && p.addr.lo >> 32u64 == 0xFFFFu64 {
+            return .Err(("invalid_prefix", "write an IPv4 prefix instead of ${n.prefix}"))
+        }
+        (.V6(p.addr), p.len)
+    } else {
+        let .Ok(p) = (try parse_prefix(n.prefix)) else { return .Err(bad) }
+        (.V4(p.addr), p.len)
+    }
+    .Ok(DynamicPrefix { net: addr, len, peer_group: n.peer_group.clone() })
+}
+
+pub fn DaemonState.dynamic_neighbors(d: DaemonState) -> Vec<DynamicNeighbor> {
+    let out: Vec<DynamicNeighbor> = []
+    for p in d.dynamic.prefixes { out.push(DynamicNeighbor { prefix: p.to_cidr(), peer_group: p.peer_group.clone() }) }
+    out
+}
+
+/// Accept neighbors from a prefix. Returns an error code and message, or `None` when it was added.
+pub fn DaemonState.add_dynamic_prefix(mut d: DaemonState, n: DynamicNeighbor) -> Option<(str, str)> {
+    let p: DynamicPrefix = match parse_dynamic_neighbor(n) {
+        .Ok(p) => p.clone(),
+        .Err(why) => return .Some(why.clone()),
+    }
+    if d.peer_group_index(p.peer_group) is .None {
+        return .Some(("unknown_peer_group", "peer group not found: ${p.peer_group}"))
+    }
+    for old in d.dynamic.prefixes {
+        if old.net == p.net && old.len == p.len {
+            return .Some(("prefix_exists", "dynamic neighbors in ${p.to_cidr()} already belong to peer group ${old.peer_group}"))
+        }
+    }
+    d.dynamic.prefixes.push(p)
+    d.md5_revision += 1u64
+    .None
+}
+
+/// Stop accepting neighbors from a prefix. The sessions that it created stay until they end. An empty
+/// `peer_group` stands for any group. Returns an error code and message, or `None`.
+pub fn DaemonState.delete_dynamic_prefix(mut d: DaemonState, prefix: str, peer_group: str) -> Option<(str, str)> {
+    let given: str = if peer_group.is_empty() { "any" } else { peer_group.clone() }
+    let want: DynamicPrefix = match parse_dynamic_neighbor(DynamicNeighbor { prefix: prefix.clone(), peer_group: given }) {
+        .Ok(p) => p.clone(),
+        .Err(why) => return .Some(why.clone()),
+    }
+    for i in 0u64..d.dynamic.prefixes.len() {
+        let p: DynamicPrefix = d.dynamic.prefixes[i].clone()
+        if p.net == want.net && p.len == want.len && (peer_group.is_empty() || p.peer_group == peer_group) {
+            let _ = try d.dynamic.prefixes.remove(i)
+            d.md5_revision += 1u64
+            return .None
+        }
+    }
+    .Some(("not_found", "no dynamic neighbors in ${want.to_cidr()}"))
+}
+
+/// The entry with the longest prefix that contains the address. A link-local address says nothing
+/// without its interface, so it never matches.
+fn longest_prefix(list: Vec<DynamicPrefix>, a: RemotePeerAddr) -> Option<DynamicPrefix> {
+    if a is .V6Link { .. } || (a is .V6(ip) && ip.is_link_local()) { return .None }
+    let best: Option<DynamicPrefix> = .None
+    for p in list {
+        let longer: bool = if best is .Some(b) { p.len > b.len } else { true }
+        if longer && p.contains(a) { best = .Some(p.clone()) }
+    }
+    best
+}
+
+fn dynamic_member_config(groups: Vec<PeerGroup>, a: RemotePeerAddr, peer_group: str) -> Result<PeerConfig, (str, str)> {
+    member_config(groups, AddPeerRequest { peer_ip: addr_text(a) }, UpdatePeerRequest { peer_group: .Some(peer_group.clone()) }, true)
+}
+
+/// The neighbor that an incoming connection belongs to. A dynamic one without a connection no longer
+/// counts when its prefix has gone or belongs to another group now.
+fn DaemonState.incoming_index(d: DaemonState, a: RemotePeerAddr) -> Option<u64> {
+    let .Some(i) = d.find_peer_index_remote(a) else { return .None }
+    if !d.peers[i].dynamic || d.peers[i].connected { return .Some(i) }
+    match longest_prefix(d.dynamic.prefixes, a) {
+        .Some(p) if p.peer_group == d.peers[i].config.peer_group => .Some(i),
+        _ => .None,
+    }
+}
+
+/// Address and socket settings for an accepted connection, or `None` if nobody expects it.
+fn DaemonState.incoming_socket(d: DaemonState, a: RemotePeerAddr) -> Option<(std.sys.SocketAddr, PeerSocketPolicy)> {
+    if d.incoming_index(a) is .Some(i) {
+        let .Some(addr) = d.peers[i].transport_addr() else { return .None }
+        return .Some((addr, d.peers[i].config.socket_policy(d.local.local_as)))
+    }
+    let .Some(p) = longest_prefix(d.dynamic.prefixes, a) else { return .None }
+    match dynamic_member_config(d.peer_groups, a, p.peer_group) {
+        .Ok(c) => .Some((c.socket_addr(), c.socket_policy(d.local.local_as))),
+        .Err(_) => .None,
+    }
+}
+
+/// The neighbor for an incoming connection. A dynamic one is created here if a prefix allows it.
+fn DaemonState.incoming_neighbor(mut d: DaemonState, a: RemotePeerAddr) -> Option<u64> {
+    if d.incoming_index(a) is .Some(i) { return .Some(i) }
+    if d.find_peer_index_remote(a) is .Some(old) {
+        let _ = d.remove_peer(d.peers[old].config.peer_ip)
+    }
+    let .Some(p) = longest_prefix(d.dynamic.prefixes, a) else { return .None }
+    if a == .V4(d.local.router_id) { return .None }
+    let count: u32 = 0u32
+    for q in d.peers {
+        if q.dynamic { count += 1u32 }
+    }
+    if d.dynamic.max > 0u32 && count >= d.dynamic.max {
+        if !d.dynamic.full {
+            d.dynamic.full = true
+            d.log("no more dynamic neighbors: max_dynamic_neighbors is ${d.dynamic.max}")
+        }
+        return .None
+    }
+    d.dynamic.full = false
+    let cfg: PeerConfig = match dynamic_member_config(d.peer_groups, a, p.peer_group) {
+        .Ok(c) => c.clone(),
+        .Err(_) => return .None,
+    }
+    if route_server_error(cfg, d.local.local_as) is .Some((_, why)) {
+        d.log("dynamic neighbor ${addr_text(a)} refused: $why")
+        return .None
+    }
+    // The listener has the key of the prefix, so there is nothing to install for this neighbor.
+    let keys: u64 = d.md5_revision
+    if !d.add_peer(move cfg) { return .None }
+    d.md5_revision = keys
+    let i: u64 = d.peers.len() - 1u64
+    d.peers[i].dynamic = true
+    d.peers[i].own = UpdatePeerRequest { peer_group: .Some(p.peer_group.clone()) }
+    .Some(i)
+}
+
+/// Routes of the neighbor are kept although its session is down (Graceful Restart).
+fn DaemonState.keeps_routes(d: DaemonState, i: u64) -> bool {
+    let key: u32 = d.peers[i].config.peer_ip
+    d.peers[i].gr_active || d.peers[i].fam_gr_mask != 0u16 || d.peer_route_count(key) > 0u64
+}
+
+/// Remove the dynamic neighbors whose session has ended for good. One whose routes are kept for a
+/// restart stays, and so does one that the operator has disabled.
+pub fn DaemonState.reap_dynamic_neighbors(mut d: DaemonState, now_ms: u64) {
+    let i: u64 = 0u64
+    while i < d.peers.len() {
+        if d.peers[i].dynamic {
+            if d.peers[i].connected || d.peers[i].config.admin_down || d.keeps_routes(i) {
+                d.peers[i].gone_at_ms = 0u64
+            } else if d.peers[i].gone_at_ms == 0u64 {
+                d.peers[i].gone_at_ms = now_ms
+            } else if now_ms >= d.peers[i].gone_at_ms + DYNAMIC_LINGER_MS {
+                let _ = d.remove_peer(d.peers[i].config.peer_ip)
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Hold Timer of neighbor number `i` in milliseconds, 0 for none.
+fn DaemonState.hold_time_ms(d: DaemonState, i: u64) -> u64 {
+    let agreed: u64 = d.peers[i].fsm.negotiated_hold_time.to_u64() * 1_000u64
+    match d.peers[i].fsm.state {
+        .OpenSent => if d.peers[i].dynamic { DYNAMIC_OPEN_HOLD_MS } else { OPEN_HOLD_MS },
+        .OpenConfirm if d.peers[i].dynamic && (agreed == 0u64 || agreed > DYNAMIC_OPEN_HOLD_MS) => DYNAMIC_OPEN_HOLD_MS,
+        _ => agreed,
+    }
+}
+
+/// How long a second connection of a neighbor may wait with its OPEN.
+fn DaemonState.candidate_hold_ms(d: DaemonState, peer_ip: u32) -> u64 {
+    match d.find_peer_index(peer_ip) {
+        .Some(i) if d.peers[i].dynamic => DYNAMIC_OPEN_HOLD_MS,
+        _ => OPEN_HOLD_MS,
+    }
+}
+
+/// AS number that the next OPEN of a neighbor must have, 0 for any. Routes that are kept for a restart
+/// belong to the AS that sent them, so nobody else may take them over.
+fn DaemonState.expected_as(d: DaemonState, i: u64) -> u32 {
+    if d.peers[i].config.remote_as != 0u32 || d.peers[i].fsm.state is .Established || d.keeps_routes(i) {
+        d.peers[i].peer_as()
+    } else {
+        0u32
+    }
+}
+
+/// AS number of the neighbor: the configured one, or the one from its last OPEN.
+fn PeerSession.peer_as(p: PeerSession) -> u32 {
+    if p.config.remote_as != 0u32 { p.config.remote_as } else { p.fsm.remote_as }
+}
+
+/// Keys for the listening socket that cover a whole prefix.
+fn DaemonState.dynamic_md5_keys(d: DaemonState, mut out: Vec<Md5Key>) {
+    for p in d.dynamic.prefixes {
+        let password: str = if find_group(d.peer_groups, p.peer_group) is .Some(s) { s.auth_password ?? "" } else { "" }
+        if password.is_empty() { continue }
+        let addr: std.sys.SocketAddr = match p.net {
+            .V4(ip) => std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(ip), port: 0u16 },
+            .V6(ip) | .V6Link { ip, .. } => std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.from_octets(v6_to_octets(ip)), port: 0u16, scope_id: 0u32 },
+        }
+        out.push(Md5Key { addr, prefix_len: .Some(p.len), secret: PeerSecret.new(password) })
+    }
+}
+
+fn DaemonState.dynamic_ttl_security(d: DaemonState) -> bool {
+    for p in d.dynamic.prefixes {
+        if find_group(d.peer_groups, p.peer_group) is .Some(s) && (s.ttl_security ?? 0u8) > 0u8 { return true }
+    }
+    false
+}
+
+/// TTL for a connection whose OPEN has just shown that a neighbor without a configured AS is internal,
+/// or 0. Until then the connection has the TTL for an external neighbor, which is 1 unless configured.
+/// An internal one may be several hops away.
+fn DaemonState.learned_ttl(d: DaemonState, peer_ip: u32) -> u8 {
+    match d.find_peer_index(peer_ip) {
+        .Some(i) if d.peers[i].config.remote_as == 0u32 && d.peers[i].config.ttl_security == 0u8 && d.peers[i].fsm.is_ibgp() => DEFAULT_TTL,
+        _ => 0u8,
+    }
+}

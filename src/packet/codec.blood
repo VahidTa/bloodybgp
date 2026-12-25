@@ -23,9 +23,12 @@ pub const SAFI_UNICAST: u8 = 1u8
 pub const OPT_PARAM_CAPABILITY: u8 = 2u8
 pub const CAP_MULTI_PROTOCOL: u8 = 1u8
 pub const CAP_ROUTE_REFRESH: u8 = 2u8
+pub const CAP_EXTENDED_NEXT_HOP: u8 = 5u8
 pub const CAP_GRACEFUL_RESTART: u8 = 64u8
 pub const CAP_FOUR_OCTET_AS: u8 = 65u8
 pub const CAP_ADD_PATH: u8 = 69u8
+/// Long-Lived Graceful Restart (RFC 9494 §3.1).
+pub const CAP_LONG_LIVED_GR: u8 = 71u8
 
 // ADD-PATH send/receive capability flags (RFC 7911 §4)
 pub const ADD_PATH_RECV: u8 = 1u8
@@ -61,6 +64,9 @@ pub const ATTR_LARGE_COMMUNITIES: u8 = 32u8
 pub const COMMUNITY_NO_EXPORT: u32 = 0xFFFFFF01u32
 pub const COMMUNITY_NO_ADVERTISE: u32 = 0xFFFFFF02u32
 pub const COMMUNITY_NO_EXPORT_SUBCONFED: u32 = 0xFFFFFF03u32
+/// Marks routes kept after the restart time, and routes that must not be kept (RFC 9494 §3.2, §3.3).
+pub const COMMUNITY_LLGR_STALE: u32 = 0xFFFF0006u32
+pub const COMMUNITY_NO_LLGR: u32 = 0xFFFF0007u32
 
 // NOTIFICATION error codes (RFC 4271 §4.5)
 pub const ERR_HEADER: u8 = 1u8
@@ -71,8 +77,11 @@ pub const ERR_FSM: u8 = 5u8
 pub const ERR_CEASE: u8 = 6u8
 pub const CEASE_SUB_MAX_PREFIXES: u8 = 1u8
 pub const CEASE_SUB_ADMIN_SHUTDOWN: u8 = 2u8
+pub const CEASE_SUB_PEER_DECONFIGURED: u8 = 3u8
 pub const CEASE_SUB_ADMIN_RESET: u8 = 4u8
 pub const CEASE_SUB_CONNECTION_COLLISION: u8 = 7u8
+pub const CEASE_SUB_HARD_RESET: u8 = 9u8
+pub const CEASE_SUB_BFD_DOWN: u8 = 10u8
 
 // NOTIFICATION OPEN error subcodes
 pub const OPEN_SUB_UNSUPPORTED_VERSION: u8 = 1u8
@@ -719,6 +728,16 @@ pub struct GrAfiState {
     pub flags: u8,
 }
 
+/// Long-Lived Graceful Restart tuple (RFC 9494 §3.1). `flags` has the same "F" bit as [[GrAfiState]].
+@derive(Copy, Eq, Show)
+pub struct LongLivedAfiState {
+    pub afi: u16,
+    pub safi: u8,
+    pub flags: u8,
+    /// Long-Lived Stale Time in seconds; 24 bits on the wire.
+    pub stale_time: u32,
+}
+
 /// ADD-PATH per-AFI/SAFI capability tuple (RFC 7911 §4).
 @derive(Copy, Eq, Show)
 pub struct AddPathCap {
@@ -727,7 +746,15 @@ pub struct AddPathCap {
     pub flags: u8,
 }
 
-/// BGP optional capability (RFC 5492, RFC 4724, RFC 7911).
+/// Extended Next Hop Encoding tuple (RFC 8950 §4): routes of this family can have such a next hop.
+@derive(Copy, Eq, Show)
+pub struct ExtNextHopCap {
+    pub afi: u16,
+    pub safi: u16,
+    pub next_hop_afi: u16,
+}
+
+/// BGP optional capability (RFC 5492, RFC 4724, RFC 7911, RFC 8950).
 @derive(Eq, Show)
 pub enum Capability {
     MultiProtocol { afi: u16, safi: u8 },
@@ -735,6 +762,8 @@ pub enum Capability {
     GracefulRestart { restart_flags: u8, restart_time: u16, afis: Vec<GrAfiState> },
     FourOctetAs { asn: u32 },
     AddPath(Vec<AddPathCap>),
+    LongLivedGracefulRestart(Vec<LongLivedAfiState>),
+    ExtendedNextHop(Vec<ExtNextHopCap>),
     Unknown { code: u8, data: Vec<u8> },
 }
 
@@ -748,6 +777,8 @@ pub struct WireOpts {
     pub families: u16 = 0u16,
     /// The peer is in another AS, so attributes that belong inside one AS are discarded.
     pub external: bool = false,
+    /// IPv4 unicast can also come in MP_REACH_NLRI, with an IPv6 next hop (RFC 8950).
+    pub ext_nh_v4: bool = false,
 }
 
 /// BGP OPEN message (RFC 4271 §4.2).
@@ -819,6 +850,18 @@ pub fn OpenMessage.gr_restart_time(m: OpenMessage) -> Option<u16> {
         }
     }
     found
+}
+
+/// The sender accepts IPv4 unicast routes with an IPv6 next hop (RFC 8950 §4).
+pub fn OpenMessage.supports_ext_next_hop_v4(m: OpenMessage) -> bool {
+    for cap in m.capabilities {
+        if cap is .ExtendedNextHop(list) {
+            for t in list {
+                if t.afi == AFI_IPV4 && t.safi == SAFI_UNICAST.to_u16() && t.next_hop_afi == AFI_IPV6 { return true }
+            }
+        }
+    }
+    false
 }
 
 pub fn OpenMessage.add_path_flags(m: OpenMessage, afi: u16, safi: u8) -> u8 {
@@ -909,6 +952,9 @@ pub enum PathAttr {
     ExtCommunities(Vec<ExtCommunity>),
     LargeCommunities(Vec<LargeCommunity>),
     Unknown { flags: u8, code: u8, data: Vec<u8> },
+    /// Next hop field of the MP_REACH_NLRI that carries the last `mp_v4` IPv4 routes of the UPDATE:
+    /// 4, 16 or 32 octets (RFC 8950 §3).
+    MpNextHopV4(Vec<u8>),
     /// MP_REACH_NLRI and MP_UNREACH_NLRI of a negotiated non-unicast family (see `nlri.blood`).
     MpReachFamily { family: u8, next_hop: Vec<u8>, nlri: Vec<FamilyNlri> },
     MpUnreachFamily { family: u8, withdrawn: Vec<FamilyNlri> },
@@ -926,6 +972,35 @@ pub struct UpdateMessage {
     pub nlri_path_ids: Vec<u32> = [],
     pub mp_reach_path_ids: Vec<u32> = [],
     pub mp_unreach_path_ids: Vec<u32> = [],
+    /// How many routes at the end of `nlri` belong to `PathAttr.MpNextHopV4` instead of `NextHop`.
+    pub mp_v4: u64 = 0u64,
+    /// Not on the wire: the interface of an unnumbered session, where a link-local next hop is valid.
+    pub ifindex: u32 = 0u32,
+}
+
+/// Take the routes of MP_REACH_NLRI out of an UPDATE that has routes in both places: they have another
+/// next hop (RFC 7606 §5.1 allows the mix). What is left keeps everything else.
+fn UpdateMessage.split_mp_v4(mut u: UpdateMessage) -> Option<UpdateMessage> {
+    if u.mp_v4 == 0u64 || u.mp_v4 == u.nlri.len() { return .None }
+    let at: u64 = u.nlri.len() - u.mp_v4
+    let mp: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [], nlri: u.nlri.view_of()[at..].to_vec(), mp_v4: u.mp_v4 }
+    if !u.nlri_path_ids.is_empty() { mp.nlri_path_ids = u.nlri_path_ids.view_of()[at..].to_vec() }
+    let left: Vec<PathAttr> = []
+    for a in u.attrs {
+        match a {
+            .NextHop(_) | .MpReachNlri { .. } | .MpUnreachNlri { .. } | .MpReachFamily { .. } | .MpUnreachFamily { .. } => left.push(a.clone()),
+            .MpNextHopV4(_) => mp.attrs.push(a.clone()),
+            _ => {
+                left.push(a.clone())
+                mp.attrs.push(a.clone())
+            },
+        }
+    }
+    u.attrs = left
+    u.nlri = u.nlri.view_of()[0u64..at].to_vec()
+    u.nlri_path_ids = u.nlri_path_ids.view_of()[0u64..std.num.min(at, u.nlri_path_ids.len())].to_vec()
+    u.mp_v4 = 0u64
+    .Some(mp)
 }
 
 /// Build an IPv4 unicast End-of-RIB (EOR) marker (RFC 4724 §2).
@@ -1210,6 +1285,7 @@ fn encode_attr(
                 push_ipv6_prefix(withdrawn[i], mut out)
             }
         },
+        .MpNextHopV4(_) => (), // written with its routes by `push_mp_reach_v4`
         .Unknown { flags, code, data } => {
             if code == ATTR_AGGREGATOR && !four_byte_as && data.len() == 8u64 {
                 push_two_byte_aggregator(flags, data, mut out)
@@ -1233,6 +1309,32 @@ fn encode_attr(
             push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MP_UNREACH_NLRI, val.len(), mut out)
             out.push_bytes(val.view_of())
         },
+    }
+}
+
+/// MP_REACH_NLRI with the last `mp_v4` IPv4 routes of `upd` (RFC 8950 §3).
+fn push_mp_reach_v4(upd: UpdateMessage, next_hop: [u8], opts: WireOpts, mut out: std.bytes.Bytes) {
+    let first: u64 = upd.nlri.len() - upd.mp_v4
+    let payload_len: u64 = 5u64 + next_hop.len()
+    for i in first..upd.nlri.len() {
+        payload_len += (if opts.add_path_v4 { 5u64 } else { 1u64 }) + (upd.nlri[i].len.to_u64() + 7u64) / 8u64
+    }
+    push_attr_header(ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, payload_len, mut out)
+    out.push_u16_be(AFI_IPV4)
+    out.push_byte(SAFI_UNICAST)
+    out.push_byte(next_hop.len().to_u8())
+    out.push_bytes(next_hop)
+    out.push_byte(0u8) // reserved
+    push_nlri_v4(upd, first, upd.nlri.len(), opts, mut out)
+}
+
+/// The IPv4 routes `from..to` of `upd`, with path identifiers if they were negotiated.
+fn push_nlri_v4(upd: UpdateMessage, from: u64, to: u64, opts: WireOpts, mut out: std.bytes.Bytes) {
+    for i in from..to {
+        if opts.add_path_v4 {
+            out.push_u32_be(path_id_at(upd.nlri_path_ids, i))
+        }
+        push_prefix(upd.nlri[i], mut out)
     }
 }
 
@@ -1274,6 +1376,24 @@ fn encode_capability(cap: Capability, mut out: std.bytes.Bytes) {
                 out.push_byte(e.flags)
             }
         },
+        .LongLivedGracefulRestart(entries) => {
+            out.push_byte(CAP_LONG_LIVED_GR)
+            out.push_byte((entries.len() * 7u64).to_u8())
+            for e in entries {
+                out.push_u16_be(e.afi)
+                out.push_byte(e.safi)
+                out.push_u32_be((e.flags.to_u32() << 24u32) | (e.stale_time & 0x00ff_ffffu32))
+            }
+        },
+        .ExtendedNextHop(list) => {
+            out.push_byte(CAP_EXTENDED_NEXT_HOP)
+            out.push_byte((list.len() * 6u64).to_u8())
+            for t in list {
+                out.push_u16_be(t.afi)
+                out.push_u16_be(t.safi)
+                out.push_u16_be(t.next_hop_afi)
+            }
+        },
         .Unknown { code, data } => {
             out.push_byte(code)
             out.push_byte(data.len().to_u8())
@@ -1308,6 +1428,8 @@ pub fn encode_message_with_opts(msg: BgpMessage, opts: WireOpts, mut out: std.by
                         .GracefulRestart { afis, .. } => 4u64 + afis.len() * 4u64,
                         .FourOctetAs { .. } => 6u64,
                         .AddPath(entries) => 2u64 + entries.len() * 4u64,
+                        .LongLivedGracefulRestart(entries) => 2u64 + entries.len() * 7u64,
+                        .ExtendedNextHop(list) => 2u64 + list.len() * 6u64,
                         .Unknown { data, .. } => 2u64 + data.len(),
                     }
                 }
@@ -1336,6 +1458,10 @@ pub fn encode_message_with_opts(msg: BgpMessage, opts: WireOpts, mut out: std.by
             let alen_at: u64 = out.len()
             out.push_u16_be(0u16)
             for attr in upd.attrs {
+                if attr is .MpNextHopV4(nh) {
+                    push_mp_reach_v4(upd, nh.view_of(), opts, mut out)
+                    continue
+                }
                 encode_attr(attr, opts, upd.mp_reach_path_ids, upd.mp_unreach_path_ids, mut out)
             }
             if !opts.four_byte_as {
@@ -1344,12 +1470,7 @@ pub fn encode_message_with_opts(msg: BgpMessage, opts: WireOpts, mut out: std.by
             let alen: u64 = out.len() - (alen_at + 2u64)
             out.put_u16_be(alen_at, alen.to_u16())
 
-            for i in 0u64..upd.nlri.len() {
-                if opts.add_path_v4 {
-                    out.push_u32_be(path_id_at(upd.nlri_path_ids, i))
-                }
-                push_prefix(upd.nlri[i], mut out)
-            }
+            push_nlri_v4(upd, 0u64, upd.nlri.len() - upd.mp_v4, opts, mut out)
         },
         .Notification(notif) => {
             out.push_byte(MSG_NOTIFICATION)
@@ -1438,6 +1559,24 @@ fn decode_open(body: [u8]) -> OpenMessage fails { DecodeError } {
                         entries.push(AddPathCap { afi, safi, flags })
                     }
                     caps.push(.AddPath(move entries))
+                } else if code == CAP_LONG_LIVED_GR && (cval.len() % 7u64) == 0u64 {
+                    let llr: std.bytes.Reader = std.bytes.Reader.new(cval)
+                    let entries: Vec<LongLivedAfiState> = []
+                    while llr.remaining() >= 7u64 {
+                        let afi: u16 = llr.u16_be() ?? 0u16
+                        let safi: u8 = llr.u8() ?? 0u8
+                        let word: u32 = llr.u32_be() ?? 0u32
+                        entries.push(LongLivedAfiState { afi, safi, flags: (word >> 24u32).to_u8(), stale_time: word & 0x00ff_ffffu32 })
+                    }
+                    caps.push(.LongLivedGracefulRestart(move entries))
+                } else if code == CAP_EXTENDED_NEXT_HOP && !cval.is_empty() && (cval.len() % 6u64) == 0u64 {
+                    // Another length is malformed (RFC 8950 §4): the capability is then ignored.
+                    let er: std.bytes.Reader = std.bytes.Reader.new(cval)
+                    let list: Vec<ExtNextHopCap> = []
+                    while er.remaining() > 0u64 {
+                        list.push(ExtNextHopCap { afi: er.u16_be() ?? 0u16, safi: er.u16_be() ?? 0u16, next_hop_afi: er.u16_be() ?? 0u16 })
+                    }
+                    caps.push(.ExtendedNextHop(move list))
                 } else {
                     caps.push(.Unknown { code, data: cval.to_vec() })
                 }
@@ -1539,6 +1678,18 @@ fn convert_to_treat_as_withdraw(
     }
 }
 
+/// IPv4 routes of MP_REACH_NLRI or MP_UNREACH_NLRI (RFC 8950 §3), added to `out` and `ids`.
+fn decode_mp_prefixes_v4(b: [u8], add_path: bool, mut out: Vec<Prefix>, mut ids: Vec<u32>) fails { DecodeError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(b)
+    while r.remaining() > 0u64 {
+        if add_path {
+            let .Some(pid) = r.u32_be() else { fail DecodeError.BadUpdate { subcode: 1u8 } }
+            ids.push(pid)
+        }
+        out.push(decode_prefix(mut r)?)
+    }
+}
+
 fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeError } {
     let four_byte_as: bool = opts.four_byte_as
     let r: std.bytes.Reader = std.bytes.Reader.new(body)
@@ -1571,6 +1722,8 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
     let fam_reach_val: Vec<u8> = []
     let fam_dropped: bool = false
     let mp_reach_nlri: bool = false
+    // IPv4 routes of MP_REACH_NLRI, not decoded yet: they go behind those of the NLRI field.
+    let mp_v4: Vec<u8> = []
     let as4_seen: bool = false
 
     while ar.remaining() > 0u64 {
@@ -1740,6 +1893,15 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             let nh_vec: Vec<u8> = nh_raw.to_vec()
             let .Some(_) = mpr.u8() else { fail DecodeError.BadUpdate { subcode: 1u8 } } // reserved
             mp_reach_nlri = mpr.remaining() > 0u64
+            if opts.ext_nh_v4 && afi == AFI_IPV4 && safi == SAFI_UNICAST {
+                // RFC 8950 §3: the length tells the address family of the next hop.
+                if nh_len != 4u8 && nh_len != 16u8 && nh_len != 32u8 {
+                    fail DecodeError.BadUpdate { subcode: 1u8 }
+                }
+                if mp_reach_nlri { attrs.push(.MpNextHopV4(nh_vec)) }
+                mp_v4 = val[5u64 + nh_len.to_u64()..].to_vec()
+                continue
+            }
             if opts.families != 0u16 {
                 let fam: u8 = family_from_afi_safi(afi, safi)
                 if (opts.families & family_bit(fam)) != 0u16 {
@@ -1776,6 +1938,10 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
                     attrs.push(.MpUnreachFamily { family: fam, withdrawn: list.routes })
                     continue
                 }
+            }
+            if opts.ext_nh_v4 && afi == AFI_IPV4 && safi == SAFI_UNICAST && mpu.remaining() > 0u64 {
+                decode_mp_prefixes_v4(val[3u64..], opts.add_path_v4, mut withdrawn, mut withdrawn_path_ids)?
+                continue
             }
             let mp_wd: Vec<Ipv6Prefix> = []
             if afi == AFI_IPV6 && safi == SAFI_UNICAST {
@@ -1851,6 +2017,9 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
         }
         nlri.push(decode_prefix(mut r)?)
     }
+    let classic: u64 = nlri.len()
+    if !mp_v4.is_empty() { decode_mp_prefixes_v4(mp_v4.view_of(), opts.add_path_v4, mut nlri, mut nlri_path_ids)? }
+    let behind: u64 = nlri.len() - classic
     if opts.families != 0u16 {
         finish_family_reach(fam_reach, fam_reach_val, fam_dropped, mut attrs)?
     }
@@ -1870,9 +2039,9 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
             has_mp_nlri = true
         }
     }
-    let required: u64 = if !nlri.is_empty() {
+    let required: u64 = if classic > 0u64 {
         (1u64 << ATTR_ORIGIN.to_u64()) | (1u64 << ATTR_AS_PATH.to_u64()) | (1u64 << ATTR_NEXT_HOP.to_u64())
-    } else if has_mp_nlri {
+    } else if has_mp_nlri || behind > 0u64 {
         (1u64 << ATTR_ORIGIN.to_u64()) | (1u64 << ATTR_AS_PATH.to_u64())
     } else {
         0u64
@@ -1902,6 +2071,7 @@ fn decode_update(body: [u8], opts: WireOpts) -> UpdateMessage fails { DecodeErro
         nlri_path_ids,
         mp_reach_path_ids,
         mp_unreach_path_ids,
+        mp_v4: behind,
     }
 }
 

@@ -4,7 +4,7 @@ namespace bloodybgp
 fn rst_open(ip: u32, restarting: bool) -> BgpMessage {
     let o: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, ip, .Some(60u16), false, false)
     o.set_gr_forwarding(GR_UNICAST)
-    if restarting { o.set_gr_restarting() }
+    if restarting { o.set_gr_flag(GR_FLAG_RESTARTING) }
     .Open(o)
 }
 

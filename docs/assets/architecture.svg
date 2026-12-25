@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 830 590" width="830" height="590" role="img" aria-labelledby="arch-t arch-d">
+  <title id="arch-t">Architecture of BloodyBGP</title>
+  <desc id="arch-d">Peers send messages to a session. The routes go through the import policy to the route tables. The best routes go through the export policy and the send queue to the peers. The HTTP API, the gRPC API, and the settings control the tables. BFD, RPKI data, system routes, and the BMP feed connect to external systems.</desc>
+  <defs>
+    <linearGradient id="crimson" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#dc1f3a"/><stop offset="1" stop-color="#8c0c20"/></linearGradient>
+    <marker id="m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff6b81"/></marker>
+  </defs>
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; text-anchor: middle }
+    .t { font-size: 14px; font-weight: 600; fill: #fff }
+    .s { font-size: 12px; fill: #b9bccd }
+    .c { font-size: 12px; fill: #ffe3e7 }
+    .n { font-size: 12px; font-weight: 600; fill: #b9bccd }
+    .l { fill: none; stroke: #ff6b81; stroke-width: 1.6 }
+  </style>
+  <rect width="830" height="590" rx="16" fill="#0f1016"/>
+  <rect x="150" y="92" width="664" height="394" rx="14" fill="#1e2029" stroke="#8c0c20" stroke-width="1.5"/>
+  <text class="n" x="806" y="110" style="text-anchor:end">bloodybgp</text>
+  <rect x="166" y="16" width="160" height="50" rx="9" fill="#0f1016" stroke="#7d8198" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text class="t" x="246" y="37.5">bldctl</text>
+  <text class="s" x="246" y="55.5">HTTP clients, Prometheus</text>
+  <rect x="356" y="16" width="140" height="50" rx="9" fill="#0f1016" stroke="#7d8198" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text class="t" x="426" y="37.5">gobgp</text>
+  <text class="s" x="426" y="55.5">gRPC clients</text>
+  <rect x="536" y="16" width="250" height="50" rx="9" fill="#0f1016" stroke="#7d8198" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text class="t" x="661" y="37.5">Configuration file</text>
+  <text class="s" x="661" y="55.5">JSON</text>
+  <rect x="176" y="126" width="140" height="50" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="246" y="147.5">HTTP API</text>
+  <text class="s" x="246" y="165.5">JSON, metrics</text>
+  <rect x="356" y="126" width="140" height="50" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="426" y="147.5">gRPC API</text>
+  <text class="s" x="426" y="165.5">GoBGP v4 calls</text>
+  <rect x="536" y="126" width="250" height="50" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="661" y="147.5">Settings</text>
+  <text class="s" x="661" y="165.5">checked before use</text>
+  <path class="l" d="M246 70V122" marker-start="url(#m)" marker-end="url(#m)"/>
+  <path class="l" d="M426 70V122" marker-start="url(#m)" marker-end="url(#m)"/>
+  <path class="l" d="M661 68V122" marker-end="url(#m)"/>
+  <path class="l" d="M246 176V206H661M426 176V206"/>
+  <path class="l" d="M661 176V230" marker-end="url(#m)"/>
+  <rect x="16" y="236" width="104" height="226" rx="9" fill="#0f1016" stroke="#7d8198" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text class="t" x="68" y="345.5">BGP peers</text>
+  <text class="s" x="68" y="363.5">routers</text>
+  <rect x="176" y="240" width="140" height="58" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="246" y="265.5">Send queue</text>
+  <text class="s" x="246" y="283.5">groups routes</text>
+  <rect x="356" y="240" width="140" height="58" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="426" y="265.5">Export policy</text>
+  <text class="s" x="426" y="283.5">for each peer</text>
+  <rect x="176" y="320" width="140" height="58" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="246" y="345.5">Session</text>
+  <text class="s" x="246" y="363.5">messages, timers</text>
+  <rect x="356" y="320" width="140" height="58" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="426" y="345.5">Import policy</text>
+  <text class="s" x="426" y="363.5">for each peer</text>
+  <rect x="536" y="236" width="250" height="146" rx="9" fill="url(#crimson)" stroke="#ff6b81" stroke-width="1.3"/>
+  <text class="t" x="661" y="280">Route tables</text>
+  <text class="c" x="661" y="298">IPv4, IPv6, L3VPN, EVPN</text>
+  <text class="c" x="661" y="315">Flowspec, BGP-LS</text>
+  <text class="c" x="661" y="332">VRFs, route server</text>
+  <text class="c" x="661" y="349">best route selection</text>
+  <path class="l" d="M534 269H500" marker-end="url(#m)"/>
+  <path class="l" d="M354 269H320" marker-end="url(#m)"/>
+  <path class="l" d="M174 269H124" marker-end="url(#m)"/>
+  <path class="l" d="M122 349H172" marker-end="url(#m)"/>
+  <path class="l" d="M318 349H352" marker-end="url(#m)"/>
+  <path class="l" d="M498 349H532" marker-end="url(#m)"/>
+  <rect x="176" y="412" width="140" height="50" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="246" y="433.5">BFD</text>
+  <text class="s" x="246" y="451.5">finds failures</text>
+  <rect x="356" y="412" width="140" height="50" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="426" y="433.5">RPKI data</text>
+  <text class="s" x="426" y="451.5">ROAs</text>
+  <rect x="536" y="412" width="118" height="50" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="595" y="442">System routes</text>
+  <rect x="668" y="412" width="118" height="50" rx="9" fill="#2a2c3a" stroke="#4a4d61" stroke-width="1.3"/>
+  <text class="t" x="727" y="442">BMP feed</text>
+  <path class="l" d="M246 410V382" marker-end="url(#m)"/>
+  <path class="l" d="M426 410V382" marker-end="url(#m)"/>
+  <path class="l" d="M595 408V386" marker-start="url(#m)" marker-end="url(#m)"/>
+  <path class="l" d="M727 384V408" marker-end="url(#m)"/>
+  <path class="l" d="M172 437H124" marker-start="url(#m)" marker-end="url(#m)"/>
+  <rect x="366" y="524" width="120" height="46" rx="9" fill="#0f1016" stroke="#7d8198" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text class="t" x="426" y="552">RPKI caches</text>
+  <rect x="536" y="524" width="118" height="46" rx="9" fill="#0f1016" stroke="#7d8198" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text class="t" x="595" y="552">Linux kernel</text>
+  <rect x="668" y="524" width="118" height="46" rx="9" fill="#0f1016" stroke="#7d8198" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text class="t" x="727" y="552">BMP collectors</text>
+  <path class="l" d="M426 522V466" marker-end="url(#m)"/>
+  <path class="l" d="M595 520V466" marker-start="url(#m)" marker-end="url(#m)"/>
+  <path class="l" d="M727 464V520" marker-end="url(#m)"/>
+</svg>

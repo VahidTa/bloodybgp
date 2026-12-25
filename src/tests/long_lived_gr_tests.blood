@@ -1,0 +1,771 @@
+/// Long-Lived Graceful Restart (RFC 9494).
+namespace bloodybgp
+
+/// One hour, in milliseconds after `LL_DOWN`.
+const LL_HOUR_S: u32 = 3_600u32
+/// When the peer goes down in most tests, and when its restart time of 60 s is over.
+const LL_DOWN: u64 = 10_000u64
+const LL_START: u64 = 70_000u64
+
+const LL_STALE: u32 = COMMUNITY_LLGR_STALE
+
+/// OPEN with every family in both capabilities. `forwarding` has the F bits.
+fn ll_open(ip: u32, asn: u32, restart_s: u16, stale_s: u32, forwarding: u16) -> OpenMessage {
+    let o: OpenMessage = OpenMessage.new_with_caps(asn, 90u16, ip, .Some(restart_s), true, true)
+    o.add_families(ALL_FAMILIES)
+    o.set_gr_forwarding(forwarding)
+    o.add_long_lived(stale_s, ALL_FAMILIES, forwarding)
+    o
+}
+
+fn ll_cfg(ip: u32, asn: u32) -> PeerConfig {
+    let c: PeerConfig = fam_peer_cfg(ip, asn)
+    c.llgr_enabled = true
+    c.llgr_families = ALL_FAMILIES
+    c.llgr_stale_time = 86_400u32
+    c.flowspec_validate = false
+    c
+}
+
+fn ll_send(mut d: DaemonState, ip: u32, prefix: str, extra: Vec<PathAttr>, now: u64) fails { std.Malformed } {
+    let attrs: Vec<PathAttr> = [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]), .NextHop(ip)]
+    for a in extra { attrs.push(a.clone()) }
+    let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], attrs, nlri: [parse_prefix(prefix)?] }), now)
+}
+
+fn ll_send6(mut d: DaemonState, ip: u32, prefix: str, now: u64) fails { std.Malformed } {
+    let _ = d.on_peer_message(ip, .Update(UpdateMessage { withdrawn: [], nlri: [], attrs: [
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32] }]),
+        .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: parse_ipv6("2001:db8::2")?.to_bytes(), nlri: [parse_ipv6_prefix(prefix)?] },
+    ] }), now)
+}
+
+/// A daemon with peer 10.0.0.2 (AS 65002, restart time 60 s, stale time one hour) that sent one IPv4
+/// and one IPv6 route.
+fn ll_daemon() -> (DaemonState, u32) fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    assert d.add_peer(ll_cfg(a, 65002u32))
+    gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, LL_HOUR_S, 0u16), 1_000u64)
+    ll_send(mut d, a, "203.0.113.0/24", [], 1_010u64)?
+    ll_send6(mut d, a, "2001:db8:1::/48", 1_011u64)?
+    (d, a)
+}
+
+fn ll_best(d: DaemonState, prefix: str) -> Path fails { std.Malformed } {
+    match d.rib.best_path(parse_prefix(prefix)?) {
+        .Some(p) => p.clone(),
+        .None => fail std.Malformed { at: 0u64 },
+    }
+}
+
+/// What was queued for a peer about one IPv4 prefix, in order: announced with these communities, or
+/// withdrawn.
+fn ll_heard(mut d: DaemonState, ip: u32, prefix: str) -> Vec<Option<Vec<u32>>> fails { std.Malformed } {
+    let want: Prefix = parse_prefix(prefix)?
+    let out: Vec<Option<Vec<u32>>> = []
+    let (msgs, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(ip)
+    for m in msgs {
+        let .Update(u) = m else { continue }
+        if u.withdrawn.contains(want) { out.push(.None) }
+        if u.nlri.contains(want) { out.push(.Some(ll_communities(u))) }
+    }
+    out
+}
+
+fn ll_communities(u: UpdateMessage) -> Vec<u32> {
+    for a in u.attrs {
+        if a is .Communities(cs) { return cs.clone() }
+    }
+    []
+}
+
+fn ll_encode(o: OpenMessage) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message(.Open(o.clone()), true, mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// An OPEN message with these raw capabilities, as the decoder reads it.
+fn ll_decode(caps: Vec<u8>) -> OpenMessage fails { DecodeError } {
+    let o: OpenMessage = OpenMessage.new(65002u32, 90u16, 1u32)
+    o.capabilities = []
+    let raw: Vec<u8> = ll_encode(o)[0u64..28u64].to_vec()
+    raw.push((caps.len() + 2u64).to_u8())
+    raw.push(OPT_PARAM_CAPABILITY)
+    raw.push(caps.len().to_u8())
+    for b in caps { raw.push(b) }
+    raw[17u64] = raw.len().to_u8()
+    match decode_message_with_opts(raw.view_of(), fam_wire_opts())?.0 {
+        .Open(m) => m.clone(),
+        _ => o,
+    }
+}
+
+/// A Graceful Restart capability with 60 s and no families, followed by `more`.
+fn ll_with_gr(more: Vec<u8>) -> Vec<u8> {
+    let v: Vec<u8> = [CAP_GRACEFUL_RESTART, 2u8, 0u8, 60u8]
+    for b in more { v.push(b) }
+    v
+}
+
+test "RFC 9494: the capability on the wire" {
+    let o: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, 1u32, .Some(60u16), false, false)
+    o.add_families(family_bit(FAM_EVPN))
+    o.add_long_lived(0x0102_0304u32 & 0xff_ffffu32, ALL_FAMILIES, GR_V6_UNICAST)
+    let want: Vec<u8> = [
+        71u8, 21u8,
+        0u8, 1u8, 1u8, 0u8, 2u8, 3u8, 4u8,
+        0u8, 2u8, 1u8, 0x80u8, 2u8, 3u8, 4u8,
+        0u8, 25u8, 70u8, 0u8, 2u8, 3u8, 4u8,
+    ]
+    let raw: Vec<u8> = ll_encode(o)
+    assert raw[raw.len() - want.len()..raw.len()].to_vec() == want
+    match decode_message_with_opts(raw.view_of(), fam_wire_opts())?.0 {
+        .Open(back) => {
+            assert back == o
+            assert back.long_lived_offers() == .Some([
+                LongLivedOffer { family: GR_V4_UNICAST, forwarding: false, stale_s: 0x02_0304u32 },
+                LongLivedOffer { family: GR_V6_UNICAST, forwarding: true, stale_s: 0x02_0304u32 },
+                LongLivedOffer { family: family_bit(FAM_EVPN), forwarding: false, stale_s: 0x02_0304u32 },
+            ])
+        },
+        _ => fail std.Malformed { at: 0u64 },
+    }
+    // With all families the whole OPEN still fits in the one-octet lengths.
+    let full: OpenMessage = ll_open(1u32, 65002u32, 60u16, LLGR_STALE_TIME_MAX, ALL_FAMILIES)
+    match decode_message_with_opts(ll_encode(full).view_of(), fam_wire_opts())?.0 {
+        .Open(back) => assert back == full,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "RFC 9494: malformed and unusual capabilities" {
+    assert ll_decode(ll_with_gr([]))?.long_lived_offers() is .None
+    // Nothing in it: the peer only helps others.
+    assert ll_decode(ll_with_gr([71u8, 0u8]))?.long_lived_offers() == .Some([])
+    // Reserved flags are ignored, and so is a family that we do not know.
+    assert ll_decode(ll_with_gr([71u8, 14u8, 0u8, 1u8, 1u8, 0x7fu8, 0u8, 0u8, 9u8, 0u8, 99u8, 1u8, 0x80u8, 0u8, 0u8, 9u8]))?.long_lived_offers()
+        == .Some([LongLivedOffer { family: GR_V4_UNICAST, forwarding: false, stale_s: 9u32 }])
+    // A length that is not a multiple of 7.
+    for n in 1u8..30u8 {
+        if n % 7u8 == 0u8 { continue }
+        let bad: Vec<u8> = [71u8, n]
+        for _ in 0u8..n { bad.push(1u8) }
+        assert ll_decode(ll_with_gr(bad))?.long_lived_offers() is .None
+    }
+    // The last instance counts.
+    assert ll_decode(ll_with_gr([71u8, 7u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 9u8, 71u8, 0u8]))?.long_lived_offers() == .Some([])
+    // Without Graceful Restart it does not exist (section 4.5).
+    assert ll_decode([71u8, 7u8, 0u8, 1u8, 1u8, 0x80u8, 0u8, 0u8, 9u8])?.long_lived_offers() is .None
+    // Our own is sent only when it is on, and only with Graceful Restart.
+    for gr_on in [true, false] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        let a: u32 = parse_ipv4("10.0.0.2")?
+        let c: PeerConfig = ll_cfg(a, 65002u32)
+        c.gr_enabled = gr_on
+        assert d.add_peer(c)
+        let .Open(o) = d.on_peer_connected(a, 1u64)[0u64] else { fail std.Malformed { at: 0u64 } }
+        let count: u64 = 0u64
+        for cap in o.capabilities {
+            if cap is .LongLivedGracefulRestart(list) {
+                count += list.len()
+                for e in list { assert e.stale_time == 86_400u32 && e.flags == 0u8 }
+            }
+        }
+        assert count == (if gr_on { 8u64 } else { 0u64 })
+    }
+}
+
+test "RFC 9494: after the restart time the routes stay with LLGR_STALE until the stale time ends" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    d.on_peer_disconnected(a, LL_DOWN)
+    d.sweep_expired_gr(LL_START - 1u64)
+    assert ll_best(d, "203.0.113.0/24")?.communities.is_empty()
+    assert !ll_best(d, "203.0.113.0/24")?.least_preferred
+    d.sweep_expired_gr(LL_START)
+    let p: Path = ll_best(d, "203.0.113.0/24")?
+    assert p.stale && p.least_preferred && p.communities == [LL_STALE]
+    let p6: Ipv6Path = d.rib.loc_rib_v6()[0u64].clone()
+    assert p6.stale && p6.least_preferred && p6.communities == [LL_STALE]
+    assert peer_to_summary(d.peers[0u64]).llgr_stale_families.len() == 8u64
+    // Ticks do not start the timer again.
+    d.sweep_expired_gr(LL_START + 1_000_000u64)
+    d.sweep_expired_gr(LL_START + 3_600_000u64 - 1u64)
+    assert gr_counts(d) == (1u64, 1u64)
+    d.sweep_expired_gr(LL_START + 3_600_000u64)
+    assert gr_counts(d) == (0u64, 0u64)
+    assert !d.peers[0u64].gr_active
+    assert peer_to_summary(d.peers[0u64]).llgr_stale_families.is_empty()
+}
+
+test "RFC 9494: which stale time counts, and when there is none" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    // (ours, the peer's, what counts), in seconds.
+    for t in [(100u32, 500u32, 100u32), (500u32, 100u32, 100u32), (500u32, 0u32, 0u32)] {
+        let (d, _): (DaemonState, u32) = ll_daemon()?
+        d.on_peer_disconnected(a, 1_500u64)
+        d.peers[0u64].config.llgr_stale_time = t.0
+        gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, t.1, ALL_FAMILIES), 2_000u64)
+        ll_send(mut d, a, "203.0.113.0/24", [], 2_010u64)?
+        d.on_peer_disconnected(a, LL_DOWN)
+        d.sweep_expired_gr(LL_START)
+        assert d.rib.prefix_count() == (if t.2 == 0u32 { 0u64 } else { 1u64 })
+        if t.2 != 0u32 {
+            d.sweep_expired_gr(LL_START + 99_999u64)
+            assert d.rib.prefix_count() == 1u64
+            d.sweep_expired_gr(LL_START + 100_000u64)
+            assert d.rib.prefix_count() == 0u64
+        }
+    }
+    // Either side without the capability: only Graceful Restart applies.
+    let (e, _): (DaemonState, u32) = ll_daemon()?
+    e.peers[0u64].config.llgr_enabled = false
+    e.on_peer_disconnected(a, 1_500u64)
+    gr_connect(mut e, a, ll_open(a, 65002u32, 60u16, LL_HOUR_S, ALL_FAMILIES), 2_000u64)
+    e.on_peer_disconnected(a, LL_DOWN)
+    e.sweep_expired_gr(LL_START)
+    assert gr_counts(e) == (0u64, 0u64)
+    let (f, _): (DaemonState, u32) = ll_daemon()?
+    f.on_peer_disconnected(a, 1_500u64)
+    gr_connect(mut f, a, fam_open_msg(a, 65002u32, ALL_FAMILIES), 2_000u64)
+    f.on_peer_disconnected(a, LL_DOWN)
+    f.sweep_expired_gr(LL_START)
+    assert gr_counts(f) == (0u64, 0u64)
+}
+
+test "RFC 9494: the operator names the address families" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let cfg: PeerConfig = ll_cfg(a, 65002u32)
+    cfg.llgr_families = GR_V6_UNICAST | family_bit(FAM_EVPN)
+    assert d.add_peer(cfg)
+    let .Open(o) = d.on_peer_connected(a, 1_000u64)[0u64] else { fail std.Malformed { at: 0u64 } }
+    let offered: Vec<u16> = []
+    for x in o.long_lived_offers() ?? [] { offered.push(x.family) }
+    assert offered == [GR_V6_UNICAST, family_bit(FAM_EVPN)]
+    d.on_peer_disconnected(a, 1_001u64)
+    // The peer offers all families, but only the named ones stay after the restart time.
+    gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, LL_HOUR_S, 0u16), 1_100u64)
+    ll_send(mut d, a, "203.0.113.0/24", [], 1_110u64)?
+    ll_send6(mut d, a, "2001:db8:1::/48", 1_111u64)?
+    d.on_peer_disconnected(a, LL_DOWN)
+    assert gr_counts(d) == (1u64, 1u64)
+    d.sweep_expired_gr(LL_START)
+    assert gr_counts(d) == (0u64, 1u64)
+
+    // Nothing is on without naming a family, and a family that is not in use is an error.
+    let r: AddPeerRequest = AddPeerRequest { peer_ip: "10.0.0.9", remote_as: 65002u32, gr_enabled: true, llgr_enabled: true }
+    assert peer_config_from_request(r) is .Err((_, _))
+    r.llgr_families = ["ipv4", "l2vpn-evpn"]
+    assert peer_config_from_request(r) is .Err((_, _))
+    r.families = ["l2vpn-evpn"]
+    let named: PeerConfig = match peer_config_from_request(r) {
+        .Ok(c) => c.clone(),
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    assert named.llgr_families == GR_V4_UNICAST | family_bit(FAM_EVPN)
+    assert peer_config_to_request(named).llgr_families == ["ipv4", "l2vpn-evpn"]
+    r.llgr_families = ["ipv5"]
+    assert peer_config_from_request(r) is .Err((_, _))
+    let change: UpdatePeerRequest = UpdatePeerRequest { llgr_families: .Some(["ipv6"]) }
+    assert d.merge_peer_update(named, change) is .Ok(m) && m.llgr_families == GR_V6_UNICAST
+    assert d.merge_peer_update(named, UpdatePeerRequest { llgr_families: .Some([]) }) is .Err((_, _))
+}
+
+test "RFC 9494: without a restart time the long-lived phase begins at once" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    // The restart time is zero, or the Graceful Restart capability leaves the family out.
+    let zero: OpenMessage = ll_open(a, 65002u32, 0u16, LL_HOUR_S, 0u16)
+    let absent: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, a, .None, false, false)
+    absent.capabilities.push(.GracefulRestart { restart_flags: 0u8, restart_time: 60u16, afis: [GrAfiState { afi: AFI_IPV6, safi: SAFI_UNICAST, flags: 0u8 }] })
+    absent.add_long_lived(LL_HOUR_S, ALL_FAMILIES, 0u16)
+    for i in 0u64..2u64 {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        assert d.add_peer(ll_cfg(a, 65002u32))
+        gr_connect(mut d, a, if i == 0u64 { zero.clone() } else { absent.clone() }, 1_000u64)
+        ll_send(mut d, a, "203.0.113.0/24", [], 1_010u64)?
+        ll_send6(mut d, a, "2001:db8:1::/48", 1_011u64)?
+        d.on_peer_disconnected(a, LL_DOWN)
+        assert ll_best(d, "203.0.113.0/24")?.communities == [LL_STALE]
+        assert d.rib.loc_rib_v6()[0u64].least_preferred == (i == 0u64)
+        d.sweep_expired_gr(LL_DOWN + 3_600_000u64)
+        assert d.rib.prefix_count() == 0u64
+    }
+}
+
+test "RFC 9494: routes with NO_LLGR are not kept" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    ll_send(mut d, a, "198.51.100.0/24", [.Communities([5u32, COMMUNITY_NO_LLGR])], 1_020u64)?
+    d.on_peer_disconnected(a, LL_DOWN)
+    // Graceful Restart itself does not care.
+    assert d.rib.prefix_count() == 2u64
+    d.sweep_expired_gr(LL_START)
+    assert d.rib.prefix_count() == 1u64
+    assert ll_best(d, "203.0.113.0/24")?.communities == [LL_STALE]
+}
+
+test "RFC 9494: a long-lived stale route loses against any other route, and wins over none" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    assert d.add_peer(fam_peer_cfg(b, 65001u32))
+    gr_connect(mut d, b, fam_open_msg(b, 65001u32, ALL_FAMILIES), 1_100u64)
+    // Worse in every step of best path selection.
+    let worse: UpdateMessage = UpdateMessage { withdrawn: [], nlri: [parse_prefix("203.0.113.0/24")?], attrs: [
+        .Origin(.Incomplete), .AsPath([AsPathSegment { is_set: false, asns: [65009u32, 65008u32, 65007u32] }]), .NextHop(b), .Med(900u32), .LocalPref(1u32),
+    ] }
+    let _ = d.on_peer_message(b, .Update(worse.clone()), 1_110u64)
+    d.on_peer_disconnected(a, LL_DOWN)
+    assert ll_best(d, "203.0.113.0/24")?.peer_ip == a
+    d.sweep_expired_gr(LL_START)
+    assert ll_best(d, "203.0.113.0/24")?.peer_ip == b
+    // The stale one is still there and takes over when the other goes.
+    let _ = d.on_peer_message(b, .Update(UpdateMessage { withdrawn: [parse_prefix("203.0.113.0/24")?], attrs: [], nlri: [] }), LL_START + 1u64)
+    assert ll_best(d, "203.0.113.0/24")?.peer_ip == a
+    let _ = d.on_peer_message(b, .Update(worse.clone()), LL_START + 2u64)
+    assert ll_best(d, "203.0.113.0/24")?.peer_ip == b
+    // A route that cannot be reached is still worse than a stale one (section 5).
+    let mine: Path = ll_best(d, "203.0.113.0/24")?
+    mine.nh_unusable = true
+    let stale: Path = mine.clone()
+    stale.nh_unusable = false
+    stale.least_preferred = true
+    assert compare_paths(stale, mine) is .Less
+}
+
+test "RFC 9494: the peer comes back during the long-lived phase" {
+    let a: u32 = parse_ipv4("10.0.0.2")?
+    for case in 0u64..6u64 {
+        let (d, _): (DaemonState, u32) = ll_daemon()?
+        ll_send(mut d, a, "198.51.100.0/24", [], 1_020u64)?
+        d.on_peer_disconnected(a, LL_DOWN)
+        d.sweep_expired_gr(LL_START)
+        assert d.rib.prefix_count() == 2u64
+        let open: OpenMessage = match case {
+            0u64 => ll_open(a, 65002u32, 60u16, LL_HOUR_S, ALL_FAMILIES),
+            // F bits clear, family missing, capability missing: section 4.2 says flush.
+            1u64 => ll_open(a, 65002u32, 60u16, LL_HOUR_S, ALL_FAMILIES ^ GR_V4_UNICAST),
+            2u64 => {
+                let o: OpenMessage = gr_open(a, GR_UNICAST)
+                o.capabilities.push(.LongLivedGracefulRestart([LongLivedAfiState { afi: AFI_IPV6, safi: SAFI_UNICAST, flags: GR_FLAG_FORWARDING, stale_time: 10u32 }]))
+                o
+            },
+            3u64 => gr_open(a, GR_UNICAST),
+            // The Graceful Restart capability has the family, but says that it was not preserved.
+            4u64 => {
+                let o: OpenMessage = OpenMessage.new_with_caps(65002u32, 90u16, a, .Some(60u16), true, true)
+                o.set_gr_forwarding(GR_V6_UNICAST)
+                o.add_long_lived(LL_HOUR_S, ALL_FAMILIES, ALL_FAMILIES)
+                o
+            },
+            _ => OpenMessage.new(65002u32, 90u16, a),
+        }
+        gr_connect(mut d, a, open, LL_START + 100u64)
+        if case != 0u64 {
+            assert d.rib.prefix_count() == 0u64
+            // IPv6 was preserved in the cases 1, 2 and 4.
+            assert d.rib.v6_prefix_count() == (if case <= 2u64 || case == 4u64 { 1u64 } else { 0u64 })
+            continue
+        }
+        // Still least preferred until the peer sends the route again.
+        assert d.rib.prefix_count() == 2u64
+        ll_send(mut d, a, "203.0.113.0/24", [], LL_START + 200u64)?
+        let p: Path = ll_best(d, "203.0.113.0/24")?
+        assert !p.stale && !p.least_preferred && p.communities.is_empty()
+        assert ll_best(d, "198.51.100.0/24")?.least_preferred
+        // The wait for End-of-RIB does not cut the Long-Lived Stale Time short.
+        d.sweep_expired_gr(LL_START + 1_000_000u64)
+        assert d.rib.prefix_count() == 2u64
+        let _ = d.on_peer_message(a, .Update(UpdateMessage.eor_v4()), LL_START + 1_000_001u64)
+        assert gr_counts(d) == (1u64, 1u64)
+        // Synchronized: the old timer is gone for IPv4, and ends for IPv6.
+        d.sweep_expired_gr(LL_START + 3_600_000u64)
+        assert gr_counts(d) == (1u64, 0u64)
+    }
+}
+
+test "RFC 9494: the stale timer runs on over new sessions and further resets" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    ll_send(mut d, a, "198.51.100.0/24", [], 1_020u64)?
+    d.on_peer_disconnected(a, LL_DOWN)
+    d.sweep_expired_gr(LL_START)
+    gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, 7_200u32, ALL_FAMILIES), 100_000u64)
+    ll_send(mut d, a, "203.0.113.0/24", [], 100_010u64)?
+    // Gone again before End-of-RIB: what was stale stays (section 4.2), and the new route gets its own
+    // restart time first.
+    d.on_peer_disconnected(a, 110_000u64)
+    assert peer_to_summary(d.peers[0u64]).llgr_stale_families.len() == 8u64
+    d.sweep_expired_gr(169_999u64)
+    assert ll_best(d, "198.51.100.0/24")?.least_preferred
+    assert !ll_best(d, "203.0.113.0/24")?.least_preferred && ll_best(d, "203.0.113.0/24")?.stale
+    d.sweep_expired_gr(170_000u64)
+    assert ll_best(d, "203.0.113.0/24")?.communities == [LL_STALE]
+    assert ll_best(d, "198.51.100.0/24")?.communities == [LL_STALE]
+    // Neither the reset nor the longer time in the second OPEN moved the end.
+    d.sweep_expired_gr(LL_START + 3_600_000u64 - 1u64)
+    assert d.rib.prefix_count() == 2u64
+    d.sweep_expired_gr(LL_START + 3_600_000u64)
+    assert d.rib.prefix_count() == 0u64
+}
+
+test "RFC 9494: a stale time that ends while the peer sends again" {
+    for synced in [false, true] {
+        let (d, a): (DaemonState, u32) = ll_daemon()?
+        ll_send(mut d, a, "198.51.100.0/24", [], 1_020u64)?
+        d.on_peer_disconnected(a, LL_DOWN)
+        d.sweep_expired_gr(LL_START)
+        let end: u64 = LL_START + 3_600_000u64
+        gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, LL_HOUR_S, ALL_FAMILIES), end - 100u64)
+        ll_send(mut d, a, "203.0.113.0/24", [], end - 90u64)?
+        d.sweep_expired_gr(end)
+        assert d.rib.prefix_count() == 1u64
+        if synced { let _ = d.on_peer_message(a, .Update(UpdateMessage.eor_v4()), end + 10u64) }
+        // Not synchronized: nothing is kept a second time.
+        d.on_peer_disconnected(a, end + 20u64)
+        assert d.rib.prefix_count() == (if synced { 1u64 } else { 0u64 })
+        // That was for this one time.
+        gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, LL_HOUR_S, ALL_FAMILIES), end + 30u64)
+        ll_send(mut d, a, "203.0.113.0/24", [], end + 40u64)?
+        d.on_peer_disconnected(a, end + 50u64)
+        assert d.rib.prefix_count() == 1u64
+    }
+}
+
+test "RFC 9494: only neighbors with the capability get long-lived stale routes" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    let (b, c, x): (u32, u32, u32) = (parse_ipv4("10.0.0.3")?, parse_ipv4("10.0.0.4")?, parse_ipv4("10.0.0.5")?)
+    // b supports it, c does not, x supports it and gets all paths (ADD-PATH).
+    assert d.add_peer(ll_cfg(b, 65003u32))
+    assert d.add_peer(ll_cfg(c, 65004u32))
+    let many: PeerConfig = ll_cfg(x, 65005u32)
+    many.add_path_send = true
+    assert d.add_peer(many)
+    let helper: OpenMessage = fam_open_msg(b, 65003u32, ALL_FAMILIES)
+    helper.capabilities.push(.LongLivedGracefulRestart([]))
+    gr_connect(mut d, b, helper, 1_100u64)
+    gr_connect(mut d, c, fam_open_msg(c, 65004u32, ALL_FAMILIES), 1_200u64)
+    gr_connect(mut d, x, ll_open(x, 65005u32, 60u16, LL_HOUR_S, 0u16), 1_300u64)
+    // Someone else has a worse route for one of the prefixes.
+    ll_send(mut d, c, "198.51.100.0/24", [], 1_400u64)?
+    ll_send(mut d, a, "198.51.100.0/24", [.Communities([7u32])], 1_401u64)?
+    for ip in [b, c, x] { let _ = d.drain_peer_outbox(ip) }
+
+    d.on_peer_disconnected(a, LL_DOWN)
+    // Staleness itself is not news.
+    for ip in [b, c, x] { assert ll_heard(mut d, ip, "203.0.113.0/24")?.is_empty() }
+    d.sweep_expired_gr(LL_START)
+    let listed: Vec<RouteView> = d.list_peer_adj_out(c, "ipv4") ?? []
+    assert listed.is_empty()
+    assert ll_heard(mut d, c, "203.0.113.0/24")? == [.None]
+    let (at_b, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    let marks: Vec<Vec<u32>> = []
+    for m in at_b {
+        if m is .Update(u) && !u.nlri.is_empty() { marks.push(ll_communities(u)) }
+    }
+    // The stale route, and the fresh one that is best now.
+    assert marks == [[LL_STALE], []] || marks == [[], [LL_STALE]]
+    // The ADD-PATH neighbor sees the changed mark on the route that is not the best one.
+    let seen: Vec<Vec<u32>> = []
+    let (at_x, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(x)
+    for m in at_x {
+        if m is .Update(u) && u.nlri.contains(parse_prefix("198.51.100.0/24")?) { seen.push(ll_communities(u)) }
+    }
+    assert seen == [[], [7u32, LL_STALE]]
+    // A neighbor without the capability that connects now does not get it either.
+    d.on_peer_disconnected(c, LL_START + 10u64)
+    let sent: Vec<BgpMessage> = fam_up(mut d, c, 65004u32, ALL_FAMILIES, LL_START + 20u64)
+    for m in sent {
+        if m is .Update(u) { assert !u.nlri.contains(parse_prefix("203.0.113.0/24")?) }
+    }
+    // The end of the stale time withdraws it everywhere.
+    d.sweep_expired_gr(LL_START + 3_600_000u64)
+    assert ll_heard(mut d, b, "203.0.113.0/24")? == [.None]
+}
+
+test "RFC 9494: an ADD-PATH neighbor learns the mark of a route that is only second best" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    let (b, x, y): (u32, u32, u32) = (parse_ipv4("10.0.0.3")?, parse_ipv4("10.0.0.5")?, parse_ipv4("10.0.0.6")?)
+    assert d.add_peer(ll_cfg(b, 65003u32))
+    let many: PeerConfig = ll_cfg(x, 65005u32)
+    many.add_path_send = true
+    assert d.add_peer(many)
+    let plain: PeerConfig = ll_cfg(y, 65006u32)
+    plain.add_path_send = true
+    assert d.add_peer(plain)
+    gr_connect(mut d, b, ll_open(b, 65003u32, 60u16, LL_HOUR_S, 0u16), 1_100u64)
+    gr_connect(mut d, x, ll_open(x, 65005u32, 60u16, LL_HOUR_S, 0u16), 1_300u64)
+    gr_connect(mut d, y, OpenMessage.new_with_caps(65006u32, 90u16, y, .Some(60u16), true, true), 1_350u64)
+    // b is better already, so the best route does not change.
+    ll_send(mut d, a, "203.0.113.0/24", [.Med(9u32)], 1_400u64)?
+    ll_send(mut d, b, "203.0.113.0/24", [.Med(1u32)], 1_401u64)?
+    assert ll_best(d, "203.0.113.0/24")?.peer_ip == b
+    let _ = d.drain_peer_outbox(x)
+    let _ = d.drain_peer_outbox(y)
+    d.on_peer_disconnected(a, LL_DOWN)
+    d.sweep_expired_gr(LL_START)
+    assert ll_heard(mut d, x, "203.0.113.0/24")? == [.Some([]), .Some([LL_STALE])]
+    // The same without the capability: that path is withdrawn, the other one stays.
+    let at_y: Vec<Option<Vec<u32>>> = ll_heard(mut d, y, "203.0.113.0/24")?
+    assert at_y.contains(.None) && !at_y.contains(.Some([LL_STALE]))
+}
+
+test "RFC 9494: routes received with LLGR_STALE" {
+    // Depreferred only if we told the peer that we support it (section 4.3).
+    for on in [true, false] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        let (a, b): (u32, u32) = (parse_ipv4("10.0.0.2")?, parse_ipv4("10.0.0.3")?)
+        let cfg: PeerConfig = ll_cfg(a, 65002u32)
+        cfg.llgr_enabled = on
+        assert d.add_peer(cfg)
+        assert d.add_peer(fam_peer_cfg(b, 65003u32))
+        gr_connect(mut d, a, fam_open_msg(a, 65002u32, ALL_FAMILIES), 1_000u64)
+        gr_connect(mut d, b, fam_open_msg(b, 65003u32, ALL_FAMILIES), 1_100u64)
+        ll_send(mut d, b, "203.0.113.0/24", [], 1_200u64)?
+        ll_send(mut d, a, "203.0.113.0/24", [.Communities([LL_STALE])], 1_201u64)?
+        // a has the lower router ID, so it wins unless it is depreferred.
+        assert ll_best(d, "203.0.113.0/24")?.peer_ip == (if on { b } else { a })
+        ll_send(mut d, a, "203.0.113.0/24", [], 1_202u64)?
+        assert ll_best(d, "203.0.113.0/24")?.peer_ip == a
+        // Same for the other families.
+        let _ = d.on_peer_message(b, .Update(fam_vpn_update([65003u32], "10.1.0.0/16", 5u32, [])?), 1_300u64)
+        let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.1.0.0/16", 5u32, [.Communities([LL_STALE])])?), 1_301u64)
+        assert d.family_routes(FAM_VPNV4)[0u64].peer_ip == (if on { b } else { a })
+    }
+}
+
+test "RFC 9494: policy cannot take LLGR_STALE away" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    let b: u32 = parse_ipv4("10.0.0.3")?
+    d.policy.upsert_policy(RoutePolicy { name: "clean", statements: [PolicyStatement {
+        name: "s", conditions: [], disposition: .Accept,
+        actions: PolicyActions { community_actions: [CommunityAction { kind: .Replace, communities: [9u32] }] },
+    }] })?
+    let cfg: PeerConfig = ll_cfg(b, 65003u32)
+    cfg.export_policies = ["clean"]
+    assert d.add_peer(cfg)
+    gr_connect(mut d, b, ll_open(b, 65003u32, 60u16, LL_HOUR_S, 0u16), 1_100u64)
+    assert d.set_peer_policy(a, ["clean"], [], true, true) is .Ok(true)
+    let _ = d.drain_peer_outbox(b)
+    // Received with the mark: import policy removes it, but it stays least preferred and gets it back.
+    ll_send(mut d, a, "198.51.100.0/24", [.Communities([LL_STALE])], 1_200u64)?
+    assert ll_best(d, "198.51.100.0/24")?.least_preferred
+    assert ll_heard(mut d, b, "198.51.100.0/24")? == [.Some([9u32, LL_STALE])]
+    // Marked by us.
+    d.on_peer_disconnected(a, LL_DOWN)
+    d.sweep_expired_gr(LL_START)
+    assert ll_heard(mut d, b, "203.0.113.0/24")? == [.Some([9u32, LL_STALE])]
+}
+
+test "RFC 9494: the other address families" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let (a, b, c): (u32, u32, u32) = (parse_ipv4("10.0.0.2")?, parse_ipv4("10.0.0.3")?, parse_ipv4("10.0.0.4")?)
+    for p in [ll_cfg(a, 65002u32), ll_cfg(b, 65003u32), ll_cfg(c, 65004u32)] { assert d.add_peer(p.clone()) }
+    gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, LL_HOUR_S, 0u16), 1_000u64)
+    gr_connect(mut d, b, ll_open(b, 65003u32, 60u16, LL_HOUR_S, 0u16), 1_100u64)
+    gr_connect(mut d, c, fam_open_msg(c, 65004u32, ALL_FAMILIES), 1_200u64)
+    let all: [str; 6] = [VEC_VPNV4, VEC_VPNV6, VEC_EVPN, VEC_FLOW4, VEC_FLOW6, VEC_LS]
+    for v in all { let _ = d.on_peer_message(a, .Update(fam_decode(v)?), 1_300u64) }
+    let _ = d.on_peer_message(a, .Update(fam_vpn_update([65002u32], "10.9.0.0/16", 5u32, [.Communities([COMMUNITY_NO_LLGR])])?), 1_301u64)
+    let before: Vec<u64> = []
+    for f in 1u8..=FAM_COUNT {
+        before.push(d.family_routes(f).len())
+        assert before[f.to_u64() - 1u64] > 0u64
+    }
+    let _ = fam_sent(mut d, b)
+    let _ = fam_sent(mut d, c)
+    d.on_peer_disconnected(a, LL_DOWN)
+    d.sweep_expired_gr(LL_START)
+    let total: u64 = 0u64
+    for f in 1u8..=FAM_COUNT {
+        let now: Vec<FamilyPath> = d.family_routes(f)
+        // The route with NO_LLGR is gone.
+        assert now.len() == before[f.to_u64() - 1u64] - (if f == FAM_VPNV4 { 1u64 } else { 0u64 })
+        for p in now { assert p.stale && p.least_preferred && p.communities.contains(LL_STALE) }
+        for p in d.family_adj_out(b, f) { assert p.communities.contains(LL_STALE) }
+        assert d.family_adj_out(c, f).is_empty()
+        total += now.len()
+    }
+    let (b_up, b_down): (Vec<str>, Vec<str>) = fam_sent(mut d, b)
+    let (c_up, c_down): (Vec<str>, Vec<str>) = fam_sent(mut d, c)
+    assert b_up.len() == total && b_down.len() == 1u64
+    assert c_up.is_empty() && c_down.len() == total + 1u64
+    // One family comes back preserved, the rest does not.
+    gr_connect(mut d, a, ll_open(a, 65002u32, 60u16, LL_HOUR_S, family_bit(FAM_EVPN)), LL_START + 10u64)
+    for f in 1u8..=FAM_COUNT { assert d.family_routes(f).is_empty() == (f != FAM_EVPN) }
+    d.sweep_expired_gr(LL_START + 3_600_000u64 - 1u64)
+    assert !d.family_routes(FAM_EVPN).is_empty()
+    d.sweep_expired_gr(LL_START + 3_600_000u64)
+    assert d.fam_rib.is_empty()
+}
+
+fn ll_zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0u64..n { out.push(0u8) }
+    out
+}
+
+test "RFC 9494: a stale MAC route loses against an older sequence number, and in the tie of RFC 7432" {
+    let mac: FamilyPath = FamilyPath {
+        nlri: FamilyNlri { family: FAM_EVPN, key: [EVPN_MAC_IP], raw: ll_zeros(40u64) },
+        peer_ip: 1u32, peer_bgp_id: 1u32, is_ibgp: true, origin: .Igp, as_path: [], next_hop: [10u8, 0u8, 0u8, 1u8],
+        ext_communities: [ExtCommunity { raw: 0x0600_0000_0000_0009u64 }],
+    }
+    let old: FamilyPath = mac.clone()
+    old.peer_ip = 2u32
+    old.ext_communities = []
+    assert compare_family_paths(mac, old) is .Less
+    mac.least_preferred = true
+    assert compare_family_paths(mac, old) is .Greater
+    // Same sequence number, other segment, lower address: still not the winner.
+    let rival: FamilyPath = mac.clone()
+    rival.peer_ip = 3u32
+    rival.least_preferred = false
+    rival.next_hop = [10u8, 0u8, 0u8, 9u8]
+    rival.nlri.raw[12u64] = 7u8
+    let list: Vec<FamilyPath> = [mac, rival]
+    sort_family_paths(mut list)
+    assert list[0u64].peer_ip == 3u32
+}
+
+test "RFC 9494: the operator ends the long-lived phase" {
+    let (d, a): (DaemonState, u32) = ll_daemon()?
+    d.on_peer_disconnected(a, LL_DOWN)
+    d.sweep_expired_gr(LL_START)
+    assert d.disable_peer(a, LL_START + 1u64)
+    assert gr_counts(d) == (0u64, 0u64)
+    assert d.peers[0u64].long_lived.running() == 0u16
+    let (e, _): (DaemonState, u32) = ll_daemon()?
+    e.on_peer_disconnected(a, LL_DOWN)
+    e.sweep_expired_gr(LL_START)
+    e.set_peer_remote_as(a, 65077u32, LL_START + 1u64)
+    assert gr_counts(e) == (0u64, 0u64)
+    assert e.peers[0u64].long_lived == LongLivedState {}
+    // A Hard Reset or a plain NOTIFICATION never starts it.
+    let (f, _): (DaemonState, u32) = ll_daemon()?
+    ntf_receive(mut f, a, ERR_CEASE, 4u8, [], LL_DOWN)
+    assert gr_counts(f) == (0u64, 0u64)
+}
+
+/// Pseudo-random number below `max`.
+fn ll_next(mut seed: u64, max: u64) -> u64 {
+    seed = (seed * 1_103_515_245u64 + 12_345u64) & 0x7fff_ffffu64
+    (seed >> 8u64) % max
+}
+
+test "RFC 9494: a big table shares its attributes and keeps its order in the long-lived phase" {
+    let t: UniTable<Prefix, u32> = UniTable.new()
+    let seed: u64 = 12_345u64
+    // Twelve peers, up to three attribute sets each, in batches.
+    for round in 0u64..400u64 {
+        let peer: u32 = (1u64 + ll_next(mut seed, 12u64)).to_u32()
+        let a: UniAttrs<u32> = UniAttrs {
+            next_hop: peer, is_ibgp: ll_next(mut seed, 2u64) == 0u64, peer_bgp_id: peer, local_pref: (100u64 + ll_next(mut seed, 2u64)).to_u32(), med: .Some(ll_next(mut seed, 3u64).to_u32()),
+            as_path: [AsPathSegment { is_set: false, asns: [(65000u64 + ll_next(mut seed, 3u64)).to_u32()] }],
+        }
+        let base: UniRoute = UniRoute.new(peer, 0u32, round, false)
+        base.least_preferred = ll_next(mut seed, 5u64) == 0u64
+        let b: RouteBatch = t.start_batch(base, move a)
+        for _ in 0u64..20u64 {
+            let _ = t.put(Prefix { addr: ll_next(mut seed, 60u64).to_u32() << 8u32, len: 24u8 }, b.base)
+        }
+        t.end_batch(b)
+        if round % 40u64 == 39u64 {
+            let p: u32 = (1u64 + ll_next(mut seed, 12u64)).to_u32()
+            let _ = t.mark_stale(p)
+            let had: u64 = t.count_from(p)
+            let _ = t.begin_long_lived(p)
+            assert t.count_from(p) == had
+            for at in t.routes_from(p) {
+                assert t.routes[at.to_u64()].least_preferred
+                assert t.attrs[t.routes[at.to_u64()].attrs.to_u64()].communities == [LL_STALE]
+            }
+        }
+        // Reference counts are exact, and every prefix is in the order of the reference algorithm.
+        let refs: Vec<u32> = []
+        for _ in 0u64..t.attrs.len() { refs.push(0u32) }
+        t.for_each { _p, r => refs[r.attrs.to_u64()] = refs[r.attrs.to_u64()] + 1u32 }
+        for i in 0u64..t.attrs.len() { assert t.attrs[i].refs == refs[i] }
+        for dest in 0u64..t.dests.len() {
+            let ids: Vec<u32> = t.routes_of(t.prefix_at(dest), .None, false)
+            let keys: Vec<RankKey> = []
+            for id in ids { keys.push(rank_key_of(t.routes[id.to_u64()])) }
+            let want: Vec<u64> = []
+            for i in 0u64..ids.len() { want.push(i) }
+            assert rank_order(keys) == want
+        }
+    }
+    // A route record did not get bigger for all this.
+    assert std.mem.size_of<UniRoute>() == 72u64
+}
+
+test "RFC 9494: configuration file, HTTP summary and gRPC" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    let cfg: DaemonConfig = export_daemon_config(d)
+    assert cfg.global.gr_stale_time == 360u16
+    cfg.global.gr_stale_time = 0u16
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Err(_)
+    cfg.global.gr_stale_time = 90u16
+    assert apply_daemon_config(mut d, cfg, 1u64) is .Ok(_)
+    assert d.gr_stale_time_s == 90u16
+    assert export_daemon_config(d).global.gr_stale_time == 90u16
+
+    let rid: u32 = parse_ipv4("10.0.0.1")?
+    let evpn: api.AfiSafi = api.AfiSafi {
+        config: .Some(api.AfiSafiConfig { family: .Some(tf_family(FAM_EVPN)) }),
+        long_lived_graceful_restart: .Some(api.LongLivedGracefulRestart { config: .Some(api.LongLivedGracefulRestartConfig { enabled: true, restart_time: 500u32 }) }),
+    }
+    let peer: api.Peer = tg_peer("10.0.0.2", 65002u32)
+    peer.graceful_restart = .Some(api.GracefulRestart { enabled: true, restart_time: 60u32, notification_enabled: true, longlived_enabled: true })
+    peer.afi_safis = [evpn.clone()]
+    let c: PeerConfig = grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)?.cfg
+    assert c.gr_enabled && c.gr_notification && c.llgr_enabled && c.llgr_stale_time == 500u32
+
+    // The same back, with the state of a peer that is gone.
+    c.passive = true
+    let ip: u32 = c.peer_ip
+    assert d.add_peer(c.clone())
+    let open: OpenMessage = ll_open(ip, 65002u32, 0u16, 300u32, 0u16)
+    open.set_gr_flag(GR_FLAG_NOTIFICATION)
+    gr_connect(mut d, ip, open, 1_000u64)
+    let up: api.Peer = grpc_peer_to_api(grpc_peer_row(d, 0u64), 1_100u64, 0i64)
+    assert up.graceful_restart is .Some(g) && g.notification_enabled && g.longlived_enabled
+    let time_of: Vec<u32> = []
+    if up.state is .Some(st) {
+        for x in st.remote_cap {
+            if x.cap is .Some(.LongLivedGracefulRestart(l)) {
+                for t in l.tuples { time_of.push(t.time) }
+            }
+        }
+    }
+    assert time_of.len() == 8u64 && time_of[0u64] == 300u32
+    d.on_peer_disconnected(ip, 2_000u64)
+    let down: api.Peer = grpc_peer_to_api(grpc_peer_row(d, 0u64), 2_100u64, 0i64)
+    assert down.afi_safis.len() == 3u64
+    assert down.afi_safis[0u64].long_lived_graceful_restart is .None
+    for a in [down.afi_safis[2u64].clone()] {
+        assert a.long_lived_graceful_restart is .Some(l) && l.config == .Some(api.LongLivedGracefulRestartConfig { enabled: true, restart_time: 500u32 })
+        assert a.long_lived_graceful_restart is .Some(m) && m.state is .Some(s) && s.running && s.received && s.advertised && s.peer_restart_time == 300u32
+    }
+
+    // Only for the families the client names.
+    assert c.llgr_families == family_bit(FAM_EVPN)
+    let helper: api.Peer = peer.clone()
+    helper.afi_safis = []
+    assert (try grpc_peer_from_api(.Some(helper.clone()), 65001u32, rid, .None)) is .Err(e0) && e0.code is .InvalidArgument
+    assert grpc_peer_from_api(.Some(helper), 65001u32, rid, .Some(c.clone()))?.cfg.llgr_families == family_bit(FAM_EVPN)
+    // What the daemon cannot do is refused, not ignored.
+    let other: api.AfiSafi = evpn.clone()
+    other.config = .Some(api.AfiSafiConfig { family: .Some(tf_family(FAM_VPNV4)) })
+    other.long_lived_graceful_restart = .Some(api.LongLivedGracefulRestart { config: .Some(api.LongLivedGracefulRestartConfig { enabled: true, restart_time: 501u32 }) })
+    peer.afi_safis = [evpn.clone(), other.clone()]
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(e1) && e1.code is .Unimplemented
+    other.long_lived_graceful_restart = .Some(api.LongLivedGracefulRestart { config: .Some(api.LongLivedGracefulRestartConfig { enabled: true, restart_time: 0x100_0000u32 }) })
+    peer.afi_safis = [other]
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(e2) && e2.code is .InvalidArgument
+    peer.afi_safis = [evpn]
+    peer.graceful_restart = .Some(api.GracefulRestart { enabled: true })
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(e3) && e3.code is .InvalidArgument
+    peer.afi_safis = []
+    peer.graceful_restart = .Some(api.GracefulRestart { notification_enabled: true })
+    assert (try grpc_peer_from_api(.Some(peer.clone()), 65001u32, rid, .None)) is .Err(e4) && e4.code is .InvalidArgument
+}

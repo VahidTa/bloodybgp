@@ -26,6 +26,7 @@
 | The state stays `idle` or `active` | The TCP MD5 passwords are different | Set the same password on the two routers |
 | The state stays `idle` or `active` | A firewall blocks the port | Permit the BGP port in the firewall |
 | The peer refuses the session | The AS number is not correct | Compare `remote_as` with the AS number of the peer |
+| `Last error` is `bfd down` | BFD found a failure of the path | Refer to [BFD](bfd.md#problems) |
 | The state of the peer is `admin_down` | An operator disabled the peer | Run `bldctl neighbor 10.0.0.2 enable` |
 
 BloodyBGP accepts connections only from the addresses in its configuration. The peer must connect from the address in `peer_ip`.

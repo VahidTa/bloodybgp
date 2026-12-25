@@ -32,6 +32,10 @@ pub struct Path {
     pub other_attrs: Option<Box<Vec<PathAttr>>> = .None,
     /// The next hop cannot be reached, so the route is kept but not used (see [[NextHopTracker]]).
     pub nh_unusable: bool = false,
+    /// Long-lived stale: used only when there is no other route (RFC 9494 §4.3).
+    pub least_preferred: bool = false,
+    /// The next hop, if `next_hop` alone does not describe it.
+    pub hop6: Option<Box<Hop6>> = .None,
 }
 
 /// A single received or locally injected BGP IPv6 unicast path entry (RFC 4760).
@@ -63,6 +67,10 @@ pub struct Ipv6Path {
     pub other_attrs: Option<Box<Vec<PathAttr>>> = .None,
     /// The next hop cannot be reached, so the route is kept but not used (see [[NextHopTracker]]).
     pub nh_unusable: bool = false,
+    /// Long-lived stale: used only when there is no other route (RFC 9494 §4.3).
+    pub least_preferred: bool = false,
+    /// The next hop, if `next_hop` alone does not describe it.
+    pub hop6: Option<Box<Hop6>> = .None,
 }
 
 /// Result of applying an IPv6 UPDATE delta to a [[RibTable]].
@@ -222,10 +230,14 @@ pub struct RibTable {
     v4: UniTable<Prefix, u32>,
     v6: UniTable<Ipv6Prefix, Ipv6Addr>,
     pub track: NextHopTracker,
+    /// The table of a route server: routes are stored as they came (see `route_server.blood`).
+    transparent: bool = false,
+    /// Peers that we sent the Long-Lived Graceful Restart capability to.
+    llgr_peers: Set<u32>,
 }
 
 pub fn RibTable.new() -> RibTable {
-    RibTable { v4: UniTable.new(), v6: UniTable.new(), track: NextHopTracker.new() }
+    RibTable { v4: UniTable.new(), v6: UniTable.new(), track: NextHopTracker.new(), llgr_peers: Set.new<u32>() }
 }
 
 pub fn RibTable.prefix_count(t: RibTable) -> u64 {
@@ -266,11 +278,11 @@ pub fn RibTable.revalidate_rpki(mut t: RibTable, roas: RoaTable, local_as: u32) 
 fn v4_split_path(move p: Path) -> UniAttrs<u32> {
     let Path {
         origin, is_ibgp, as_path, next_hop, med, local_pref, peer_bgp_id, originator_id, communities, cluster_list,
-        ext_communities, large_communities, other_attrs, ..
+        ext_communities, large_communities, other_attrs, hop6, ..
     } = move p
     UniAttrs {
         origin, is_ibgp, as_path, next_hop, med, local_pref, peer_bgp_id, communities,
-        rare: rare_attrs(originator_id, move cluster_list, move ext_communities, move large_communities, move other_attrs),
+        rare: rare_attrs(originator_id, move cluster_list, move ext_communities, move large_communities, move other_attrs, move hop6),
     }
 }
 
@@ -282,6 +294,7 @@ fn v4_bare_route(p: Path) -> UniRoute {
     r.stale = p.stale
     r.is_local = p.is_local
     r.nh_unusable = p.nh_unusable
+    r.least_preferred = p.least_preferred
     r
 }
 
@@ -304,6 +317,7 @@ fn v4_path_with(prefix: Prefix, r: UniRoute, a: UniAttrs<u32>) -> Path {
         rpki_state: r.rpki_state,
         is_local: r.is_local,
         nh_unusable: r.nh_unusable,
+        least_preferred: r.least_preferred,
     }
     if a.rare is .Some(b) {
         for x in b.view_of() {
@@ -312,6 +326,7 @@ fn v4_path_with(prefix: Prefix, r: UniRoute, a: UniAttrs<u32>) -> Path {
             p.ext_communities = x.ext_communities.clone()
             p.large_communities = x.large_communities.clone()
             p.other_attrs = x.other_attrs.clone()
+            p.hop6 = x.hop6.clone()
         }
     }
     p
@@ -332,11 +347,11 @@ fn RibTable.v4_paths_at(t: RibTable, ids: Vec<u32>) -> Vec<Path> {
 fn v6_split_path(move p: Ipv6Path) -> UniAttrs<Ipv6Addr> {
     let Ipv6Path {
         origin, is_ibgp, as_path, next_hop, med, local_pref, peer_bgp_id, originator_id, communities, cluster_list,
-        ext_communities, large_communities, other_attrs, ..
+        ext_communities, large_communities, other_attrs, hop6, ..
     } = move p
     UniAttrs {
         origin, is_ibgp, as_path, next_hop, med, local_pref, peer_bgp_id, communities,
-        rare: rare_attrs(originator_id, move cluster_list, move ext_communities, move large_communities, move other_attrs),
+        rare: rare_attrs(originator_id, move cluster_list, move ext_communities, move large_communities, move other_attrs, move hop6),
     }
 }
 
@@ -348,6 +363,7 @@ fn v6_bare_route(p: Ipv6Path) -> UniRoute {
     r.stale = p.stale
     r.is_local = p.is_local
     r.nh_unusable = p.nh_unusable
+    r.least_preferred = p.least_preferred
     r
 }
 
@@ -370,6 +386,7 @@ fn v6_path_with(prefix: Ipv6Prefix, r: UniRoute, a: UniAttrs<Ipv6Addr>) -> Ipv6P
         rpki_state: r.rpki_state,
         is_local: r.is_local,
         nh_unusable: r.nh_unusable,
+        least_preferred: r.least_preferred,
     }
     if a.rare is .Some(b) {
         for x in b.view_of() {
@@ -378,6 +395,7 @@ fn v6_path_with(prefix: Ipv6Prefix, r: UniRoute, a: UniAttrs<Ipv6Addr>) -> Ipv6P
             p.ext_communities = x.ext_communities.clone()
             p.large_communities = x.large_communities.clone()
             p.other_attrs = x.other_attrs.clone()
+            p.hop6 = x.hop6.clone()
         }
     }
     p
@@ -397,7 +415,7 @@ fn RibTable.v6_paths_at(t: RibTable, ids: Vec<u32>) -> Vec<Ipv6Path> {
 /// Insert or replace the path from `(path.peer_ip, path.path_id)` for `path.prefix`.
 /// Returns `true` if the Loc-RIB best path changed.
 pub fn RibTable.insert_path(mut t: RibTable, move path: Path) -> bool {
-    if t.track.on { path.nh_unusable = !path.is_local && t.track.unusable(IpKey.v4(path.next_hop)) }
+    if t.track.on { path.nh_unusable = !path.is_local && t.track.unusable(path.hop_key()) }
     let prefix: Prefix = path.prefix
     let r: UniRoute = v4_bare_route(path)
     t.v4.insert(prefix, r, v4_split_path(move path))
@@ -515,6 +533,8 @@ fn received_attrs<A: UniKey + Eq>(
     is_ibgp: bool,
     upd: UpdateMessage,
     next_hop: A,
+    transparent: bool,
+    move hop6: Option<Box<Hop6>>,
 ) -> (UniAttrs<A>, bool) {
     let a: UniAttrs<A> = UniAttrs { next_hop: UniKey.own(next_hop), is_ibgp, peer_bgp_id, local_pref: DEFAULT_LOCAL_PREF }
     let ext_communities: Vec<ExtCommunity> = []
@@ -534,14 +554,14 @@ fn received_attrs<A: UniKey + Eq>(
             .OriginatorId(oid) => if is_ibgp { originator_id = .Some(oid) },
             .ClusterList(cl) => if is_ibgp { cluster_list = cl.clone() },
             .AtomicAggregate | .Unknown { .. } => has_other = true,
-            .NextHop(_) | .MpReachNlri { .. } | .MpUnreachNlri { .. } | .MpReachFamily { .. } | .MpUnreachFamily { .. } => (),
+            .NextHop(_) | .MpNextHopV4(_) | .MpReachNlri { .. } | .MpUnreachNlri { .. } | .MpReachFamily { .. } | .MpUnreachFamily { .. } => (),
         }
     }
     let others: Option<Box<Vec<PathAttr>>> = .None
-    let unusable: bool = has_other && !keep_other_attrs(upd.attrs, is_ibgp, mut others)
-    let refused: bool = unusable || has_as_loop(a.as_path, local_as)
+    let unusable: bool = has_other && !keep_other_attrs(upd.attrs, is_ibgp, transparent, mut others)
+    let refused: bool = unusable || (!transparent && has_as_loop(a.as_path, local_as))
         || (is_ibgp && has_rr_loop(originator_id, cluster_list, local_router_id, cluster_id))
-    a.rare = rare_attrs(originator_id, move cluster_list, move ext_communities, move large_communities, move others)
+    a.rare = rare_attrs(originator_id, move cluster_list, move ext_communities, move large_communities, move others, move hop6)
     (a, refused)
 }
 
@@ -587,12 +607,23 @@ pub fn RibTable.apply_update_changes(
     if upd.nlri.is_empty() { return out }
 
     let next_hop: u32 = peer_ip
+    let hop6: Option<Box<Hop6>> = .None
     for attr in upd.attrs {
-        if attr is .NextHop(ip) { next_hop = ip }
+        match attr {
+            .NextHop(ip) if upd.mp_v4 == 0u64 => next_hop = ip,
+            .MpNextHopV4(raw) => {
+                let (ip, h): (u32, Option<Box<Hop6>>) = v4_hop_from_wire(raw.view_of(), upd.ifindex)
+                next_hop = ip
+                hop6 = h
+            },
+            _ => (),
+        }
     }
-    let (attrs, refused): (UniAttrs<u32>, bool) = received_attrs(local_as, local_router_id, cluster_id, peer_bgp_id, is_ibgp, upd, next_hop)
+    let (attrs, refused): (UniAttrs<u32>, bool) = received_attrs(local_as, local_router_id, cluster_id, peer_bgp_id, is_ibgp, upd, next_hop, t.transparent, move hop6)
+    let base: UniRoute = UniRoute.new(peer_ip, 0u32, now_ms, from_rr_client)
+    base.least_preferred = t.received_llgr_stale(peer_ip, attrs.communities)
     let path_origin: Option<u32> = as_path_origin(attrs.as_path, local_as)
-    let batch: RouteBatch = t.v4.start_batch(UniRoute.new(peer_ip, 0u32, now_ms, from_rr_client), move attrs)
+    let batch: RouteBatch = t.v4.start_batch(base, move attrs)
     for ni in 0u64..upd.nlri.len() {
         let pfx: Prefix = upd.nlri[ni]
         let r: UniRoute = batch.base
@@ -611,8 +642,8 @@ pub fn RibTable.apply_update_changes(
             }
             t.v4.set_batch_attrs(mut batch, mut r, v4_split_path(move p))
         }
-        if t.track.on { r.nh_unusable = t.track.unusable(IpKey.v4(t.v4.attrs[r.attrs.to_u64()].next_hop)) }
-        if t.v4.put(pfx, r) { t.v4.note_put(mut out, pfx) }
+        if t.track.on { r.nh_unusable = t.track.unusable(v4_hop_key(t.v4.attrs[r.attrs.to_u64()])) }
+        if t.v4.put(pfx, r) { t.v4.note_put(mut out, pfx) } else if t.v4.every && t.v4.fresh { out.others.push(pfx) }
     }
     t.v4.end_batch(batch)
     out
@@ -700,13 +731,13 @@ pub fn build_update_for_peer_policy(
     path: Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
-    build_update_from(local_as, local_ip, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, path.clone(), export_policy)
+    build_update_from(local_as, OwnHops { v4: local_ip }, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, path.clone(), export_policy)
 }
 
 /// [[build_update_for_peer_policy]] for a path the caller does not need any more.
 pub fn build_update_from(
     local_as: u32,
-    local_ip: u32,
+    own: OwnHops,
     cluster_id: u32,
     peer_ip: u32,
     peer_is_ibgp: bool,
@@ -714,21 +745,23 @@ pub fn build_update_from(
     move path: Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
-    let sent: Option<Path> = export_v4_path(local_as, local_ip, peer_ip, peer_is_ibgp, peer_is_rr_client, move path, export_policy)
+    let sent: Option<Path> = export_v4_path(local_as, own, peer_ip, peer_is_ibgp, peer_is_rr_client, move path, export_policy)
     let .Some(w) = move sent else { return .None }
+    let next_hop: PathAttr = w.next_hop_attr()
     let Path {
-        prefix, origin, as_path, next_hop, med, local_pref, communities, ext_communities, large_communities, other_attrs,
+        prefix, origin, as_path, med, local_pref, communities, ext_communities, large_communities, other_attrs,
         is_ibgp, is_local, originator_id, peer_bgp_id, cluster_list, ..
     } = move w
     let attrs: Vec<PathAttr> = Vec.with_capacity<PathAttr>(8u64)
     attrs.push(.Origin(origin))
     attrs.push(.AsPath(move as_path))
-    attrs.push(.NextHop(next_hop))
+    let mp_v4: u64 = if next_hop is .MpNextHopV4(_) { 1u64 } else { 0u64 }
+    attrs.push(move next_hop)
     push_path_attrs(
         med, local_pref, move communities, move ext_communities, move large_communities, other_attrs,
         if is_ibgp && !is_local { .Some(originator_id ?? peer_bgp_id) } else { .None }, cluster_list, cluster_id, peer_is_ibgp, mut attrs,
     )
-    .Some(UpdateMessage { withdrawn: [], attrs, nlri: [prefix] })
+    .Some(UpdateMessage { withdrawn: [], attrs, nlri: [prefix], mp_v4 })
 }
 
 /// The attributes after the next hop. `originator` is set for a route that is reflected (RFC 4456).
@@ -761,7 +794,7 @@ fn push_path_attrs(
 /// Build up to `max_paths` outbound IPv4 ADD-PATH UPDATEs (RFC 7911) with sequential path IDs.
 pub fn build_addpath_updates_for_peer(
     local_as: u32,
-    local_ip: u32,
+    own: OwnHops,
     cluster_id: u32,
     peer_ip: u32,
     peer_is_ibgp: bool,
@@ -777,7 +810,7 @@ pub fn build_addpath_updates_for_peer(
         if out.len() >= limit {
             break
         }
-        if build_update_for_peer_policy(local_as, local_ip, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, p, export_policy) is .Some(upd) {
+        if build_update_from(local_as, own, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, p.clone(), export_policy) is .Some(upd) {
             upd.nlri_path_ids = [next_pid]
             next_pid += 1u32
             out.push(move upd)
@@ -815,7 +848,7 @@ pub fn build_update_for_peer(
 /// Insert or replace the path from `(path.peer_ip, path.path_id)` for `path.prefix`.
 /// Returns `true` if the Loc-RIB best path changed.
 pub fn RibTable.insert_v6_path(mut t: RibTable, move path: Ipv6Path) -> bool {
-    if t.track.on { path.nh_unusable = !path.is_local && t.track.unusable(IpKey.v6(path.next_hop).unmapped()) }
+    if t.track.on { path.nh_unusable = !path.is_local && t.track.unusable(path.hop_key()) }
     let prefix: Ipv6Prefix = path.prefix
     let r: UniRoute = v6_bare_route(path)
     t.v6.insert(prefix, r, v6_split_path(move path))
@@ -959,6 +992,7 @@ pub fn RibTable.apply_v6_update_changes(
 ) -> RouteChanges<Ipv6Prefix> {
     let out: RouteChanges<Ipv6Prefix> = RouteChanges { changed: [], withdrawn: [] }
     let mp_reach_nh: Option<Ipv6Addr> = .None
+    let hop6: Option<Box<Hop6>> = .None
     let reach: u64 = 0u64
     let gone: u64 = 0u64
     for attr in upd.attrs {
@@ -968,10 +1002,11 @@ pub fn RibTable.apply_v6_update_changes(
                 gone += 1u64
             }
         } else if attr is .MpReachNlri { afi, safi, next_hop, nlri } && afi == AFI_IPV6 && safi == SAFI_UNICAST {
-            if next_hop.len() >= 16u64 {
-                if (try Ipv6Addr.from_bytes(next_hop.view_of()[0u64..16u64])) is .Ok(nh) {
-                    mp_reach_nh = .Some(nh)
-                }
+            if Hop6.from_wire(next_hop.view_of(), upd.ifindex) is .Some(h) {
+                mp_reach_nh = .Some(h.main())
+                // Without an interface, only the first address means something to us. A route server passes
+                // both on as they came (RFC 7947 §2.2.1).
+                hop6 = if (upd.ifindex != 0u32 || t.transparent) && h.link != V6_UNSPECIFIED { .Some(Box.new(h)) } else { .None }
             }
             reach += nlri.len()
         }
@@ -979,9 +1014,11 @@ pub fn RibTable.apply_v6_update_changes(
     if reach == 0u64 { return out }
     let .Some(nh) = mp_reach_nh else { return out }
 
-    let (attrs, refused): (UniAttrs<Ipv6Addr>, bool) = received_attrs(local_as, local_router_id, cluster_id, peer_bgp_id, is_ibgp, upd, nh)
+    let (attrs, refused): (UniAttrs<Ipv6Addr>, bool) = received_attrs(local_as, local_router_id, cluster_id, peer_bgp_id, is_ibgp, upd, nh, t.transparent, move hop6)
+    let base: UniRoute = UniRoute.new(peer_ip, 0u32, now_ms, from_rr_client)
+    base.least_preferred = t.received_llgr_stale(peer_ip, attrs.communities)
     let path_origin: Option<u32> = as_path_origin(attrs.as_path, local_as)
-    let batch: RouteBatch = t.v6.start_batch(UniRoute.new(peer_ip, 0u32, now_ms, from_rr_client), move attrs)
+    let batch: RouteBatch = t.v6.start_batch(base, move attrs)
     let next: u64 = 0u64
     for attr in upd.attrs {
         let .MpReachNlri { afi, safi, nlri, .. } = attr else { continue }
@@ -1005,8 +1042,8 @@ pub fn RibTable.apply_v6_update_changes(
                 }
                 t.v6.set_batch_attrs(mut batch, mut r, v6_split_path(move p))
             }
-            if t.track.on { r.nh_unusable = t.track.unusable(IpKey.v6(t.v6.attrs[r.attrs.to_u64()].next_hop).unmapped()) }
-            if t.v6.put(pfx, r) { t.v6.note_put(mut out, pfx) }
+            if t.track.on { r.nh_unusable = t.track.unusable(v6_hop_key(t.v6.attrs[r.attrs.to_u64()])) }
+            if t.v6.put(pfx, r) { t.v6.note_put(mut out, pfx) } else if t.v6.every && t.v6.fresh { out.others.push(pfx) }
         }
     }
     t.v6.end_batch(batch)
@@ -1081,13 +1118,13 @@ pub fn build_v6_update_for_peer_policy(
     path: Ipv6Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
-    build_v6_update_for_session(local_as, .None, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, path, export_policy)
+    build_v6_update_for_session(local_as, OwnHops {}, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, path, export_policy)
 }
 
 /// [[build_v6_update_for_peer_policy]] with our own address on the session, for next hop self.
 pub fn build_v6_update_for_session(
     local_as: u32,
-    local_v6: Option<Ipv6Addr>,
+    own: OwnHops,
     cluster_id: u32,
     peer_ip: u32,
     peer_is_ibgp: bool,
@@ -1095,13 +1132,13 @@ pub fn build_v6_update_for_session(
     path: Ipv6Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
-    build_v6_update_from(local_as, local_v6, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, path.clone(), export_policy)
+    build_v6_update_from(local_as, own, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, path.clone(), export_policy)
 }
 
 /// [[build_v6_update_for_session]] for a path the caller does not need any more.
 pub fn build_v6_update_from(
     local_as: u32,
-    local_v6: Option<Ipv6Addr>,
+    own: OwnHops,
     cluster_id: u32,
     peer_ip: u32,
     peer_is_ibgp: bool,
@@ -1109,16 +1146,17 @@ pub fn build_v6_update_from(
     move path: Ipv6Path,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Option<UpdateMessage> {
-    let sent: Option<Ipv6Path> = export_v6_path(local_as, local_v6, peer_ip, peer_is_ibgp, peer_is_rr_client, move path, export_policy)
+    let sent: Option<Ipv6Path> = export_v6_path(local_as, own, peer_ip, peer_is_ibgp, peer_is_rr_client, move path, export_policy)
     let .Some(w) = move sent else { return .None }
+    let next_hop: Vec<u8> = w.next_hop_octets()
     let Ipv6Path {
-        prefix, origin, as_path, next_hop, med, local_pref, communities, ext_communities, large_communities, other_attrs,
+        prefix, origin, as_path, med, local_pref, communities, ext_communities, large_communities, other_attrs,
         is_ibgp, is_local, originator_id, peer_bgp_id, cluster_list, ..
     } = move w
     let attrs: Vec<PathAttr> = Vec.with_capacity<PathAttr>(8u64)
     attrs.push(.Origin(origin))
     attrs.push(.AsPath(move as_path))
-    attrs.push(.MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: next_hop.to_bytes(), nlri: [prefix] })
+    attrs.push(.MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop, nlri: [prefix] })
     push_path_attrs(
         med, local_pref, move communities, move ext_communities, move large_communities, other_attrs,
         if is_ibgp && !is_local { .Some(originator_id ?? peer_bgp_id) } else { .None }, cluster_list, cluster_id, peer_is_ibgp, mut attrs,
@@ -1137,13 +1175,13 @@ pub fn build_v6_addpath_updates_for_peer(
     max_paths: u8,
     export_policy: Option<CompiledPolicyChain>,
 ) -> Vec<UpdateMessage> {
-    build_v6_addpath_updates_for_session(local_as, .None, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, paths, max_paths, export_policy)
+    build_v6_addpath_updates_for_session(local_as, OwnHops {}, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, paths, max_paths, export_policy)
 }
 
 /// [[build_v6_addpath_updates_for_peer]] with our own address on the session, for next hop self.
 pub fn build_v6_addpath_updates_for_session(
     local_as: u32,
-    local_v6: Option<Ipv6Addr>,
+    own: OwnHops,
     cluster_id: u32,
     peer_ip: u32,
     peer_is_ibgp: bool,
@@ -1159,7 +1197,7 @@ pub fn build_v6_addpath_updates_for_session(
         if out.len() >= limit {
             break
         }
-        if build_v6_update_for_session(local_as, local_v6, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, p, export_policy) is .Some(upd) {
+        if build_v6_update_for_session(local_as, own, cluster_id, peer_ip, peer_is_ibgp, peer_is_rr_client, p, export_policy) is .Some(upd) {
             upd.mp_reach_path_ids = [next_pid]
             next_pid += 1u32
             out.push(move upd)

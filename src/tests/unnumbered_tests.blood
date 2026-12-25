@@ -1,0 +1,337 @@
+/// Unnumbered neighbors: finding them in the kernel's neighbor table, telling two links with the same
+/// addresses apart, and link-local next hops (RFC 2545 §3). The kernel is played by the test.
+namespace bloodybgp
+
+const UT_OWN: str = "fe80::1"
+const UT_PEER: str = "fe80::2"
+
+/// eth0 (2) and eth1 (3), each with fe80::1, and the given neighbors as (interface, address, state).
+fn ut_tables(list: Vec<(u32, str, u16)>) -> KernelSnapshot fails { std.Malformed } {
+    let s: KernelSnapshot = KernelSnapshot {
+        links: [KernelLink { index: 2u32, name: "eth0", up: true }, KernelLink { index: 3u32, name: "eth1", up: true }],
+        addrs: [
+            KernelAddr { index: 2u32, addr: IpKey.v6(parse_ipv6(UT_OWN)?), len: 64u8 },
+            KernelAddr { index: 3u32, addr: IpKey.v6(parse_ipv6(UT_OWN)?), len: 64u8 },
+        ],
+    }
+    for (index, addr, state) in list { s.neighbors.push(KernelNeighbor { index, addr: parse_ipv6(addr)?, state }) }
+    s
+}
+
+fn ut_config(interface: str, remote_as: u32) -> PeerConfig {
+    PeerConfig {
+        peer_ip: unnumbered_peer_key(interface), peer_port: 179u16, remote_as, hold_time: 90u16, passive: false,
+        description: "", interface: interface.clone(),
+    }
+}
+
+fn ut_remote(ifindex: u32) -> RemotePeerAddr fails { std.Malformed } {
+    .V6Link { ip: parse_ipv6(UT_PEER)?, ifindex }
+}
+
+/// Both sides of neighbor `i` come up; the other one is `asn` and offers RFC 8950 if `ext`.
+fn ut_connect(mut d: DaemonState, i: u64, asn: u32, ext: bool, now: u64) fails { std.Malformed } {
+    let key: u32 = d.peers[i].config.peer_ip
+    let ifindex: u32 = if d.peers[i].link is .Some(l) { l.ifindex } else { 0u32 }
+    let _ = d.on_peer_connected(key, now)
+    d.set_session_endpoints(key, .Some((.V6Link { ip: parse_ipv6(UT_OWN)?, ifindex }, 40000u16)), .Some((ut_remote(ifindex)?, 179u16)))
+    let open: OpenMessage = OpenMessage.new(asn, 90u16, 0x0A00_0000u32 + asn)
+    if ext { open.capabilities.push(.ExtendedNextHop([ExtNextHopCap { afi: 1u16, safi: 1u16, next_hop_afi: 2u16 }])) }
+    let _ = d.on_peer_message(key, .Open(open), now)
+    let _ = d.on_peer_message(key, .Keepalive, now)
+}
+
+/// Two neighbors with the same address, on eth0 (AS 65002) and eth1 (AS 65003).
+fn ut_daemon() -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_peer(ut_config("eth0", 0u32)) && d.add_peer(ut_config("eth1", 0u32))
+    let _ = d.unnumbered_update(ut_tables([(2u32, UT_PEER, 2u16), (3u32, UT_PEER, 4u16)])?, 100u64)
+    ut_connect(mut d, 0u64, 65002u32, true, 200u64)?
+    ut_connect(mut d, 1u64, 65003u32, true, 200u64)?
+    d
+}
+
+fn ut_v4_update(asn: u32, prefix: str, next_hop: Vec<u8>) -> BgpMessage fails { std.Malformed } {
+    .Update(UpdateMessage {
+        withdrawn: [], nlri: [parse_prefix(prefix)?], mp_v4: 1u64,
+        attrs: [.Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [asn] }]), .MpNextHopV4(next_hop.clone())],
+    })
+}
+
+fn ut_v6_update(asn: u32, prefix: str, next_hop: Vec<u8>) -> BgpMessage fails { std.Malformed } {
+    .Update(UpdateMessage {
+        withdrawn: [], nlri: [],
+        attrs: [
+            .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [asn] }]),
+            .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: next_hop.clone(), nlri: [parse_ipv6_prefix(prefix)?] },
+        ],
+    })
+}
+
+fn ut_octets(first: str, second: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = parse_ipv6(first)?.to_bytes()
+    if !second.is_empty() { push_all(parse_ipv6(second)?.to_bytes().view_of(), mut out) }
+    out
+}
+
+/// Next hop octets of the only route in `msgs`, empty if there is no route.
+fn ut_sent_hop(msgs: Vec<BgpMessage>) -> Vec<u8> {
+    for m in msgs {
+        if m is .Update(u) {
+            for a in u.attrs {
+                if a is .MpNextHopV4(raw) { return raw.clone() }
+                if a is .MpReachNlri { next_hop, .. } { return next_hop.clone() }
+            }
+        }
+    }
+    []
+}
+
+test "unnumbered: the neighbor is the only other link-local address on its own interface" {
+    let ok: u16 = 2u16
+    let cases: Vec<(Vec<(u32, str, u16)>, Option<str>)> = [
+        ([(2u32, UT_PEER, ok)], .Some(UT_PEER)),
+        // Another interface, a global address, our own address, and entries that did not answer.
+        ([(3u32, UT_PEER, ok)], .None),
+        ([(2u32, "2001:db8::2", ok)], .None),
+        ([(2u32, UT_OWN, ok)], .None),
+        ([(2u32, UT_PEER, 1u16)], .None),
+        ([(2u32, UT_PEER, 0x20u16)], .None),
+        ([(2u32, "ff02::1", 0x40u16)], .None),
+        ([(2u32, "fe80::9", 0x20u16), (2u32, UT_PEER, 4u16)], .Some(UT_PEER)),
+        // Two routers: nobody can tell which one is meant.
+        ([(2u32, "fe80::9", ok), (2u32, UT_PEER, ok)], .None),
+    ]
+    for (list, want) in cases {
+        let found: LinkSearch = search_link(ut_tables(list.clone())?, "eth0")
+        match want {
+            .Some(ip) => assert found is .Found(l) && l == (PeerLink { addr: parse_ipv6(ip)?, ifindex: 2u32 }),
+            .None => assert found is .Ask { ifindex, .. } && ifindex == 2u32,
+        }
+    }
+    let down: KernelSnapshot = ut_tables([(2u32, UT_PEER, ok)])?
+    down.links[0u64].up = false
+    assert search_link(down, "eth0") is .NotReady(_)
+    assert search_link(down, "eth7") is .NotReady(_)
+    let bare: KernelSnapshot = ut_tables([(2u32, UT_PEER, ok)])?
+    bare.addrs = []
+    assert search_link(bare, "eth0") is .NotReady(_)
+}
+
+test "unnumbered: the search goes on until the neighbor is there, and follows a new address" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_peer(ut_config("eth0", 65002u32)) && !d.add_peer(ut_config("eth0", 65003u32))
+    // Nothing to connect to, and everybody on the link is asked.
+    assert d.unnumbered_update(ut_tables([])?, 10u64) == [LinkProbe { ifindex: 2u32, ask: [] }]
+    assert d.take_dial_candidate_addr(20u64) is .None
+    assert d.peers[0u64].addr_text() == "eth0" && d.peers[0u64].fsm.last_error.contains("eth0")
+    assert d.accept_incoming_addr(ut_remote(2u32)?, 20u64) == .Reject
+
+    // Found, but others still have to show up: the first one need not be the only one.
+    assert d.unnumbered_update(ut_tables([(2u32, UT_PEER, 2u16)])?, 30u64) == [LinkProbe { ifindex: 2u32, ask: [] }]
+    assert d.take_dial_candidate_addr(40u64) is .Some((_, std.sys.SocketAddr.V6 { ip, port, scope_id }))
+        && ip == std.sys.Ipv6Addr.from_octets(v6_to_octets(parse_ipv6(UT_PEER)?)) && port == 179u16 && scope_id == 2u32
+    assert d.peers[0u64].addr_text() == "fe80::2%eth0" && d.peers[0u64].fsm.last_error.is_empty()
+    d.on_dial_failed(d.peers[0u64].config.peer_ip, 50u64)
+
+    // The other router was replaced. Its old entry stays until it fails to answer, so ask it.
+    let two: Vec<LinkProbe> = d.unnumbered_update(ut_tables([(2u32, UT_PEER, 4u16), (2u32, "fe80::3", 2u16)])?, 60u64)
+    assert two == [LinkProbe { ifindex: 2u32, ask: [parse_ipv6(UT_PEER)?, parse_ipv6("fe80::3")?] }]
+    assert d.take_dial_candidate_addr(70u64) is .None
+    let _ = d.unnumbered_update(ut_tables([(2u32, "fe80::3", 2u16)])?, 80u64)
+    // At once, not after the retry time of the old address.
+    assert d.take_dial_candidate_addr(90u64) is .Some((_, std.sys.SocketAddr.V6 { ip: now, .. }))
+        && now == std.sys.Ipv6Addr.from_octets(v6_to_octets(parse_ipv6("fe80::3")?))
+}
+
+test "unnumbered: a session keeps its address, and ends when its interface is gone" {
+    let d: DaemonState = ut_daemon()?
+    let before: PeerLink = d.peers[0u64].link ?? PeerLink { addr: V6_UNSPECIFIED, ifindex: 0u32 }
+    assert d.peers[0u64].session_up && before.ifindex == 2u32
+    // Another router appears, or ours leaves the table for a moment.
+    let lists: Vec<Vec<(u32, str, u16)>> = [[(2u32, UT_PEER, 2u16), (2u32, "fe80::9", 2u16)], [(2u32, "fe80::9", 2u16)], []]
+    for list in lists {
+        // A working session needs nobody to be asked.
+        assert d.unnumbered_update(ut_tables(list.clone())?, 300u64).is_empty()
+        assert d.peers[0u64].session_up && d.peers[0u64].link == .Some(before)
+    }
+    // eth0 is created again under another number.
+    let again: KernelSnapshot = ut_tables([(7u32, UT_PEER, 2u16), (3u32, UT_PEER, 2u16)])?
+    again.links[0u64].index = 7u32
+    again.addrs[0u64].index = 7u32
+    let _ = d.unnumbered_update(again, 400u64)
+    assert !d.peers[0u64].session_up && d.peers[0u64].link is .Some(l) && l.ifindex == 7u32
+    assert d.peers[1u64].session_up
+}
+
+test "unnumbered: the same address on two interfaces is two neighbors" {
+    let d: DaemonState = ut_daemon()?
+    assert d.peers[0u64].config.peer_ip != d.peers[1u64].config.peer_ip
+    assert d.find_peer_index_remote(ut_remote(2u32)?) == .Some(0u64) && d.find_peer_index_remote(ut_remote(3u32)?) == .Some(1u64)
+    assert d.find_peer_index_remote(ut_remote(4u32)?) is .None
+    assert d.find_peer_index_remote(.V6(parse_ipv6(UT_PEER)?)) is .None
+    let names: Vec<(str, Option<u64>)> = [("eth0", .Some(0u64)), ("eth1", .Some(1u64)), ("fe80::2%eth1", .Some(1u64)), ("fe80::2", .None), ("fe80::3%eth1", .None), ("eth", .None), ("%eth0", .None), ("fe80::2%eth1%eth0", .None)]
+    for (name, want) in names {
+        assert d.find_peer_index_str(name) == want
+    }
+    // The internal key is no IPv4 address that a peer could have.
+    assert d.find_peer_index_remote(.V4(d.peers[0u64].config.peer_ip)) is .None
+    // Interface names can share a preferred key; the daemon then takes another one.
+    let taken: PeerConfig = ut_config("eth2", 0u32)
+    taken.interface = "eth3"
+    assert d.add_peer(ut_config("eth2", 0u32)) && d.add_peer(taken)
+    assert d.peers[2u64].config.peer_ip != d.peers[3u64].config.peer_ip
+}
+
+test "unnumbered: any AS is accepted without remote_as, and does not bind the next session" {
+    let d: DaemonState = ut_daemon()?
+    assert d.peers[0u64].fsm.remote_as == 65002u32 && !d.peers[0u64].fsm.is_ibgp() && d.get_peer(d.peers[0u64].config.peer_ip) is .Some(p) && p.remote_as == 65002u32
+    d.on_peer_disconnected(d.peers[0u64].config.peer_ip, 300u64)
+    ut_connect(mut d, 0u64, 65001u32, true, 400u64)?
+    assert d.peers[0u64].session_up && d.peers[0u64].fsm.is_ibgp()
+    assert d.peers[0u64].config.socket_policy(65001u32).ttl == 1u8
+
+    // With an AS it is checked as always.
+    let e: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert e.add_peer(ut_config("eth0", 65002u32))
+    let _ = e.unnumbered_update(ut_tables([(2u32, UT_PEER, 2u16)])?, 100u64)
+    ut_connect(mut e, 0u64, 65003u32, true, 200u64)?
+    assert !e.peers[0u64].session_up
+    let same_as: PeerConfig = ut_config("eth0", 65001u32)
+    assert same_as.socket_policy(65001u32).ttl == 1u8
+    same_as.ttl_security = 255u8
+    assert same_as.socket_policy(65001u32).ttl == 255u8
+}
+
+test "unnumbered: settings that cannot work are refused" {
+    let ok: AddPeerRequest = AddPeerRequest { interface: "eth0" }
+    let got: Result<PeerConfig, (str, str)> = peer_config_from_request(ok)
+    if std.os.target() is .Linux {
+        assert got is .Ok(c) && c.is_unnumbered() && c.wants_ext_next_hop() && !c.extended_next_hop
+        assert got is .Ok(c2) && peer_config_to_request(c2).peer_ip.is_empty() && peer_config_to_request(c2).interface == "eth0"
+    } else {
+        assert got is .Err((code, why)) && code == "invalid_interface" && why.contains("Linux")
+    }
+    for bad in [
+        AddPeerRequest { interface: "eth0", peer_ip: "10.0.0.1", remote_as: 65002u32 },
+        AddPeerRequest { interface: "eth0", multihop_ttl: 3u8 },
+        AddPeerRequest { interface: "eth0", route_server_client: true },
+        AddPeerRequest { interface: "a name with spaces" },
+        AddPeerRequest { interface: "eth0/1" },
+        AddPeerRequest { interface: "abcdefghijklmnop" },
+    ] {
+        assert peer_config_from_request(bad) is .Err((code2, _)) && code2 == "invalid_interface"
+    }
+    assert peer_config_from_request(AddPeerRequest { remote_as: 65002u32 }) is .Err(_)
+    assert peer_config_from_request(AddPeerRequest { peer_ip: "10.0.0.1" }) is .Err((code3, _)) && code3 == "invalid_as"
+}
+
+test "unnumbered: routes keep the interface, and are forwarded only on that one" {
+    let d: DaemonState = ut_daemon()?
+    d.set_kernel_settings(KernelConfigDto { enabled: true })
+    let ll: IpNet = IpNet { addr: IpKey.v6(parse_ipv6("fe80::")?), len: 64u8 }
+    let both: KernelSnapshot = ut_tables([])?
+    for oif in [2u32, 3u32] { both.routes.push(KernelRoute { table: RT_TABLE_MAIN, dst: ll, protocol: RTPROT_KERNEL, metric: 256u32, oif }) }
+    d.fib_load(both.clone())
+    let (a, b): (u32, u32) = (d.peers[0u64].config.peer_ip, d.peers[1u64].config.peer_ip)
+    let hop: Vec<u8> = ut_octets(UT_PEER, "")?
+    let _ = d.on_peer_message(a, ut_v4_update(65002u32, "10.1.0.0/16", hop)?, 300u64)
+    let _ = d.on_peer_message(b, ut_v4_update(65003u32, "10.2.0.0/16", hop)?, 300u64)
+    let _ = d.on_peer_message(a, ut_v6_update(65002u32, "2001:db8:1::/48", hop)?, 300u64)
+    let _ = d.on_peer_message(b, ut_v6_update(65003u32, "2001:db8:2::/48", ut_octets("2001:db8::9", UT_PEER)?)?, 300u64)
+    assert ft_step(mut d) == [
+        "set 10.1.0.0/16 via fe80::2 dev 2 metric 20", "set 10.2.0.0/16 via fe80::2 dev 3 metric 20",
+        "set 2001:db8:1::/48 via fe80::2 dev 2 metric 20", "set 2001:db8:2::/48 via fe80::2 dev 3 metric 20",
+    ]
+    assert d.kernel_status().next_hops.len() == 2u64 && d.kernel_status().next_hops[0u64].address == "fe80::2%eth0"
+
+    // eth0 loses its carrier: only its own routes go.
+    both.routes[0u64].gone = true
+    d.fib_load(both.clone())
+    let _ = ft_step(mut d)
+    assert !ft_best(d, "10.1.0.0/16")? && ft_best(d, "10.2.0.0/16")?
+    assert d.rib.best_v6_path(parse_ipv6_prefix("2001:db8:1::/48")?) is .None && !(d.rib.best_v6_path(parse_ipv6_prefix("2001:db8:2::/48")?) is .None)
+    both.routes[0u64].gone = false
+    d.fib_load(both)
+    assert ft_best(d, "10.1.0.0/16")?
+}
+
+test "unnumbered: a link-local next hop stays on its link (RFC 2545 section 3)" {
+    let d: DaemonState = ut_daemon()?
+    let (a, b): (u32, u32) = (d.peers[0u64].config.peer_ip, d.peers[1u64].config.peer_ip)
+    let own: Vec<u8> = ut_octets(UT_OWN, "")?
+    let _ = d.on_peer_message(a, ut_v4_update(65002u32, "10.1.0.0/16", ut_octets(UT_PEER, "")?)?, 300u64)
+    let (sent, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    assert ut_sent_hop(sent) == own
+    let _ = d.on_peer_message(a, ut_v6_update(65002u32, "2001:db8:1::/48", ut_octets("::", UT_PEER)?)?, 300u64)
+    let (sent6, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(b)
+    assert ut_sent_hop(sent6) == own
+
+    // An internal peer elsewhere gets the global address without the link-local one, and our own
+    // address when there is no global one.
+    let far: OwnHops = OwnHops { v4: 0x0101_0101u32, v6: .Some(parse_ipv6("2001:db8::1")?), ext_v4: true }
+    let p: Path = d.rib.best_path(parse_prefix("10.1.0.0/16")?) ?? Path { prefix: parse_prefix("0.0.0.0/0")?, peer_ip: 0u32, peer_bgp_id: 0u32, is_ibgp: false, origin: .Igp, as_path: [], next_hop: 0u32, med: .None, local_pref: 0u32, communities: [], received_at_ms: 0u64 }
+    assert p.next_hop_text() == UT_PEER
+    assert export_v4_path(65001u32, far, 9u32, true, false, p.clone(), .None) is .Some(w) && w.next_hop_text() == "2001:db8::1"
+    p.hop6 = .Some(Box.new(Hop6 { global: parse_ipv6("2001:db8::7")?, link: parse_ipv6(UT_PEER)?, ifindex: 2u32 }))
+    assert export_v4_path(65001u32, far, 9u32, true, false, p.clone(), .None) is .Some(x) && unbox_hop6(x.hop6) == .Some(Hop6 { global: parse_ipv6("2001:db8::7")? })
+    // On the same link nothing changes.
+    let near: OwnHops = OwnHops { link: .Some(Hop6 { link: parse_ipv6(UT_OWN)?, ifindex: 2u32 }), ext_v4: true }
+    assert export_v4_path(65001u32, near, 9u32, true, false, p.clone(), .None) is .Some(y) && y.next_hop_attr() == .MpNextHopV4(ut_octets("2001:db8::7", UT_PEER)?)
+    // An IPv4 session without the capability has an IPv4 address of its own.
+    p.hop6 = .Some(Box.new(Hop6 { link: parse_ipv6(UT_PEER)?, ifindex: 2u32 }))
+    assert export_v4_path(65001u32, OwnHops { v4: 0x0101_0101u32 }, 9u32, true, false, p, .None) is .Some(z) && z.hop6 is .None && z.next_hop == 0x0101_0101u32
+}
+
+test "unnumbered: our own global address goes in front of the link-local one" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_peer(ut_config("eth0", 0u32))
+    let s: KernelSnapshot = ut_tables([(2u32, UT_PEER, 2u16)])?
+    s.addrs.push(KernelAddr { index: 2u32, addr: IpKey.v6(parse_ipv6("2001:db8:77::1")?), len: 64u8 })
+    let _ = d.unnumbered_update(s, 100u64)
+    ut_connect(mut d, 0u64, 65002u32, true, 200u64)?
+    let out: Vec<BgpMessage> = d.on_peer_message(d.peers[0u64].config.peer_ip, .RouteRefresh(RouteRefreshMessage { afi: 1u16, safi: 1u8 }), 210u64)
+    assert ut_sent_hop(out).is_empty()
+    assert d.session_hops(0u64).link is .Some(h) && h.octets() == ut_octets("2001:db8:77::1", UT_OWN)?
+}
+
+test "unnumbered: a neighbor without RFC 8950 gets no IPv4 routes" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert d.add_peer(ut_config("eth0", 0u32))
+    let _ = d.unnumbered_update(ut_tables([(2u32, UT_PEER, 2u16)])?, 100u64)
+    ut_connect(mut d, 0u64, 65002u32, false, 200u64)?
+    d.inject_route(Path { prefix: parse_prefix("10.9.0.0/16")?, peer_ip: 0x0101_0101u32, peer_bgp_id: 0x0101_0101u32, is_ibgp: true, origin: .Igp, as_path: [], next_hop: 0u32, med: .None, local_pref: 100u32, communities: [], received_at_ms: 0u64 })
+    let (sent, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(d.peers[0u64].config.peer_ip)
+    for m in sent { assert !(m is .Update(u) && !u.nlri.is_empty()) }
+    assert d.peers[0u64].session_up && d.peers[0u64].adj_rib_out_v4.is_empty()
+}
+
+test "unnumbered: a next hop that is us or nobody withdraws the route" {
+    let d: DaemonState = ut_daemon()?
+    let a: u32 = d.peers[0u64].config.peer_ip
+    for bad in [ut_octets(UT_OWN, "")?, ut_octets("::", "")?, ut_octets("ff02::1", "")?, ut_octets("::1", "")?, ut_octets("::1", UT_PEER)?, ut_octets("2001:db8::1", UT_OWN)?, ut_octets("::ffff:101:101", "")?] {
+        let _ = d.on_peer_message(a, ut_v4_update(65002u32, "10.1.0.0/16", ut_octets(UT_PEER, "")?)?, 300u64)
+        assert ft_best(d, "10.1.0.0/16")?
+        let _ = d.on_peer_message(a, ut_v4_update(65002u32, "10.1.0.0/16", bad)?, 310u64)
+        assert !ft_best(d, "10.1.0.0/16")? && d.peers[0u64].session_up
+        let _ = d.on_peer_message(a, ut_v6_update(65002u32, "2001:db8:1::/48", ut_octets(UT_PEER, UT_PEER)?)?, 300u64)
+        assert !(d.rib.best_v6_path(parse_ipv6_prefix("2001:db8:1::/48")?) is .None)
+        if bad.view_of()[10u64] == 0xffu8 { continue }
+        let _ = d.on_peer_message(a, ut_v6_update(65002u32, "2001:db8:1::/48", bad)?, 310u64)
+        assert d.rib.best_v6_path(parse_ipv6_prefix("2001:db8:1::/48")?) is .None && d.peers[0u64].session_up
+    }
+}
+
+test "netlink: neighbor table entries, whole and cut short" {
+    let b: Vec<u8> = [AF_INET6, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0x80u8, 1u8]
+    push_attr(NDA_DST, parse_ipv6(UT_PEER)?.to_bytes().view_of(), mut b)
+    let n: KernelNeighbor = KernelNeighbor { index: 5u32, addr: parse_ipv6(UT_PEER)?, state: 4u16 }
+    assert decode_netlink(nl_message(RTM_NEWNEIGH, 0u16, 1u32, b).view_of()) == [.NeighborAdded(n)]
+    assert decode_netlink(nl_message(RTM_DELNEIGH, 0u16, 1u32, b).view_of()) == [.NeighborRemoved(n)]
+    for len in 0u64..b.len() {
+        assert decode_netlink(nl_message(RTM_NEWNEIGH, 0u16, 1u32, b.view_of()[0u64..len].to_vec()).view_of()).is_empty()
+    }
+    b[0u64] = AF_INET
+    assert decode_netlink(nl_message(RTM_NEWNEIGH, 0u16, 1u32, b).view_of()).is_empty()
+    assert encode_dump(RTM_GETNEIGH, AF_INET6, 1u32).len() == 28u64
+}

@@ -1,0 +1,355 @@
+/// Peer groups: inheritance, configuration round trip, changes, HTTP API, gRPC and `bldctl`.
+namespace bloodybgp
+
+const PG_CONFIG: str = r#"{
+  "global": {"local_as": 65001, "router_id": "1.1.1.1", "max_dynamic_neighbors": 7},
+  "peer_groups": [
+    {"name": "edge", "remote_as": 65002, "hold_time": 30, "description": "from group", "passive": false,
+     "gr_enabled": true, "default_import_accept": false, "families": ["l2vpn-evpn"], "llgr_enabled": true, "llgr_families": ["ipv4", "l2vpn-evpn"], "bfd": true, "bfd_min_tx_ms": 50}
+  ],
+  "peers": [
+    {"peer_ip": "10.0.0.2", "peer_group": "edge"},
+    {"peer_ip": "10.0.0.3", "peer_group": "edge", "remote_as": 65003, "hold_time": 0, "gr_enabled": false, "llgr_enabled": false, "llgr_families": [], "description": "", "families": []},
+    {"peer_ip": "10.0.0.4", "remote_as": 65004}
+  ],
+  "dynamic_neighbors": [{"prefix": "192.0.2.77/24", "peer_group": "edge"}]
+}"#
+
+fn pg_daemon(cfg: str) -> DaemonState fails { std.Malformed, std.json.Bad } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    assert apply_daemon_config(mut d, std.json.decode<DaemonConfig>(cfg)?, 1u64) is .Ok(_)
+    d
+}
+
+fn pg_reload(mut d: DaemonState, cfg: str) -> Result<ReloadSummary, str> fails { std.json.Bad } {
+    apply_daemon_config(mut d, std.json.decode<DaemonConfig>(cfg)?, 2u64)
+}
+
+/// Bring neighbor number `i` up.
+fn pg_up(mut d: DaemonState, i: u64, asn: u32) {
+    let ip: u32 = d.peers[i].config.peer_ip
+    let _ = d.on_peer_connected(ip, 10u64)
+    let _ = d.on_peer_message(ip, .Open(OpenMessage.new(asn, 90u16, ip)), 20u64)
+    let _ = d.on_peer_message(ip, .Keepalive, 30u64)
+}
+
+test "peer group: a written key belongs to the neighbor, also with a zero value" {
+    let d: DaemonState = pg_daemon(PG_CONFIG)?
+    let a: PeerConfig = d.peers[0u64].config.clone()
+    assert a.remote_as == 65002u32 && a.hold_time == 30u16 && a.description == "from group" && !a.passive && a.gr_enabled
+    assert !a.default_import_accept && family_mask_names(a.families) == ["l2vpn-evpn"]
+    // Settings of other features are plain settings, so a group carries them too.
+    assert a.llgr_enabled && gr_mask_names(a.llgr_families) == ["ipv4", "l2vpn-evpn"] && a.bfd && a.bfd_min_tx_ms == 50u32
+    let b: PeerConfig = d.peers[1u64].config.clone()
+    assert b.remote_as == 65003u32 && b.hold_time == 0u16 && b.description == "" && !b.gr_enabled && b.families == 0u16
+    assert !b.passive && !b.default_import_accept
+    // Not a member: the defaults apply.
+    let c: PeerConfig = d.peers[2u64].config.clone()
+    assert c.hold_time == 90u16 && c.passive && !c.gr_enabled && c.peer_group == ""
+}
+
+test "peer group: every setting is carried, and every one survives JSON" {
+    // A value that is not the default for each setting, so that a forgotten one shows.
+    let all: UpdatePeerRequest = UpdatePeerRequest {
+        remote_as: .Some(65002u32), peer_port: .Some(1u16), hold_time: .Some(33u16), passive: .Some(false), rr_client: .Some(true),
+        description: .Some("d"), import_policies: .Some(["i"]), export_policies: .Some(["e"]), default_import_accept: .Some(false),
+        default_export_accept: .Some(false), gr_enabled: .Some(true), gr_restart_time: .Some(9u16), add_path_send: .Some(true),
+        add_path_recv: .Some(true), add_path_max_paths: .Some(2u8), max_prefixes: .Some(5u64), max_tx_bytes: .Some(6u64),
+        families: .Some(["l2vpn-evpn"]), flowspec_validate: .Some(false), prefix_sid: .Some(true), next_hop: .Some("self"),
+        auth_password: .Some("pw"), multihop_ttl: .Some(3u8), ttl_security: .Some(4u8), peer_group: .Some("g"), extended_next_hop: .Some(true),
+        route_server_client: .Some(true), gr_notification: .Some(true), llgr_enabled: .Some(true), llgr_stale_time: .Some(8u32), llgr_families: .Some(["ipv6"]),
+        bfd: .Some(true), bfd_min_tx_ms: .Some(11u32), bfd_min_rx_ms: .Some(12u32), bfd_multiplier: .Some(13u8), bfd_multihop: .Some(true),
+    }
+    assert merge_settings(all, UpdatePeerRequest {}) == all
+    assert merge_settings(UpdatePeerRequest {}, all) == all
+    assert merge_settings(UpdatePeerRequest { hold_time: .Some(0u16) }, all).hold_time == .Some(0u16)
+    let r: AddPeerRequest = AddPeerRequest { peer_ip: "10.0.0.2", interface: "eth0", admin_down: true }
+    overlay_peer_request(all, mut r)
+    // Written out by hand, a request says the same as one that was read.
+    assert r.own_settings() == all
+    let back: AddPeerRequest = std.json.decode<AddPeerRequest>(std.json.encode<AddPeerRequest>(r))?
+    assert back.own == .Some(all.clone())
+    back.own = .None
+    assert back == r
+    let g: PeerGroup = PeerGroup { name: "g", settings: all }
+    assert std.json.decode<PeerGroup>(std.json.encode<PeerGroup>(g))? == g
+}
+
+test "peer group: an exported configuration has the reference and the own settings, and reloads the same" {
+    let d: DaemonState = pg_daemon(PG_CONFIG)?
+    pg_up(mut d, 0u64, 65002u32)
+    let text: str = std.json.encode<DaemonConfig>(export_daemon_config(d))
+    let out: DaemonConfig = std.json.decode<DaemonConfig>(text)?
+    assert out.peers[0u64].own == .Some(UpdatePeerRequest { peer_group: .Some("edge") })
+    assert out.peers[1u64].own == .Some(UpdatePeerRequest {
+        peer_group: .Some("edge"), remote_as: .Some(65003u32), hold_time: .Some(0u16), gr_enabled: .Some(false), description: .Some(""), families: .Some([]),
+        llgr_enabled: .Some(false), llgr_families: .Some([]),
+    })
+    // A neighbor without a group still shows every setting.
+    assert text.contains(r#""peer_ip":"10.0.0.4""#) && out.peers[2u64].own is .Some(s) && s.hold_time == .Some(90u16)
+    assert out.peer_groups.len() == 1u64 && out.peer_groups[0u64].settings.hold_time == .Some(30u16) && out.peer_groups[0u64].settings.max_prefixes is .None
+    assert out.dynamic_neighbors == [DynamicNeighbor { prefix: "192.0.2.0/24", peer_group: "edge" }]
+    assert out.global.max_dynamic_neighbors == 7u32
+    let before: Vec<PeerConfig> = d.peers.map({ p => p.config.clone() })
+    let .Ok(sum) = pg_reload(mut d, text)? else { assert false; return }
+    assert sum.peers_updated == 3u64 && sum.peers_removed == 0u64 && sum.peer_groups == 1u64 && sum.dynamic_neighbors == 1u64
+    assert d.peers.map({ p => p.config.clone() }) == before
+    assert d.peers[0u64].fsm.state is .Established
+    assert std.json.encode<DaemonConfig>(export_daemon_config(d)) == text
+    // Without the group in the file its members no longer make sense, and nothing changes.
+    assert pg_reload(mut d, r#"{"peers":[{"peer_ip":"10.0.0.2","peer_group":"edge"}]}"#)? is .Err(why) && why.contains("peer group not found: edge")
+    assert d.peers.len() == 3u64 && d.peer_groups.len() == 1u64
+}
+
+test "peer group: a configuration with errors is refused as a whole" {
+    for (cfg, part) in [
+        (r#"{"peer_groups":[{"name":"g"},{"name":"g"}]}"#, "duplicate peer group"),
+        (r#"{"peer_groups":[{"name":""}]}"#, "needs a name"),
+        (r#"{"peer_groups":[{"name":"g","peer_group":"h"}]}"#, "cannot belong"),
+        (r#"{"peer_groups":[{"name":"g","hold_time":2}]}"#, "hold_time"),
+        (r#"{"peer_groups":[{"name":"g","import_policies":["nope"]}]}"#, "nope"),
+        (r#"{"peer_groups":[{"name":"g","auth_password_set":true}]}"#, "auth_password is missing"),
+        (r#"{"peers":[{"peer_ip":"10.0.0.2","peer_group":"g","remote_as":65002}]}"#, "peer group not found"),
+        // Nobody says which AS: neither the neighbor nor the group.
+        (r#"{"peer_groups":[{"name":"g"}],"peers":[{"peer_ip":"10.0.0.2","peer_group":"g"}]}"#, "remote_as"),
+        (r#"{"peers":[{"peer_ip":"10.0.0.2"}]}"#, "remote_as"),
+        // Fine apart, but not together.
+        (r#"{"peer_groups":[{"name":"g","remote_as":65002,"multihop_ttl":3}],"peers":[{"peer_ip":"10.0.0.2","peer_group":"g","ttl_security":254}]}"#, "10.0.0.2"),
+        (r#"{"dynamic_neighbors":[{"prefix":"10.0.0.0/8","peer_group":"g"}]}"#, "peer group not found"),
+        (r#"{"peer_groups":[{"name":"g"}],"dynamic_neighbors":[{"prefix":"10.0.0.0/33","peer_group":"g"}]}"#, "invalid prefix"),
+        (r#"{"peer_groups":[{"name":"g"}],"dynamic_neighbors":[{"prefix":"10.0.0.0/8","peer_group":"g"},{"prefix":"10.1.0.0/8","peer_group":"g"}]}"#, "duplicate prefix"),
+    ] {
+        let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+        let r: Result<ReloadSummary, str> = pg_reload(mut d, cfg)?
+        assert r is .Err(why) && why.contains(part)
+        assert d.peers.is_empty() && d.peer_groups.is_empty() && d.dynamic.prefixes.is_empty()
+    }
+}
+
+test "peer group: a change reaches the members, and resets only the sessions that need it" {
+    let d: DaemonState = pg_daemon(PG_CONFIG)?
+    pg_up(mut d, 0u64, 65002u32)
+    pg_up(mut d, 1u64, 65003u32)
+    let edge: UpdatePeerRequest = d.peer_groups[0u64].settings.clone()
+    // Takes effect at once.
+    let next: UpdatePeerRequest = merge_settings(UpdatePeerRequest { max_prefixes: .Some(9u64), description: .Some("new") }, edge)
+    assert d.set_peer_group("edge", next, false, 50u64) == .Ok(GroupChange {})
+    assert d.peers[0u64].config.max_prefixes == 9u64 && d.peers[0u64].config.description == "new"
+    assert d.peers[1u64].config.max_prefixes == 9u64 && d.peers[1u64].config.description == ""
+    assert d.peers[0u64].fsm.state is .Established && d.peers[1u64].fsm.state is .Established
+    // Agreed in the OPEN: the member with a hold time of its own keeps its session.
+    next.hold_time = .Some(60u16)
+    assert d.set_peer_group("edge", next, false, 60u64) is .Ok(c) && c.sessions_reset == 1u64
+    assert d.peers[0u64].config.hold_time == 60u16 && !(d.peers[0u64].fsm.state is .Established)
+    assert d.peers[1u64].config.hold_time == 0u16 && d.peers[1u64].fsm.state is .Established
+    // A setting that the group no longer has goes back to the default.
+    next.max_prefixes = .None
+    assert d.set_peer_group("edge", next, false, 70u64) is .Ok(_)
+    assert d.peers[1u64].config.max_prefixes == 0u64
+    // One member that cannot take the change stops all of it.
+    let before: Vec<PeerConfig> = d.peers.map({ p => p.config.clone() })
+    next.remote_as = .None
+    next.max_prefixes = .Some(1u64)
+    assert d.set_peer_group("edge", next, false, 80u64) is .Err((code, why)) && code == "invalid_as" && why.contains("10.0.0.2")
+    assert d.peers.map({ p => p.config.clone() }) == before && d.peer_groups[0u64].settings.remote_as == .Some(65002u32)
+    assert d.set_peer_group("nope", next, false, 80u64) is .Err((c2, _)) && c2 == "not_found"
+}
+
+test "peer group: a change of a member becomes its own setting; leaving the group drops the rest" {
+    let d: DaemonState = pg_daemon(PG_CONFIG)?
+    assert d.change_neighbor(0u64, UpdatePeerRequest { hold_time: .Some(45u16) }, 5u64) is .Ok(_)
+    let next: UpdatePeerRequest = merge_settings(UpdatePeerRequest { hold_time: .Some(20u16), gr_restart_time: .Some(7u16) }, d.peer_groups[0u64].settings)
+    assert d.set_peer_group("edge", next, false, 6u64) is .Ok(_)
+    assert d.peers[0u64].config.hold_time == 45u16 && d.peers[0u64].config.gr_restart_time == 7u16
+    // Policies that are set through their own endpoint count too.
+    assert d.set_peer_policy(d.peers[0u64].config.peer_ip, [], [], true, true) is .Ok(true)
+    assert d.set_peer_group("edge", next, false, 7u64) is .Ok(_)
+    assert d.peers[0u64].config.default_import_accept
+    // The AS came from the group, so it has to be given now.
+    assert d.change_neighbor(0u64, UpdatePeerRequest { peer_group: .Some("") }, 8u64) is .Err((code, _)) && code == "invalid_as"
+    assert d.change_neighbor(0u64, UpdatePeerRequest { peer_group: .Some(""), remote_as: .Some(65002u32) }, 8u64) is .Ok(_)
+    let c: PeerConfig = d.peers[0u64].config.clone()
+    assert c.hold_time == 45u16 && c.gr_restart_time == 120u16 && !c.gr_enabled && c.passive && c.peer_group == ""
+    // And back: what the neighbor has of its own still wins.
+    assert d.change_neighbor(0u64, UpdatePeerRequest { peer_group: .Some("edge") }, 9u64) is .Ok(_)
+    assert d.peers[0u64].config.hold_time == 45u16 && d.peers[0u64].config.gr_restart_time == 7u16
+    assert d.change_neighbor(0u64, UpdatePeerRequest { peer_group: .Some("nope") }, 9u64) is .Err((c2, _)) && c2 == "unknown_peer_group"
+    assert d.change_neighbor(0u64, UpdatePeerRequest {}, 9u64) is .Err((c3, _)) && c3 == "nothing_to_change"
+}
+
+test "peer group: a group in use stays" {
+    let d: DaemonState = pg_daemon(PG_CONFIG)?
+    assert d.delete_peer_group("edge") is .Some((code, why)) && code == "peer_group_in_use" && why.contains("10.0.0.2")
+    let _ = d.remove_peer(parse_ipv4("10.0.0.2")?)
+    let _ = d.remove_peer(parse_ipv4("10.0.0.3")?)
+    assert d.delete_peer_group("edge") is .Some((c2, w2)) && c2 == "peer_group_in_use" && w2.contains("192.0.2.0/24")
+    assert d.delete_dynamic_prefix("192.0.2.0/24", "edge") is .None
+    assert d.delete_peer_group("edge") is .None && d.peer_groups.is_empty()
+    assert d.delete_peer_group("edge") is .Some((c3, _)) && c3 == "not_found"
+}
+
+test "peer group: the password never comes out, and a reload keeps it" {
+    if !tcp_md5_supported() { return }
+    let cfg: str = r#"{"peer_groups":[{"name":"g","remote_as":65002,"auth_password":"hunter2"}],
+        "peers":[{"peer_ip":"10.0.0.2","peer_group":"g"},{"peer_ip":"10.0.0.3","peer_group":"g","auth_password":""},{"peer_ip":"10.0.0.4","peer_group":"g","auth_password":"swordfish"}]}"#
+    let d: DaemonState = pg_daemon(cfg)?
+    let check: fn(DaemonState) -> bool = { d =>
+        d.peers[0u64].config.auth == PeerSecret.new("hunter2") && !d.peers[1u64].config.auth.is_set() && d.peers[2u64].config.auth == PeerSecret.new("swordfish")
+    }
+    assert check(d)
+    let text: str = std.json.encode<DaemonConfig>(export_daemon_config(d))
+    assert !text.contains("hunter2") && !text.contains("swordfish")
+    assert !std.json.encode<Vec<PeerSummary>>(d.list_peers()).contains("hunter2")
+    assert export_daemon_config(d).peer_groups[0u64].auth_password_set
+    assert pg_reload(mut d, text)? is .Ok(_)
+    assert check(d)
+}
+
+test "HTTP: peer groups and dynamic neighbors" {
+    let store: std.sync.Shared<std.sync.Mutex<DaemonState>> = std.sync.Shared.new_mutex<DaemonState>(mk_test_daemon(65001u32, "1.1.1.1")?)
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ApiApp(move store) } {
+        let json: str = "Content-Type: application/json\r\n"
+        assert http.call(http.Method.Get, "/peer-groups").status == 200u16
+        assert http.call(http.Method.Post, "/peer-groups", json, r#"{"name":"g a","remote_as":65002,"hold_time":30}"#).status == 201u16
+        assert http.call(http.Method.Post, "/peer-groups", json, r#"{"name":"g a"}"#).status == 409u16
+        assert http.call(http.Method.Post, "/peer-groups", json, r#"{"name":"h","hold_time":1}"#).status == 400u16
+        assert http.call(http.Method.Post, "/peer-groups", json, r#"{"hold_time":30}"#).status == 422u16
+        assert http.call(http.Method.Post, "/peer-groups").status == 400u16
+        assert http.call(http.Method.Post, "/peers", json, r#"{"peer_ip":"10.0.0.2","peer_group":"g a"}"#).status == 201u16
+        assert http.call(http.Method.Post, "/peers", json, r#"{"peer_ip":"10.0.0.3","peer_group":"nope","remote_as":1}"#).status == 400u16
+        assert http.call(http.Method.Post, "/peers", json, r#"{"peer_ip":"10.0.0.3"}"#).status == 400u16
+        let p: PeerSummary = std.json.decode<PeerSummary>(std.bytes.to_str(http.call(http.Method.Get, "/peers/10.0.0.2").body.as_bytes())?)?
+        assert p.remote_as == 65002u32 && p.hold_time == 30u16 && p.peer_group == "g a" && !p.dynamic
+        let done: http.Response = http.call(http.Method.Patch, "/peer-groups/g%20a", json, r#"{"hold_time":60}"#)
+        assert done.status == 200u16
+        let r: UpdatePeerGroupReply = std.json.decode<UpdatePeerGroupReply>(std.bytes.to_str(done.body.as_bytes())?)?
+        assert r.peer_group.settings.hold_time == .Some(60u16) && r.peer_group.settings.remote_as == .Some(65002u32) && r.sessions_reset == 0u64
+        assert http.call(http.Method.Patch, "/peer-groups/nope", json, r#"{"hold_time":60}"#).status == 404u16
+        assert http.call(http.Method.Patch, "/peer-groups/g%20a", json, "{}").status == 400u16
+        assert http.call(http.Method.Delete, "/peer-groups/g%20a").status == 409u16
+        assert http.call(http.Method.Delete, "/peer-groups/nope").status == 404u16
+        assert http.call(http.Method.Post, "/dynamic-neighbors", json, r#"{"prefix":"2001:db8::1/64","peer_group":"g a"}"#).status == 201u16
+        assert http.call(http.Method.Post, "/dynamic-neighbors", json, r#"{"prefix":"2001:db8::/64","peer_group":"g a"}"#).status == 409u16
+        assert http.call(http.Method.Post, "/dynamic-neighbors", json, r#"{"prefix":"10.0.0.0/8","peer_group":"nope"}"#).status == 400u16
+        assert std.bytes.to_str(http.call(http.Method.Get, "/dynamic-neighbors").body.as_bytes())? == r#"[{"prefix":"2001:db8::/64","peer_group":"g a"}]"#
+        assert http.call(http.Method.Delete, "/dynamic-neighbors", json, r#"{"prefix":"2001:db8::/64","peer_group":"other"}"#).status == 404u16
+        assert http.call(http.Method.Delete, "/dynamic-neighbors", json, r#"{"prefix":"2001:db8::/64"}"#).status == 204u16
+        assert http.call(http.Method.Delete, "/dynamic-neighbors", json, r#"{"prefix":"2001:db8::/64"}"#).status == 404u16
+        assert http.call(http.Method.Delete, "/peers/10.0.0.2").status == 204u16
+        assert http.call(http.Method.Delete, "/peer-groups/g%20a").status == 204u16
+    }
+}
+
+fn pg_api_group(name: str, asn: u32, hold: u64) -> api.PeerGroup {
+    api.PeerGroup {
+        conf: .Some(api.PeerGroupConf { peer_group_name: name.clone(), peer_asn: asn }),
+        timers: .Some(api.Timers { config: .Some(api.TimersConfig { hold_time: hold }) }),
+        transport: .Some(api.Transport { passive_mode: true }),
+    }
+}
+
+test "gRPC: peer groups, members and dynamic neighbors" {
+    provide { std.sys.Random.Fixed } {
+        let c: TgClient = tg_open(mk_test_daemon(65001u32, "1.1.1.1")?, ApiAuth {})
+        defer tg_close(move c)
+        let _ = tg_ok(mut c, .AddPeerGroup, api.AddPeerGroupRequest.encode(api.AddPeerGroupRequest { peer_group: .Some(pg_api_group("g", 65002u32, 30u64)) }))?
+        assert tg_code(mut c, .AddPeerGroup, api.AddPeerGroupRequest.encode(api.AddPeerGroupRequest { peer_group: .Some(pg_api_group("g", 0u32, 0u64)) }))? == "6"
+        assert tg_code(mut c, .AddPeerGroup, api.AddPeerGroupRequest.encode(api.AddPeerGroupRequest { peer_group: .Some(pg_api_group("", 0u32, 0u64)) }))? == "3"
+        assert tg_code(mut c, .AddPeerGroup, [])? == "3"
+        let odd: api.PeerGroup = pg_api_group("odd", 0u32, 0u64)
+        odd.tcp_ao = .Some(api.TcpAoPeerConfig {})
+        assert tg_code(mut c, .AddPeerGroup, api.AddPeerGroupRequest.encode(api.AddPeerGroupRequest { peer_group: .Some(odd) }))? == "12"
+
+        // Zero means "not set": the group decides. A value that is not zero wins.
+        let m: api.Peer = api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.2", peer_group: "g" }) }
+        let _ = tg_ok(mut c, .AddPeer, api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(m.clone()) }))?
+        let n: api.Peer = api.Peer {
+            conf: .Some(api.PeerConf { neighbor_address: "10.0.0.3", peer_group: "g", peer_asn: 65003u32 }),
+            timers: .Some(api.Timers { config: .Some(api.TimersConfig { hold_time: 90u64 }) }),
+        }
+        let _ = tg_ok(mut c, .AddPeer, api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(n.clone()) }))?
+        let stray: api.Peer = api.Peer { conf: .Some(api.PeerConf { neighbor_address: "10.0.0.9", peer_group: "nope", peer_asn: 1u32 }) }
+        assert tg_code(mut c, .AddPeer, api.AddPeerRequest.encode(api.AddPeerRequest { peer: .Some(stray) }))? == "5"
+        let show: fn(DaemonState, u64) -> (u32, u16, bool, u16) = { d, i => (d.peers[i].config.remote_as, d.peers[i].config.hold_time, d.peers[i].config.passive, d.peers[i].config.peer_port) }
+        assert std.sync.Shared.with_mutex(c.store, { d => (show(d, 0u64), show(d, 1u64)) }) == ((65002u32, 30u16, true, 179u16), (65003u32, 90u16, true, 179u16))
+        let peers: Vec<Vec<u8>> = tg_ok(mut c, .ListPeer, [])?
+        let first: api.ListPeerResponse = api.ListPeerResponse.decode(peers[0u64].view_of(), GRPC_DECODE_OPTIONS)?
+        assert first.peer is .Some(p) && p.conf is .Some(pc) && pc.peer_group == "g" && p.state is .Some(ps) && ps.peer_group == "g" && ps.peer_asn == 65002u32
+
+        // Replacing the group reaches both; replacing a member gives back what it no longer names.
+        let _ = tg_ok(mut c, .UpdatePeerGroup, api.UpdatePeerGroupRequest.encode(api.UpdatePeerGroupRequest { peer_group: .Some(pg_api_group("g", 65002u32, 45u64)) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => (show(d, 0u64).1, show(d, 1u64).1) }) == (45u16, 90u16)
+        n.timers = .None
+        let _ = tg_ok(mut c, .UpdatePeer, api.UpdatePeerRequest.encode(api.UpdatePeerRequest { peer: .Some(n.clone()) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => show(d, 1u64) }) == (65003u32, 45u16, true, 179u16)
+        assert tg_code(mut c, .UpdatePeerGroup, api.UpdatePeerGroupRequest.encode(api.UpdatePeerGroupRequest { peer_group: .Some(pg_api_group("nope", 1u32, 0u64)) }))? == "5"
+
+        let groups: Vec<Vec<u8>> = tg_ok(mut c, .ListPeerGroup, [])?
+        let g: api.ListPeerGroupResponse = api.ListPeerGroupResponse.decode(groups[0u64].view_of(), GRPC_DECODE_OPTIONS)?
+        assert groups.len() == 1u64 && g.peer_group is .Some(x) && x.conf is .Some(xc) && xc.peer_asn == 65002u32
+        // What is listed can be sent back.
+        assert grpc_peer_group_from_api(g.peer_group, 65001u32, 0x01010101u32)?.settings == (UpdatePeerRequest { remote_as: .Some(65002u32), hold_time: .Some(45u16), passive: .Some(true) })
+        assert tg_ok(mut c, .ListPeerGroup, api.ListPeerGroupRequest.encode(api.ListPeerGroupRequest { peer_group_name: "x" }))?.is_empty()
+
+        let dn: api.DynamicNeighbor = api.DynamicNeighbor { prefix: "192.0.2.0/24", peer_group: "g" }
+        let _ = tg_ok(mut c, .AddDynamicNeighbor, api.AddDynamicNeighborRequest.encode(api.AddDynamicNeighborRequest { dynamic_neighbor: .Some(dn.clone()) }))?
+        assert tg_code(mut c, .AddDynamicNeighbor, api.AddDynamicNeighborRequest.encode(api.AddDynamicNeighborRequest { dynamic_neighbor: .Some(dn.clone()) }))? == "6"
+        dn.prefix = "192.0.2.0"
+        assert tg_code(mut c, .AddDynamicNeighbor, api.AddDynamicNeighborRequest.encode(api.AddDynamicNeighborRequest { dynamic_neighbor: .Some(dn.clone()) }))? == "3"
+        dn.prefix = "198.51.100.0/24"
+        dn.peer_group = "nope"
+        assert tg_code(mut c, .AddDynamicNeighbor, api.AddDynamicNeighborRequest.encode(api.AddDynamicNeighborRequest { dynamic_neighbor: .Some(dn.clone()) }))? == "5"
+        assert tg_ok(mut c, .ListDynamicNeighbor, [])?.len() == 1u64
+        assert tg_ok(mut c, .ListDynamicNeighbor, api.ListDynamicNeighborRequest.encode(api.ListDynamicNeighborRequest { peer_group: "x" }))?.is_empty()
+
+        let gone: Vec<u8> = api.DeletePeerGroupRequest.encode(api.DeletePeerGroupRequest { name: "g" })
+        assert tg_code(mut c, .DeletePeerGroup, gone)? == "9"
+        assert tg_code(mut c, .DeleteDynamicNeighbor, api.DeleteDynamicNeighborRequest.encode(api.DeleteDynamicNeighborRequest { prefix: "192.0.2.0/24" }))? == "3"
+        let _ = tg_ok(mut c, .DeleteDynamicNeighbor, api.DeleteDynamicNeighborRequest.encode(api.DeleteDynamicNeighborRequest { prefix: "192.0.2.0/24", peer_group: "g" }))?
+        // A request without the group takes the neighbor out of it.
+        n.conf = .Some(api.PeerConf { neighbor_address: "10.0.0.3", peer_asn: 65003u32 })
+        let _ = tg_ok(mut c, .UpdatePeer, api.UpdatePeerRequest.encode(api.UpdatePeerRequest { peer: .Some(n.clone()) }))?
+        assert std.sync.Shared.with_mutex(c.store, { d => (show(d, 1u64), d.peers[1u64].config.peer_group.clone()) }) == ((65003u32, 90u16, false, 179u16), "")
+        let _ = tg_ok(mut c, .DeletePeer, api.DeletePeerRequest.encode(api.DeletePeerRequest { address: "10.0.0.2" }))?
+        let _ = tg_ok(mut c, .DeletePeerGroup, gone)?
+        assert tg_code(mut c, .DeletePeerGroup, gone)? == "5"
+    }
+}
+
+test "bldctl: peer groups and dynamic neighbors" {
+    let group: str = r#"[{"name":"g","auth_password_set":false,"remote_as":65002,"description":"edge"},{"name":"any","auth_password_set":false}]"#
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    for (m, path, status, body) in [
+        (http.Method.Get, "/peer-groups", 200u16, group),
+        (http.Method.Post, "/peer-groups", 201u16, "{}"),
+        (http.Method.Patch, "/peer-groups/g", 200u16, r#"{"peer_group":{"name":"g"},"sessions_reset":2,"needs_soft_reset_in":true}"#),
+        (http.Method.Delete, "/peer-groups/g", 204u16, ""),
+        (http.Method.Get, "/dynamic-neighbors", 200u16, r#"[{"prefix":"10.0.0.0/8","peer_group":"g"}]"#),
+        (http.Method.Post, "/dynamic-neighbors", 201u16, "{}"),
+        (http.Method.Delete, "/dynamic-neighbors", 204u16, ""),
+        (http.Method.Post, "/peers", 201u16, "{}"),
+    ] {
+        cfg = http.ClientStubConfig.with_route(move cfg, http.StubRoute.text(m, http.StubMatch.Exact { path: path.clone() }, status, body.clone()))
+    }
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let base: str = "http://127.0.0.1:8080"
+        assert run_bldctl(["peer-group"], base) == 0u8
+        assert run_bldctl(["peer-group", "g"], base) == 0u8
+        assert run_bldctl(["peer-group", "nope"], base) == 1u8
+        assert run_bldctl(["peer-group", "add", "g", "as", "65002", "--hold", "30"], base) == 0u8
+        assert run_bldctl(["peer-group", "add"], base) == 2u8
+        assert run_bldctl(["peer-group", "add", "g", "--bogus"], base) == 2u8
+        assert run_bldctl(["peer-group", "update", "g", "--hold", "60"], base) == 0u8
+        assert run_bldctl(["peer-group", "del", "g"], base) == 0u8
+        assert run_bldctl(["dynamic-neighbor"], base) == 0u8
+        assert run_bldctl(["dynamic-neighbor", "add", "10.0.0.0/8", "peer-group", "g"], base) == 0u8
+        assert run_bldctl(["dynamic-neighbor", "add", "10.0.0.0/8"], base) == 2u8
+        assert run_bldctl(["dynamic-neighbor", "del", "10.0.0.0/8"], base) == 0u8
+        assert run_bldctl(["neighbor", "add", "10.0.0.2", "--peer-group", "g"], base) == 0u8
+        assert run_bldctl(["neighbor", "add", "10.0.0.2", "--hold", "30"], base) == 2u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        for part in ["edge", "any", "added peer group g", "sessions reset, because the change needs a new one: 2", "10.0.0.0/8", "added neighbor 10.0.0.2 (peer group g)"] {
+            assert out.contains(part)
+        }
+    }
+}

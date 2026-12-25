@@ -219,7 +219,7 @@ fn DaemonState.family_peer_name(d: DaemonState, p: FamilyPath) -> str {
         return format_ipv4(d.local.router_id)
     }
     match d.find_peer_index(p.peer_ip) {
-        .Some(i) => d.peers[i].config.addr_str(),
+        .Some(i) => d.peers[i].addr_text(),
         .None => format_ipv4(p.peer_ip),
     }
 }

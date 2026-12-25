@@ -89,6 +89,8 @@ pub struct KernelSnapshot {
     pub routes: Vec<KernelRoute> = [],
     /// Routes with protocol number `bgp`.
     pub bgp: Vec<KernelRoute> = [],
+    /// Only read for unnumbered neighbors.
+    pub neighbors: Vec<KernelNeighbor> = [],
 }
 
 enum FibWant {
@@ -166,6 +168,7 @@ pub fn KernelSnapshot.add(mut s: KernelSnapshot, move ev: KernelEvent) {
     match move ev {
         .LinkAdded(l) => s.links.push(l),
         .AddrAdded(a) => s.addrs.push(a),
+        .NeighborAdded(n) => s.neighbors.push(n),
         .RouteAdded(r) => if r.protocol == RTPROT_BGP {
             s.bgp.push(r)
         } else if r.table != RT_TABLE_LOCAL {
@@ -244,14 +247,16 @@ fn DaemonState.fib_mark_refused(mut d: DaemonState) {
 fn FibState.resolve(f: FibState, ip: IpKey) -> Option<FibHop> {
     if ip.is_unspecified() || ip.is_loopback() { return .None }
     // Our own address cannot be a next hop (RFC 4271 §6.3).
-    for a in f.addrs { if a.addr == ip { return .None } }
+    for a in f.addrs {
+        if a.addr.hi == ip.hi && a.addr.lo == ip.lo && a.addr.v6 == ip.v6 && (ip.scope == 0u32 || a.index == ip.scope) { return .None }
+    }
     let len: u8 = ip.bits()
     loop {
         if f.routes.get_view(FibKey { table: RT_TABLE_MAIN, dst: IpNet { addr: ip.masked(len), len } }) is .Some(rs) {
             let pick: Option<u64> = .None
             let usable: u64 = 0u64
             for i in 0u64..rs.len() {
-                if rs[i].gone { continue }
+                if rs[i].gone || (ip.scope != 0u32 && rs[i].oif != ip.scope) { continue }
                 usable += 1u64
                 pick = match pick {
                     .Some(b) if rs[b].metric <= rs[i].metric => .Some(b),
@@ -261,7 +266,7 @@ fn FibState.resolve(f: FibState, ip: IpKey) -> Option<FibHop> {
             if pick is .Some(b) {
                 // A link-local address says nothing about the interface, unless there is just one.
                 if rs[b].kind != RTN_UNICAST || rs[b].oif == 0u32 || (ip.is_link_local() && usable != 1u64) { return .None }
-                return .Some(FibHop { gateway: rs[b].gateway ?? ip, oif: rs[b].oif, labels: rs[b].labels.clone() })
+                return .Some(FibHop { gateway: rs[b].gateway ?? IpKey { v6: ip.v6, hi: ip.hi, lo: ip.lo }, oif: rs[b].oif, labels: rs[b].labels.clone() })
             }
         }
         if len == 0u8 { return .None }
@@ -296,7 +301,14 @@ fn DaemonState.fib_learn_update(mut d: DaemonState, upd: UpdateMessage) {
     for a in upd.attrs {
         match a {
             .NextHop(ip) => d.fib_learn(IpKey.v4(ip)),
-            .MpReachNlri { next_hop, .. } => d.fib_learn_octets(next_hop),
+            .MpNextHopV4(raw) => {
+                let (ip, h): (u32, Option<Box<Hop6>>) = v4_hop_from_wire(raw.view_of(), upd.ifindex)
+                d.fib_learn(if unbox_hop6(h) is .Some(hop) { hop.key() } else { IpKey.v4(ip) })
+            },
+            .MpReachNlri { next_hop, .. } => match Hop6.from_wire(next_hop.view_of(), upd.ifindex) {
+                .Some(h) if h.ifindex != 0u32 => d.fib_learn(h.key()),
+                _ => d.fib_learn_octets(next_hop),
+            },
             .MpReachFamily { family, next_hop, .. } if family_is_vpn(family) => d.fib_learn_octets(next_hop),
             _ => (),
         }
@@ -351,7 +363,7 @@ fn DaemonState.fib_prune_hops(mut d: DaemonState) {
 /// Take over a complete reading of the kernel tables. The first one switches everything on.
 pub fn DaemonState.fib_load(mut d: DaemonState, move s: KernelSnapshot) {
     let first: bool = !d.fib.active
-    let KernelSnapshot { links, addrs, routes, bgp } = move s
+    let KernelSnapshot { links, addrs, routes, bgp, .. } = move s
     let changed: Vec<FibKey> = d.fib.routes.keys()
     d.fib.links = links
     d.fib.addrs = addrs
@@ -371,8 +383,8 @@ pub fn DaemonState.fib_load(mut d: DaemonState, move s: KernelSnapshot) {
         let (vpn_ips, _): (Vec<IpKey>, Vec<Vec<u8>>) = d.fam_rib.set_tracking(true)
         for ip in vpn_ips { ips.push(ip) }
         d.fib_refresh_hops(ips)
-        for p in d.rib.loc_rib() { d.fib_note_v4(p.prefix) }
-        for p in d.rib.loc_rib_v6() { d.fib_note_v6(p.prefix) }
+        for p in d.rib.loc_rib_prefixes() { d.fib_note_v4(p) }
+        for p in d.rib.loc_rib_v6_prefixes() { d.fib_note_v6(p) }
         let tables: Vec<u32> = []
         for v in d.fib.vrfs { tables.push(v.table) }
         for t in tables { d.fib_mark_vrf(t) }
@@ -431,7 +443,7 @@ pub fn DaemonState.fib_events(mut d: DaemonState, events: Vec<KernelEvent>) {
                 }
             },
             .LinkAdded(_) | .LinkRemoved(_) | .AddrAdded(_) | .AddrRemoved(_) | .Lost => d.fib.resync = true,
-            .Ack { .. } | .Done { .. } => (),
+            .Ack { .. } | .Done { .. } | .NeighborAdded(_) | .NeighborRemoved(_) => (),
         }
     }
     if !changed.is_empty() && !d.fib.resync { d.fib_kernel_changed(changed) }
@@ -488,11 +500,11 @@ fn DaemonState.fib_want(d: DaemonState, k: FibKey) -> FibWant {
     } else if k.dst.addr.v6 {
         let .Some(p) = d.rib.best_v6_path(Ipv6Prefix { addr: Ipv6Addr { hi: k.dst.addr.hi, lo: k.dst.addr.lo }, len: k.dst.len }) else { return .Nothing }
         if p.is_local { return .Nothing }
-        nh = IpKey.v6(p.next_hop).unmapped()
+        nh = p.hop_key()
     } else {
         let .Some(p) = d.rib.best_path(Prefix { addr: k.dst.addr.lo.to_u32(), len: k.dst.len }) else { return .Nothing }
         if p.is_local { return .Nothing }
-        nh = IpKey.v4(p.next_hop)
+        nh = p.hop_key()
     }
     let .Some(.Some(hop)) = d.fib.hops.lookup(nh) else { return .Nothing }
     if d.fib.routes.get_view(k) is .Some(rs) {
@@ -838,12 +850,17 @@ fn FibState.link_name(f: FibState, index: u32) -> str {
     "$index"
 }
 
+/// A link-local address comes with its interface.
+fn FibState.hop_text(f: FibState, ip: IpKey) -> str {
+    if ip.scope == 0u32 { ip.to_text() } else { "${ip.to_text()}%${f.link_name(ip.scope)}" }
+}
+
 pub fn DaemonState.kernel_status(d: DaemonState) -> KernelStatus {
     let next_hops: Vec<NextHopView> = []
     d.fib.hops.for_each { ip, hop =>
         match hop {
-            .Some(h) => next_hops.push(NextHopView { address: ip.to_text(), reachable: true, gateway: h.gateway.to_text(), interface: d.fib.link_name(h.oif) }),
-            .None => next_hops.push(NextHopView { address: ip.to_text(), reachable: false }),
+            .Some(h) => next_hops.push(NextHopView { address: d.fib.hop_text(ip), reachable: true, gateway: h.gateway.to_text(), interface: d.fib.link_name(h.oif) }),
+            .None => next_hops.push(NextHopView { address: d.fib.hop_text(ip), reachable: false }),
         }
     }
     next_hops.sort_by { a, b => a.address.cmp(b.address) }

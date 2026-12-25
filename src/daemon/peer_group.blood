@@ -1,0 +1,158 @@
+/// Peer groups at run time: adding, changing and deleting them, and changing neighbors that belong to
+/// one. The rules for settings are in `src/config/peer_groups.blood`.
+namespace bloodybgp
+
+/// What a change of a peer group did to its members.
+@derive(Copy, Eq, Show)
+pub struct GroupChange {
+    pub sessions_reset: u64 = 0u64,
+    /// The import policy changed, but a member cannot resend its routes.
+    pub needs_soft_reset_in: bool = false,
+}
+
+pub fn DaemonState.peer_group_index(d: DaemonState, name: str) -> Option<u64> {
+    for i in 0u64..d.peer_groups.len() {
+        if d.peer_groups[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn group_not_found(name: str) -> (str, str) {
+    ("not_found", "peer group not found: $name")
+}
+
+/// Add a peer group. Returns an error code and message, or `None` when it was added.
+pub fn DaemonState.add_peer_group(mut d: DaemonState, g: PeerGroup) -> Option<(str, str)> {
+    if peer_group_error(d.policy, g) is .Some(why) { return .Some(why.clone()) }
+    if d.peer_group_index(g.name) is .Some(_) {
+        return .Some(("peer_group_exists", "peer group already exists: ${g.name}"))
+    }
+    d.peer_groups.push(g.clone())
+    .None
+}
+
+/// The configuration of neighbor number `i` with these groups and own settings.
+fn DaemonState.neighbor_config(d: DaemonState, groups: Vec<PeerGroup>, i: u64, own: UpdatePeerRequest) -> Result<PeerConfig, (str, str)> {
+    match member_config(groups, peer_config_to_request(d.peers[i].config), own, d.peers[i].dynamic) {
+        .Ok(c) => {
+            let out: PeerConfig = c.clone()
+            // An IPv6 neighbor may have another internal key than its address suggests.
+            out.peer_ip = d.peers[i].config.peer_ip
+            if route_server_error(out, d.local.local_as) is .Some(why) { return .Err(why.clone()) }
+            .Ok(out)
+        },
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+/// Give a peer group other settings and apply them to its members. Nothing changes if a member would
+/// get an invalid configuration. `soft_in` asks every member for its routes in any case.
+pub fn DaemonState.set_peer_group(mut d: DaemonState, name: str, settings: UpdatePeerRequest, soft_in: bool, now_ms: u64) -> Result<GroupChange, (str, str)> {
+    let .Some(at) = d.peer_group_index(name) else { return .Err(group_not_found(name)) }
+    let groups: Vec<PeerGroup> = d.peer_groups.clone()
+    groups[at].settings = settings.clone()
+    if peer_group_error(d.policy, groups[at]) is .Some(why) { return .Err(why.clone()) }
+    let next: Vec<(u64, PeerConfig)> = []
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].config.peer_group != name { continue }
+        match d.neighbor_config(groups, i, d.peers[i].own) {
+            .Ok(c) => next.push((i, c.clone())),
+            .Err((code, why)) => return .Err((code.clone(), "neighbor ${d.peers[i].config.addr_str()}: $why")),
+        }
+    }
+    d.peer_groups = groups
+    // The password and the TTL of a group belong to the listener too, for its dynamic neighbors.
+    d.md5_revision += 1u64
+    let done: GroupChange = GroupChange {}
+    for (i, cfg) in next {
+        let (reset, needs_soft): (bool, bool) = d.update_peer(i, cfg, soft_in, now_ms)
+        if reset { done.sessions_reset += 1u64 }
+        done.needs_soft_reset_in = done.needs_soft_reset_in || needs_soft
+    }
+    .Ok(done)
+}
+
+/// Delete a peer group that nothing uses. Returns an error code and message, or `None`.
+pub fn DaemonState.delete_peer_group(mut d: DaemonState, name: str) -> Option<(str, str)> {
+    let .Some(at) = d.peer_group_index(name) else { return .Some(group_not_found(name)) }
+    for p in d.peers {
+        if p.config.peer_group == name {
+            return .Some(("peer_group_in_use", "peer group $name is in use by neighbor ${p.config.addr_str()}"))
+        }
+    }
+    for p in d.dynamic.prefixes {
+        if p.peer_group == name {
+            return .Some(("peer_group_in_use", "peer group $name is in use by the dynamic neighbors in ${p.to_cidr()}"))
+        }
+    }
+    let _ = try d.peer_groups.remove(at)
+    .None
+}
+
+/// Add a neighbor from a request. Returns an error code and message, or its index.
+pub fn DaemonState.add_neighbor(mut d: DaemonState, r: AddPeerRequest) -> Result<u64, (str, str)> {
+    let own: UpdatePeerRequest = r.own_settings()
+    let cfg: PeerConfig = match member_config(d.peer_groups, r, own, false) {
+        .Ok(c) => c.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    if unknown_policy_error(d.policy, cfg) is .Some(why) { return .Err(why.clone()) }
+    if route_server_error(cfg, d.local.local_as) is .Some(why) { return .Err(why.clone()) }
+    if !d.add_peer(move cfg) {
+        return .Err(("peer_exists", "peer already configured"))
+    }
+    let i: u64 = d.peers.len() - 1u64
+    d.peers[i].own = own
+    .Ok(i)
+}
+
+/// Change the settings that `change` names on neighbor number `i`. They become its own settings, so its
+/// peer group does not replace them. Returns the same as [[DaemonState.update_peer]].
+pub fn DaemonState.change_neighbor(mut d: DaemonState, i: u64, change: UpdatePeerRequest, now_ms: u64) -> Result<(bool, bool), (str, str)> {
+    if d.peers[i].dynamic {
+        return .Err(("dynamic_neighbor", "this neighbor is dynamic: change its peer group ${d.peers[i].config.peer_group} instead"))
+    }
+    let own: UpdatePeerRequest = merge_settings(change, d.peers[i].own)
+    let grouped: bool = !d.peers[i].config.peer_group.is_empty() || !(change.peer_group ?? "").is_empty()
+    let next: Result<PeerConfig, (str, str)> = if grouped && change != (UpdatePeerRequest {}) {
+        match d.neighbor_config(d.peer_groups, i, own) {
+            .Ok(c) => if unknown_policy_error(d.policy, c) is .Some(why) { .Err(why.clone()) } else { .Ok(c.clone()) },
+            .Err(why) => .Err(why.clone()),
+        }
+    } else {
+        d.merge_peer_update(d.peers[i].config, change)
+    }
+    match next {
+        .Ok(cfg) => {
+            let done: (bool, bool) = d.update_peer(i, cfg, false, now_ms)
+            d.peers[i].own = own
+            .Ok(done)
+        },
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+/// The import or export policies of neighbor number `i` were set directly, so they are its own now.
+fn DaemonState.own_policies(mut d: DaemonState, i: u64, import_side: bool) {
+    let c: PeerConfig = d.peers[i].config.clone()
+    let member: bool = !c.peer_group.is_empty()
+    if import_side {
+        d.peers[i].own.import_policies = named(member, c.import_policies, [])
+        d.peers[i].own.default_import_accept = named(member, c.default_import_accept, true)
+    } else {
+        d.peers[i].own.export_policies = named(member, c.export_policies, [])
+        d.peers[i].own.default_export_accept = named(member, c.default_export_accept, true)
+    }
+}
+
+/// The neighbor as an exported configuration shows it: with every setting, or for a member of a peer
+/// group with the settings of its own. Passwords are left out.
+pub fn DaemonState.export_neighbor(d: DaemonState, i: u64) -> AddPeerRequest {
+    let r: AddPeerRequest = peer_config_to_request(d.peers[i].config)
+    if !r.peer_group.is_empty() {
+        let (own, password): (UpdatePeerRequest, bool) = hide_password(d.peers[i].own)
+        r.own = .Some(own)
+        r.auth_password_set = password
+    }
+    r
+}

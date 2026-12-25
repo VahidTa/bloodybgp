@@ -27,6 +27,10 @@ pub struct GlobalConfigDto {
     pub graceful_restart: bool = false,
     /// Longest time in seconds to keep our routes back after such a restart.
     pub gr_deferral_time: u16 = GR_DEFERRAL_DEFAULT_S,
+    /// Largest number of neighbors that `dynamic_neighbors` may create, 0 for no limit.
+    pub max_dynamic_neighbors: u32 = DYNAMIC_NEIGHBORS_MAX,
+    /// How many seconds stale routes stay once their peer is back and sends its routes again.
+    pub gr_stale_time: u16 = GR_STALE_TIME_DEFAULT_S,
 }
 
 /// JSON request body for `POST /rpki/rtr`.
@@ -46,7 +50,9 @@ pub struct DaemonConfig {
     pub global_export_policies: Vec<str> = [],
     pub default_import_accept: bool = true,
     pub default_export_accept: bool = true,
+    pub peer_groups: Vec<PeerGroup> = [],
     pub peers: Vec<AddPeerRequest> = [],
+    pub dynamic_neighbors: Vec<DynamicNeighbor> = [],
     pub static_roas: Vec<RoaDto> = [],
     pub rtr_servers: Vec<AddRtrRequest> = [],
     pub bmp_collectors: Vec<AddBmpRequest> = [],
@@ -66,6 +72,8 @@ pub struct ReloadSummary {
     pub rtr_servers: u64,
     pub bmp_collectors: u64,
     pub vrfs: u64 = 0u64,
+    pub peer_groups: u64 = 0u64,
+    pub dynamic_neighbors: u64 = 0u64,
     pub reloads_total: u64,
 }
 
@@ -80,36 +88,11 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
         policies.push(policy_to_dto(pol))
     }
     let peers: Vec<AddPeerRequest> = Vec.with_capacity<AddPeerRequest>(d.peers.len())
-    for p in d.peers {
-        peers.push(AddPeerRequest {
-            peer_ip: p.config.addr_str(),
-            remote_as: p.config.remote_as,
-            peer_port: p.config.peer_port,
-            hold_time: p.config.hold_time,
-            passive: p.config.passive,
-            rr_client: p.config.rr_client,
-            description: p.config.description.clone(),
-            import_policies: p.config.import_policies.clone(),
-            export_policies: p.config.export_policies.clone(),
-            default_import_accept: p.config.default_import_accept,
-            default_export_accept: p.config.default_export_accept,
-            gr_enabled: p.config.gr_enabled,
-            gr_restart_time: p.config.gr_restart_time,
-            add_path_send: p.config.add_path_send,
-            add_path_recv: p.config.add_path_recv,
-            add_path_max_paths: p.config.add_path_max_paths,
-            max_prefixes: p.config.max_prefixes,
-            admin_down: p.config.admin_down,
-            max_tx_bytes: p.config.max_tx_bytes,
-            families: family_mask_names(p.config.families),
-            flowspec_validate: p.config.flowspec_validate,
-            prefix_sid: p.config.prefix_sid,
-            next_hop: p.config.next_hop.to_name(),
-            auth_password_set: p.config.auth.is_set(),
-            multihop_ttl: p.config.multihop_ttl,
-            ttl_security: p.config.ttl_security,
-        })
+    for i in 0u64..d.peers.len() {
+        if !d.peers[i].dynamic { peers.push(d.export_neighbor(i)) }
     }
+    let peer_groups: Vec<PeerGroup> = Vec.with_capacity<PeerGroup>(d.peer_groups.len())
+    for g in d.peer_groups { peer_groups.push(g.public()) }
     let static_roas: Vec<RoaDto> = []
     for r4 in d.roas.v4 {
         if r4.source == ROA_SOURCE_STATIC {
@@ -151,6 +134,8 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
             ebgp_requires_policy: d.ebgp_requires_policy,
             graceful_restart: d.graceful_restart,
             gr_deferral_time: d.gr_deferral_s,
+            max_dynamic_neighbors: d.dynamic.max,
+            gr_stale_time: d.gr_stale_time_s,
         },
         prefix_sets,
         policies,
@@ -158,7 +143,9 @@ pub fn export_daemon_config(d: DaemonState) -> DaemonConfig {
         global_export_policies: d.global_export.policy_names.clone(),
         default_import_accept: d.global_import.default_action is .Accept,
         default_export_accept: d.global_export.default_action is .Accept,
+        peer_groups,
         peers,
+        dynamic_neighbors: d.dynamic_neighbors(),
         static_roas,
         rtr_servers,
         bmp_collectors,
@@ -198,101 +185,86 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         }
     }
 
-    let parsed_peers: Vec<(PeerConfig, bool)> = Vec.with_capacity<(PeerConfig, bool)>(cfg.peers.len())
+    let next_groups: Vec<PeerGroup> = []
+    for group in cfg.peer_groups {
+        if find_group(next_groups, group.name) is .Some(_) { return .Err("duplicate peer group: ${group.name}") }
+        let g: PeerGroup = group.clone()
+        if g.auth_password_set && (g.settings.auth_password ?? "").is_empty() {
+            // As for neighbors below: keep the password in use, or refuse.
+            let kept: Option<str> = if find_group(d.peer_groups, g.name) is .Some(s) { s.auth_password.clone() } else { .None }
+            if (kept ?? "").is_empty() { return .Err("peer group ${g.name}: auth_password_set is true but auth_password is missing") }
+            g.settings.auth_password = kept
+        }
+        g.auth_password_set = false
+        if peer_group_error(next_engine, g) is .Some((_, why)) { return .Err("peer group ${g.name}: $why") }
+        next_groups.push(g)
+    }
+    let next_dynamic: DynamicPeers = DynamicPeers { max: cfg.global.max_dynamic_neighbors }
+    for n in cfg.dynamic_neighbors {
+        let p: DynamicPrefix = match parse_dynamic_neighbor(n) {
+            .Ok(p) => p.clone(),
+            .Err((_, why)) => return .Err(why.clone()),
+        }
+        if find_group(next_groups, p.peer_group) is .None { return .Err("dynamic neighbors in ${n.prefix}: peer group not found: ${p.peer_group}") }
+        for old in next_dynamic.prefixes {
+            if old.net == p.net && old.len == p.len { return .Err("duplicate prefix for dynamic neighbors: ${n.prefix}") }
+        }
+        next_dynamic.prefixes.push(p)
+    }
+
+    let parsed_peers: Vec<(PeerConfig, bool, UpdatePeerRequest, bool)> = Vec.with_capacity<(PeerConfig, bool, UpdatePeerRequest, bool)>(cfg.peers.len())
     let seen_peers: Vec<str> = []
     for pr in cfg.peers {
-        let (pip, pip_v6): (u32, Option<Ipv6Addr>) = if pr.peer_ip.contains(":") {
-            let v6: Ipv6Addr = match (try parse_ipv6(pr.peer_ip)) {
-                .Ok(ip) => ip,
-                .Err(_) => return .Err("invalid IPv6 peer IP: ${pr.peer_ip}"),
-            }
-            (v6_peer_key(v6), .Some(v6))
-        } else {
-            let v4: u32 = match (try parse_ipv4(pr.peer_ip)) {
-                .Ok(ip) => ip,
-                .Err(_) => return .Err("invalid peer IP: ${pr.peer_ip}"),
-            }
-            (v4, .None)
+        let own: UpdatePeerRequest = pr.own_settings()
+        let pcfg: PeerConfig = match member_config(next_groups, pr, own, false) {
+            .Ok(c) => c.clone(),
+            .Err((_, why)) => return .Err("peer ${pr.peer_ip}${pr.interface}: $why"),
         }
-        if pr.remote_as == 0u32 {
-            return .Err("peer remote_as must be > 0 for ${pr.peer_ip}")
-        }
-        if pr.peer_port == 0u16 || pr.gr_restart_time > GR_RESTART_TIME_MAX {
-            return .Err("peer ${pr.peer_ip}: peer_port must be > 0 and gr_restart_time at most $GR_RESTART_TIME_MAX")
-        }
-        if pr.hold_time == 1u16 || pr.hold_time == 2u16 {
-            // RFC 4271 §4.2.
-            return .Err("peer hold_time must be 0 or at least 3 for ${pr.peer_ip}")
-        }
-        for pname in pr.import_policies {
+        let addr: str = pcfg.addr_str()
+        if route_server_error(pcfg, d.local.local_as) is .Some((_, why)) { return .Err("peer $addr: $why") }
+        for pname in pcfg.import_policies {
             if !next_engine.has_policy(pname) {
-                return .Err("peer ${pr.peer_ip} references unknown import policy: $pname")
+                return .Err("peer $addr references unknown import policy: $pname")
             }
         }
-        for pname in pr.export_policies {
+        for pname in pcfg.export_policies {
             if !next_engine.has_policy(pname) {
-                return .Err("peer ${pr.peer_ip} references unknown export policy: $pname")
+                return .Err("peer $addr references unknown export policy: $pname")
             }
-        }
-        let families: u16 = match (try parse_families(pr.families)) {
-            .Ok(m) => m,
-            .Err(_) => return .Err("peer ${pr.peer_ip} has an unknown address family"),
-        }
-        let next_hop: NextHopMode = match (try parse_next_hop_mode(pr.next_hop)) {
-            .Ok(m) => m,
-            .Err(_) => return .Err("peer ${pr.peer_ip}: next_hop must be unchanged or self"),
-        }
-        let pcfg: PeerConfig = PeerConfig {
-            peer_ip: pip,
-            peer_port: pr.peer_port,
-            remote_as: pr.remote_as,
-            hold_time: pr.hold_time,
-            passive: pr.passive,
-            description: pr.description.clone(),
-            rr_client: pr.rr_client,
-            import_policies: pr.import_policies.clone(),
-            export_policies: pr.export_policies.clone(),
-            default_import_accept: pr.default_import_accept,
-            default_export_accept: pr.default_export_accept,
-            gr_enabled: pr.gr_enabled,
-            gr_restart_time: pr.gr_restart_time,
-            add_path_send: pr.add_path_send,
-            add_path_recv: pr.add_path_recv,
-            add_path_max_paths: pr.add_path_max_paths,
-            max_prefixes: pr.max_prefixes,
-            admin_down: pr.admin_down,
-            peer_ip_v6: pip_v6,
-            max_tx_bytes: pr.max_tx_bytes,
-            families,
-            flowspec_validate: pr.flowspec_validate,
-            prefix_sid: pr.prefix_sid,
-            next_hop,
-            auth: PeerSecret.new(pr.auth_password),
-            multihop_ttl: pr.multihop_ttl,
-            ttl_security: pr.ttl_security,
-        }
-        if tcp_md5_password_error(pr.auth_password) is .Some(why) {
-            return .Err("peer ${pr.peer_ip}: $why")
-        }
-        if ttl_settings_error(pr.multihop_ttl, pr.ttl_security) is .Some(why) {
-            return .Err("peer ${pr.peer_ip}: $why")
         }
         if pr.auth_password_set && pr.auth_password.is_empty() {
             // An exported config does not carry the password: keep the one in use, or refuse.
-            match d.find_peer_index_str(pcfg.addr_str()) {
-                .Some(i) if d.peers[i].config.auth.is_set() => pcfg.auth = d.peers[i].config.auth.clone(),
-                _ => return .Err("peer ${pr.peer_ip}: auth_password_set is true but auth_password is missing"),
+            let kept: str = match d.find_peer_index_str(addr) {
+                .Some(i) => d.peers[i].own.auth_password ?? "",
+                .None => "",
             }
+            if kept.is_empty() { return .Err("peer $addr: auth_password_set is true but auth_password is missing") }
+            own.auth_password = .Some(kept.clone())
+            pcfg.auth = PeerSecret.new(kept)
         }
         // Compare neighbors by address, not by internal key: distinct IPv6 peers may share a key.
-        let addr: str = pcfg.addr_str()
         for prev in seen_peers {
             if prev == addr {
-                return .Err("duplicate peer IP: ${pr.peer_ip}")
+                return .Err("duplicate peer IP: $addr")
             }
         }
         seen_peers.push(addr)
-        parsed_peers.push((move pcfg, pr.admin_down))
+        parsed_peers.push((move pcfg, pr.admin_down, own, false))
+    }
+    // Dynamic neighbors stay while a prefix and its group still allow them, with that group's settings.
+    for p in d.peers {
+        let addr: str = p.config.addr_str()
+        if !p.dynamic || seen_peers.contains(addr) { continue }
+        let at: RemotePeerAddr = if p.config.peer_ip_v6 is .Some(v6) { .V6(v6) } else { .V4(p.config.peer_ip) }
+        let .Some(rule) = longest_prefix(next_dynamic.prefixes, at) else { continue }
+        if rule.peer_group != p.config.peer_group { continue }
+        match member_config(next_groups, peer_config_to_request(p.config), p.own, true) {
+            .Ok(c) => {
+                seen_peers.push(addr)
+                parsed_peers.push((c.clone(), p.config.admin_down, p.own.clone(), true))
+            },
+            .Err(_) => continue,
+        }
     }
 
     let roas_v4: Vec<RoaV4> = []
@@ -322,6 +294,9 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     if cfg.global.gr_deferral_time == 0u16 {
         return .Err("gr_deferral_time must be at least 1 second")
     }
+    if cfg.global.gr_stale_time == 0u16 {
+        return .Err("gr_stale_time must be at least 1 second")
+    }
 
     let parsed_bmp: Vec<(u32, str, u16, str)> = Vec.with_capacity<(u32, str, u16, str)>(cfg.bmp_collectors.len())
     for br in cfg.bmp_collectors {
@@ -349,7 +324,8 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     d.ebgp_requires_policy = d.ebgp_policy_env ?? cfg.global.ebgp_requires_policy
     d.graceful_restart = d.graceful_restart_set ?? cfg.global.graceful_restart
     d.gr_deferral_s = cfg.global.gr_deferral_time
-    d.policy = move next_engine
+    d.gr_stale_time_s = cfg.global.gr_stale_time
+    d.set_policy_engine(move next_engine)
     d.global_import = PolicyAssignment {
         default_action: if cfg.default_import_accept { .Accept } else { .Reject },
         policy_names: cfg.global_import_policies.clone(),
@@ -358,6 +334,11 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         default_action: if cfg.default_export_accept { .Accept } else { .Reject },
         policy_names: cfg.global_export_policies.clone(),
     }
+
+    d.peer_groups = next_groups
+    d.dynamic = next_dynamic
+    // Keys and TTL of the listener also depend on the groups.
+    d.md5_revision += 1u64
 
     // Remove peers omitted from config.
     let to_remove: Vec<u32> = []
@@ -383,45 +364,36 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
     // Add new peers and update existing peers in place (preserving Established sessions).
     let peers_added: u64 = 0u64
     let peers_updated: u64 = 0u64
-    for (pcfg, want_admin_down) in parsed_peers {
+    for (pcfg, want_admin_down, own, dynamic) in parsed_peers {
         match d.find_peer_index_str(pcfg.addr_str()) {
             .Some(idx) => {
                 let pip: u32 = d.peers[idx].config.peer_ip
                 d.set_peer_remote_as(pip, pcfg.remote_as, now_ms)
                 d.set_peer_auth(pip, pcfg.auth, now_ms)
                 d.set_peer_ttl(pip, pcfg.multihop_ttl, pcfg.ttl_security, now_ms)
-                // Hold time, Graceful Restart and ADD-PATH are negotiated in OPEN, so changes to them
-                // apply from the next session instead of dropping this one.
-                d.peers[idx].config.peer_port = pcfg.peer_port
-                d.peers[idx].config.add_path_send = pcfg.add_path_send
-                d.peers[idx].config.add_path_recv = pcfg.add_path_recv
-                d.peers[idx].config.families = pcfg.families
-                d.flowspec_dirty = d.flowspec_dirty || d.peers[idx].config.flowspec_validate != pcfg.flowspec_validate
-                d.peers[idx].config.flowspec_validate = pcfg.flowspec_validate
-                let was_admin_down: bool = d.peers[idx].config.admin_down
-                d.peers[idx].config.description = pcfg.description.clone()
-                d.peers[idx].config.hold_time = pcfg.hold_time
-                d.peers[idx].config.passive = pcfg.passive
-                d.peers[idx].config.rr_client = pcfg.rr_client
-                d.peers[idx].config.max_prefixes = pcfg.max_prefixes
-                d.peers[idx].config.gr_enabled = pcfg.gr_enabled
-                d.peers[idx].config.gr_restart_time = pcfg.gr_restart_time
-                d.peers[idx].config.add_path_max_paths = pcfg.add_path_max_paths
-                d.peers[idx].config.max_tx_bytes = pcfg.max_tx_bytes
+                // What is negotiated in OPEN applies from the next session instead of dropping this one.
+                let old: PeerConfig = d.peers[idx].config.clone()
+                let next: PeerConfig = pcfg.clone()
+                next.peer_ip = old.peer_ip
+                next.admin_down = old.admin_down
+                next.prefix_sid = old.prefix_sid
+                next.next_hop = old.next_hop
+                d.flowspec_dirty = d.flowspec_dirty || old.flowspec_validate != next.flowspec_validate
+                d.peers[idx].config = next
+                d.peers[idx].own = own.clone()
+                d.peers[idx].dynamic = dynamic
+                let was_admin_down: bool = old.admin_down
                 if want_admin_down && !was_admin_down {
                     let _ = d.disable_peer(pip, now_ms)
                 } else if !want_admin_down && was_admin_down {
                     let _ = d.enable_peer(pip)
                 }
-                d.peers[idx].config.import_policies = pcfg.import_policies.clone()
-                d.peers[idx].config.export_policies = pcfg.export_policies.clone()
-                d.peers[idx].config.default_import_accept = pcfg.default_import_accept
-                d.peers[idx].config.default_export_accept = pcfg.default_export_accept
                 d.set_peer_family_options(idx, pcfg.prefix_sid, pcfg.next_hop)
-                peers_updated += 1u64
+                if !dynamic { peers_updated += 1u64 }
             },
             .None => {
                 if d.add_peer(pcfg.clone()) {
+                    d.peers[d.peers.len() - 1u64].own = own.clone()
                     peers_added += 1u64
                 }
             },
@@ -488,6 +460,8 @@ pub fn apply_daemon_config(mut d: DaemonState, cfg: DaemonConfig, now_ms: u64) -
         rtr_servers: rtr_count,
         bmp_collectors: bmp_count,
         vrfs: next_vrfs.len(),
+        peer_groups: d.peer_groups.len(),
+        dynamic_neighbors: d.dynamic.prefixes.len(),
         reloads_total: d.config_reloads,
     })
 }

@@ -85,9 +85,9 @@ test "GR: the restart timer ends with the new session, End-of-RIB has its own li
     // Each family has its own marker.
     let _ = d.on_peer_message(a, .Update(UpdateMessage.eor_v4()), 200_001u64)
     assert gr_counts(d) == (0u64, 1u64)
-    d.sweep_expired_gr(61_999u64 + GR_END_OF_RIB_MS - 1u64)
+    d.sweep_expired_gr(61_999u64 + 360_000u64 - 1u64)
     assert gr_counts(d) == (0u64, 1u64)
-    d.sweep_expired_gr(61_999u64 + GR_END_OF_RIB_MS)
+    d.sweep_expired_gr(61_999u64 + 360_000u64)
     assert gr_counts(d) == (0u64, 0u64)
     assert !d.peers[0u64].gr_active
 

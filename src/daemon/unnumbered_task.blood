@@ -1,0 +1,98 @@
+/// The task that looks for unnumbered neighbors: it follows the kernel's neighbor table over netlink,
+/// and asks who is there on a link without a session. Linux only.
+///
+/// The table only fills up when somebody sends. FRR waits for Router Advertisements, but this daemon
+/// is no router configuration tool and must not announce anything to hosts on the link. An ICMPv6
+/// echo request to all nodes (`ff02::1`) has the same effect: the other side has to resolve our
+/// address before it can answer, and the Neighbor Solicitation it sends for that puts it into our
+/// table, and us into its table (RFC 4861 §7.2.3).
+namespace bloodybgp
+
+const IPPROTO_ICMPV6: i32 = 58
+const SOCK_DGRAM_TYPE: i32 = 2
+/// Interfaces, IPv6 addresses and neighbors.
+const LINK_GROUPS: [u32; 3] = [1u32, 9u32, 3u32]
+const LINK_ROUND_MS: i64 = 200i64
+/// Time between two questions on a link.
+const PROBE_INTERVAL_MS: u64 = 2_000u64
+
+/// An echo request; the kernel fills in the checksum.
+const ECHO_REQUEST: [u8; 8] = [128u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8]
+
+/// Send an echo request on one interface. Errors do not matter: the question is repeated.
+fn send_echo(ifindex: u32, to: Ipv6Addr) needs { std.os.Libc, std.sys.Net } {
+    let addr: std.sys.SocketAddr = .V6 { ip: std.sys.Ipv6Addr.from_octets(v6_to_octets(to)), port: 0u16, scope_id: ifindex }
+    let (sa, sa_len): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
+    // The first kind needs a group in `net.ipv4.ping_group_range`, the second CAP_NET_RAW.
+    for kind in [SOCK_DGRAM_TYPE, SOCK_RAW_TYPE] {
+        let opened: Result<i32, std.os.Errno> = try std.os.Libc.socket(std.os.AF_INET6, kind | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC, IPPROTO_ICMPV6)
+        let .Ok(raw) = opened else { continue }
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let sent: Result<i64, std.os.Errno> = try {
+            let _ = std.os.Libc.connect(raw, sa, sa_len)?
+            std.os.Libc.write(raw, ECHO_REQUEST)?
+        }
+        std.sys.Net.close_quiet(move fd)
+        if sent is .Ok(_) { return }
+    }
+}
+
+fn NlRequests.link_snapshot(mut q: NlRequests) -> KernelSnapshot needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let s: KernelSnapshot = KernelSnapshot {}
+    // A listing that changed on the way is followed by an event, and then read again.
+    let _ = q.dump(RTM_GETLINK, AF_UNSPEC, mut s)?
+    let _ = q.dump(RTM_GETADDR, AF_INET6, mut s)?
+    let _ = q.dump(RTM_GETNEIGH, AF_INET6, mut s)?
+    s
+}
+
+/// Follow the tables while there are unnumbered neighbors.
+fn run_link_session(
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    cancel: std.tasks.CancelSource,
+    events: std.os.Fd,
+    mut q: NlRequests,
+) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks } fails { std.os.Errno } {
+    let tables: KernelSnapshot = q.link_snapshot()?
+    let next_probe_ms: u64 = 0u64
+    while !cancel.token().is_cancelled() && std.sync.Shared.with_mutex(store, { d => d.has_unnumbered() }) {
+        if !read_netlink(events)?.is_empty() { tables = q.link_snapshot()? }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let probes: Vec<LinkProbe> = std.sync.Shared.with_mutex(store, { mut d => d.unnumbered_update(tables, now_ms) })
+        if !probes.is_empty() && now_ms >= next_probe_ms {
+            next_probe_ms = now_ms + PROBE_INTERVAL_MS
+            for p in probes {
+                if p.ask.is_empty() { send_echo(p.ifindex, Ipv6Addr { hi: 0xff02_0000_0000_0000u64, lo: 1u64 }) }
+                // Of several, those that are gone fail to answer the kernel and leave the table.
+                for ip in p.ask { send_echo(p.ifindex, ip) }
+            }
+        }
+        if (try std.tasks.sleep(std.time.millis(LINK_ROUND_MS))) is .Err(_) { return }
+    }
+}
+
+/// Background task for unnumbered neighbors. Does nothing while there are none.
+pub fn run_unnumbered_worker(
+    move store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move cancel_src: std.tasks.CancelSource,
+    poll_ms: i64,
+) needs { std.sys.Net, std.os.Libc, SockOptBytes, std.sys.Clock, std.tasks.Tasks } {
+    defer release_daemon_store(move store)
+    defer std.tasks.CancelSource.close(move cancel_src)
+    while !cancel_src.token().is_cancelled() {
+        if std.sync.Shared.with_mutex(store, { d => d.has_unnumbered() }) {
+            let ended: Result<(), std.os.Errno> = try {
+                let events: std.os.Fd = open_netlink(LINK_GROUPS)?
+                defer std.sys.Net.close_quiet(move events)
+                let q: NlRequests = NlRequests { fd: open_netlink([])?, seq: 0u32 }
+                defer close_requests(move q)
+                run_link_session(store, cancel_src, events, mut q)?
+            }
+            if ended is .Err(std.os.Errno { code }) {
+                std.sync.Shared.with_mutex(store, { mut d => d.log("cannot read the neighbor table: ${errno_text(code)}") })
+                if (try std.tasks.sleep(std.time.millis(FIB_RETRY_MS))) is .Err(_) { return }
+            }
+        }
+        if (try std.tasks.sleep(std.time.millis(poll_ms))) is .Err(_) { return }
+    }
+}

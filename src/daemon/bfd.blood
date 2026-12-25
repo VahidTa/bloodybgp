@@ -1,0 +1,443 @@
+/// BFD for BGP neighbors: which sessions exist, which one a packet belongs to (RFC 5881, RFC 5883), and
+/// what a neighbor does when its session fails (RFC 5882). The sockets are in `bfd_task.blood`.
+namespace bloodybgp
+
+/// UDP destination ports of single-hop (RFC 5881 §4) and multihop sessions (RFC 5883 §5).
+pub const BFD_PORT: u16 = 3784u16
+pub const BFD_MULTIHOP_PORT: u16 = 4784u16
+
+/// The BFD session that a neighbor needs.
+@derive(Eq, Show)
+pub struct BfdSpec {
+    /// Key of the neighbor ([[PeerConfig]] `peer_ip`).
+    pub key: u32,
+    pub peer: RemotePeerAddr,
+    /// Our address on the BGP session, or `None` for the one that the kernel uses for this neighbor.
+    pub local: Option<RemotePeerAddr> = .None,
+    /// Interface of a link-local neighbor.
+    pub interface: str = "",
+    pub multihop: bool = false,
+    /// Lowest TTL or Hop Limit accepted.
+    pub min_ttl: u8 = 255u8,
+    pub timers: BfdTimers,
+}
+
+/// A received UDP packet. Without a value from the kernel, the TTL is 0 and fails every check.
+pub struct BfdDatagram {
+    pub src: RemotePeerAddr,
+    pub dst: Option<RemotePeerAddr> = .None,
+    pub ifindex: u32 = 0u32,
+    pub ttl: u8 = 0u8,
+    /// It arrived on the multihop port.
+    pub multihop: bool = false,
+    pub data: Vec<u8>,
+}
+
+pub struct BfdEntry {
+    /// Identifies the session and its socket; never reused.
+    pub id: u64,
+    pub spec: BfdSpec,
+    /// Source address of our packets.
+    pub local: RemotePeerAddr,
+    pub session: BfdSession,
+    /// Index of `spec.interface`, 0 without one.
+    pub ifindex: u32 = 0u32,
+    /// The neighbor does not need the session any more. It stays in AdminDown state until this time,
+    /// so that the remote system does not see a failure (RFC 5882 §8). 0 for a session in use.
+    pub leaves_us: u64 = 0u64,
+}
+
+/// Timers can change in a running session; everything else needs a new one.
+fn BfdEntry.serves(e: BfdEntry, w: BfdSpec) -> bool {
+    let a: BfdSpec = e.spec
+    a.key == w.key && a.peer == w.peer && a.interface == w.interface && a.multihop == w.multihop && (w.local is .None || w.local == .Some(e.local))
+}
+
+/// All sessions of this system.
+pub struct BfdTable {
+    pub entries: Vec<BfdEntry> = [],
+    pub last_id: u64 = 0u64,
+    /// Discarded packets by reason, in the order of [[BFD_DISCARDS]].
+    pub discards: [u64; 9] = [0u64; 9],
+}
+
+/// Add actions with the ID of their session.
+fn bfd_emit(id: u64, actions: Vec<BfdAction>, mut out: Vec<(u64, BfdAction)>) {
+    for a in actions { out.push((id, a)) }
+}
+
+fn BfdTable.find(t: BfdTable, id: u64) -> Option<u64> {
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn BfdTable.discard(mut t: BfdTable, why: BfdDiscard) {
+    for i in 0u64..BFD_DISCARDS.len() {
+        if BFD_DISCARDS[i] == why { t.discards[i] += 1u64 }
+    }
+}
+
+/// Discriminators must be nonzero and unique on this system (RFC 5880 §6.8.1).
+pub fn BfdTable.discr_free(t: BfdTable, discr: u32) -> bool {
+    if discr == 0u32 { return false }
+    for e in t.entries {
+        if e.session.local_discr == discr { return false }
+    }
+    true
+}
+
+/// Add a session and return its ID.
+pub fn BfdTable.add(mut t: BfdTable, spec: BfdSpec, local: RemotePeerAddr, ifindex: u32, discr: u32, seed: u64) -> u64 {
+    t.last_id += 1u64
+    t.entries.push(BfdEntry { id: t.last_id, spec: spec.clone(), local, session: BfdSession.new(spec.timers, discr, seed), ifindex })
+    t.last_id
+}
+
+/// Bring the sessions in line with what the neighbors need, and return the specifications that have no
+/// session yet. A session that is not needed, or whose addresses changed, ends in AdminDown state. In
+/// the second case it is gone at once, because its packets would disturb the session that replaces it.
+pub fn BfdTable.reconcile(mut t: BfdTable, wanted: Vec<BfdSpec>, now_us: u64, mut out: Vec<(u64, BfdAction)>) -> Vec<BfdSpec> {
+    let missing: Vec<BfdSpec> = []
+    for w in wanted {
+        let known: bool = false
+        for e in t.entries { known = known || e.serves(w) }
+        if !known { missing.push(w.clone()) }
+    }
+    for i in 0u64..t.entries.len() {
+        let want: Option<BfdSpec> = .None
+        let replaced: bool = false
+        for w in wanted {
+            if t.entries[i].serves(w) { want = .Some(w.clone()) }
+            replaced = replaced || w.key == t.entries[i].spec.key
+        }
+        let actions: Vec<BfdAction> = []
+        if want is .Some(w) {
+            t.entries[i].spec = w.clone()
+            t.entries[i].leaves_us = 0u64
+            t.entries[i].session.enable(now_us, mut actions)
+            t.entries[i].session.set_timers(w.timers, now_us, mut actions)
+        } else if t.entries[i].leaves_us == 0u64 {
+            t.entries[i].session.disable(now_us, mut actions)
+            t.entries[i].leaves_us = now_us + (if replaced { 0u64 } else { t.entries[i].session.remote_detection_us() })
+        }
+        bfd_emit(t.entries[i].id, actions, mut out)
+    }
+    missing
+}
+
+/// Detection Time of the remote system for our packets: how long AdminDown is sent. A remote system
+/// that is not known has no session to keep.
+fn BfdSession.remote_detection_us(s: BfdSession) -> u64 {
+    if s.remote_discr == 0u32 { 0u64 } else { s.timers.multiplier.to_u64() * s.tx_interval_us() }
+}
+
+/// Session for a packet (RFC 5880 §6.8.6). A nonzero Your Discriminator alone selects it, also if the
+/// source address is new (RFC 5881 §6). Otherwise it is the session with the source and destination
+/// address, and with the interface for a link-local neighbor.
+fn BfdTable.select(t: BfdTable, d: BfdDatagram, p: BfdPacket) -> Option<u64> {
+    for i in 0u64..t.entries.len() {
+        let e: BfdEntry = t.entries[i]
+        let found: bool = if p.your_discr != 0u32 {
+            e.session.local_discr == p.your_discr
+        } else {
+            e.spec.peer == d.src && (d.dst is .None || d.dst == .Some(e.local)) && (e.ifindex == 0u32 || e.ifindex == d.ifindex)
+        }
+        // Without this, a packet to the multihop port could avoid the TTL check of a single-hop session.
+        if found && e.spec.multihop == d.multihop { return .Some(i) }
+    }
+    .None
+}
+
+/// Handle a received packet, or count why it was discarded.
+pub fn BfdTable.receive(mut t: BfdTable, d: BfdDatagram, now_us: u64, mut out: Vec<(u64, BfdAction)>) {
+    let p: BfdPacket = match decode_bfd(d.data.view_of()) {
+        .Ok(p) => p,
+        .Err(why) => {
+            t.discard(why)
+            return
+        },
+    }
+    let .Some(i) = t.select(d, p) else {
+        t.discard(.NoSession)
+        return
+    }
+    if p.auth {
+        t.discard(.Authentication)
+        return
+    }
+    if d.ttl < t.entries[i].spec.min_ttl {
+        t.discard(.Ttl)
+        return
+    }
+    let actions: Vec<BfdAction> = []
+    t.entries[i].session.receive(p, now_us, mut actions)
+    bfd_emit(t.entries[i].id, actions, mut out)
+}
+
+/// Do what is due in every session, and return the sessions that are gone.
+pub fn BfdTable.tick(mut t: BfdTable, now_us: u64, mut out: Vec<(u64, BfdAction)>) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].leaves_us != 0u64 && now_us >= t.entries[i].leaves_us {
+            gone.push(t.entries[i].id)
+        } else if now_us >= t.entries[i].session.next_event_us() {
+            let actions: Vec<BfdAction> = []
+            t.entries[i].session.tick(now_us, mut actions)
+            bfd_emit(t.entries[i].id, actions, mut out)
+        }
+    }
+    if !gone.is_empty() { t.entries.retain { e => !gone.contains(e.id) } }
+    gone
+}
+
+pub fn BfdTable.next_event_us(t: BfdTable) -> u64 {
+    let at: u64 = std.u64.MAX
+    for e in t.entries {
+        at = std.num.min(at, e.session.next_event_us())
+        if e.leaves_us != 0u64 { at = std.num.min(at, e.leaves_us) }
+    }
+    at
+}
+
+// ---------------------------------------------------------------------------------------------
+// Between the BFD task and the BGP engine
+// ---------------------------------------------------------------------------------------------
+
+/// State of a neighbor's BFD session, for the APIs.
+@derive(Copy, Eq, Show)
+pub struct BfdView {
+    pub key: u32,
+    pub state: BfdState,
+    pub remote_state: BfdState,
+    pub local_discr: u32,
+    pub remote_discr: u32,
+    pub local_diag: u8,
+    pub remote_diag: u8,
+    pub remote_min_tx_us: u32,
+    pub remote_min_rx_us: u32,
+    pub remote_multiplier: u8,
+    pub tx_interval_us: u64,
+    pub detection_us: u64,
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub failures: u64,
+    /// UNIX times in microseconds, 0 for never.
+    pub last_failure_us: u64,
+    pub last_tx_us: u64,
+    pub last_rx_us: u64,
+    pub last_failure_diag: u8,
+}
+
+/// `wall_offset_us` is what to add to monotonic time to get UNIX time.
+pub fn BfdTable.views(t: BfdTable, wall_offset_us: u64) -> Vec<BfdView> {
+    let out: Vec<BfdView> = Vec.with_capacity<BfdView>(t.entries.len())
+    for e in t.entries {
+        if e.leaves_us != 0u64 { continue }
+        let s: BfdSession = e.session
+        out.push(BfdView {
+            key: e.spec.key, state: s.state, remote_state: s.remote_state, local_discr: s.local_discr, remote_discr: s.remote_discr,
+            local_diag: s.local_diag, remote_diag: s.remote_diag,
+            remote_min_tx_us: s.remote_min_tx_us, remote_min_rx_us: s.remote_min_rx_us, remote_multiplier: s.remote_multiplier,
+            tx_interval_us: s.tx_interval_us(), detection_us: s.detection_us(),
+            packets_sent: s.packets_sent, packets_received: s.packets_received,
+            failures: s.failures, last_failure_diag: s.last_failure_diag,
+            last_failure_us: if s.failures == 0u64 { 0u64 } else { s.last_failure_us + wall_offset_us },
+            last_tx_us: if s.last_tx_us is .Some(at) { at + wall_offset_us } else { 0u64 },
+            last_rx_us: if s.last_rx_us == 0u64 { 0u64 } else { s.last_rx_us + wall_offset_us },
+        })
+    }
+    out
+}
+
+/// A session came up, or its path failed.
+@derive(Copy, Eq, Show)
+pub struct BfdEvent {
+    pub key: u32,
+    pub up: bool,
+    pub diag: u8 = BFD_DIAG_NONE,
+    /// Monotonic time (ms) of the last packet that showed a working path.
+    pub heard_ms: u64 = 0u64,
+}
+
+/// What the BFD task and the BGP engine tell each other. It has its own lock, so that the timers of BFD
+/// never wait for the engine, which can keep the daemon state for a long time.
+pub struct BfdMail {
+    pub wanted: Vec<BfdSpec> = [],
+    pub wanted_rev: u64 = 0u64,
+    pub events: Vec<BfdEvent> = [],
+    pub views: Vec<BfdView> = [],
+    /// Why neighbors have no session.
+    pub errors: Vec<(u32, str)> = [],
+    pub discards: [u64; 9] = [0u64; 9],
+    pub views_rev: u64 = 0u64,
+}
+
+/// Lowest TTL accepted. A single hop leaves 255 (RFC 5881 §5). For more hops, RFC 5883 sets no limit;
+/// like GoBGP and FRR, take the number of hops that the BGP settings of the neighbor allow.
+fn PeerConfig.bfd_min_ttl(c: PeerConfig, ibgp: bool) -> u8 {
+    if !c.bfd_multihop {
+        255u8
+    } else if c.ttl_security > 0u8 {
+        c.ttl_security
+    } else if ibgp {
+        1u8
+    } else {
+        (256u16 - std.num.max(c.multihop_ttl, 1u8).to_u16()).to_u8()
+    }
+}
+
+/// Longest time that the neighbor keeps a BFD session without packets from us, for our settings. Its own
+/// receive interval is not known; one second is a safe value.
+fn PeerConfig.bfd_restart_wait_ms(c: PeerConfig) -> u64 {
+    c.bfd_multiplier.to_u64() * std.num.max(std.num.max(c.bfd_min_tx_ms, c.bfd_min_rx_ms), 1_000u32).to_u64()
+}
+
+/// The sessions that the neighbors need now, `running_ms` after the start of the daemon. They do not wait
+/// for BGP: some neighbors do not accept a BGP session while their BFD session is down. BGP does not wait
+/// for BFD either, because the neighbor possibly has none (RFC 5882 §4.1).
+pub fn DaemonState.bfd_wanted(mut d: DaemonState, running_ms: u64) -> Vec<BfdSpec> {
+    let out: Vec<BfdSpec> = []
+    for i in 0u64..d.peers.len() {
+        if !d.peers[i].config.bfd {
+            d.peers[i].bfd_source = .None
+            continue
+        }
+        if d.peers[i].session_up && d.peers[i].local_addr is .Some(addr) {
+            // The interface of a link-local address is in the specification.
+            d.peers[i].bfd_source = .Some(if addr is .V6Link { ip, .. } { .V6(ip) } else { addr })
+        }
+        let c: PeerConfig = d.peers[i].config
+        if c.admin_down { continue }
+        // An unnumbered neighbor has no address until it is found.
+        if c.is_unnumbered() && d.peers[i].link is .None {
+            d.peers[i].bfd_source = .None
+            continue
+        }
+        // After a planned restart, our first packet ends a BFD session that the neighbor still has. Wait
+        // until it knows of our Graceful Restart (§4.3.2.2), or until its old session has timed out.
+        if d.gr_deferred != 0u16 && c.gr_enabled && d.peers[i].bfd_source is .None && running_ms < c.bfd_restart_wait_ms() { continue }
+        out.push(BfdSpec {
+            key: c.peer_ip,
+            peer: match d.peers[i].link {
+                .Some(l) => .V6(l.addr),
+                .None => if c.peer_ip_v6 is .Some(v6) { .V6(v6) } else { .V4(c.peer_ip) },
+            },
+            local: d.peers[i].bfd_source,
+            interface: c.interface.clone(),
+            multihop: c.bfd_multihop,
+            min_ttl: c.bfd_min_ttl(d.peers[i].peer_as() == d.local.local_as),
+            timers: BfdTimers { min_tx_us: c.bfd_min_tx_ms * 1_000u32, min_rx_us: c.bfd_min_rx_ms * 1_000u32, multiplier: c.bfd_multiplier },
+        })
+    }
+    out
+}
+
+/// Exchange messages with the BFD task. `sent` and `seen` are what the engine sent and saw last.
+fn bfd_exchange(
+    store: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    mail: std.sync.Shared<std.sync.Mutex<BfdMail>>,
+    mut sent: Vec<BfdSpec>,
+    mut seen: u64,
+    started_ms: u64,
+    now_ms: u64,
+) {
+    let wanted: Vec<BfdSpec> = std.sync.Shared.with_mutex(store, { mut d => d.bfd_wanted(now_ms - started_ms) })
+    let changed: bool = wanted != sent
+    if changed { sent = wanted.clone() }
+    let rev: u64 = seen
+    let (events, news): (Vec<BfdEvent>, Option<(Vec<BfdView>, Vec<(u32, str)>, [u64; 9])>) = std.sync.Shared.with_mutex(mail, { mut m =>
+        if changed {
+            m.wanted = wanted.clone()
+            m.wanted_rev += 1u64
+        }
+        let fresh: bool = m.views_rev != rev
+        rev = m.views_rev
+        (std.mem.take(mut m.events), if fresh { .Some((m.views.clone(), m.errors.clone(), m.discards)) } else { .None })
+    })
+    seen = rev
+    if events.is_empty() && news is .None { return }
+    std.sync.Shared.with_mutex(store, { mut d =>
+        if news is .Some((views, errors, discards)) { d.bfd_update_views(views, errors, discards) }
+        for e in events { d.on_bfd_event(e, now_ms) }
+    })
+}
+
+pub fn DaemonState.bfd_update_views(mut d: DaemonState, views: Vec<BfdView>, errors: Vec<(u32, str)>, discards: [u64; 9]) {
+    d.bfd_discards = discards
+    for i in 0u64..d.peers.len() {
+        let key: u32 = d.peers[i].config.peer_ip
+        d.peers[i].bfd_view = .None
+        d.peers[i].bfd_error = ""
+        if !d.peers[i].config.bfd { continue }
+        for v in views {
+            if v.key == key { d.peers[i].bfd_view = .Some(v) }
+        }
+        for (k, why) in errors {
+            if k == key { d.peers[i].bfd_error = why.clone() }
+        }
+    }
+}
+
+/// React to a change that the BFD task reported. A failed path ends the BGP session (RFC 5882 §4.2),
+/// but only one that existed while BFD still heard the neighbor. A neighbor that has restarted since
+/// is reachable, and its old BFD session fails only as a result of the restart (§3.3, §4.3.2).
+/// A Graceful Restart that already runs is not aborted: our C bit is clear, so §4.3.2 always applies,
+/// whatever the neighbor sends.
+pub fn DaemonState.on_bfd_event(mut d: DaemonState, e: BfdEvent, now_ms: u64) {
+    let .Some(i) = d.find_peer_index(e.key) else { return }
+    let name: str = d.peers[i].config.addr_str()
+    if e.up {
+        d.log("BFD session with $name is up")
+        return
+    }
+    d.log("BFD session with $name failed: ${bfd_diag_name(e.diag)}")
+    if !(d.peers[i].fsm.state is .Established) || e.heard_ms < d.peers[i].up_since_ms { return }
+    d.peers[i].next_connect_ms = now_ms + d.peers[i].connect_retry_ms
+    let actions: Vec<FsmAction> = d.peers[i].fsm.step(.BfdDown, now_ms)
+    let msgs: Vec<BgpMessage> = d.apply_fsm_actions(i, now_ms, move actions)
+    for m in move msgs { d.peers[i].outbox.push(move m) }
+}
+
+/// JSON form of the BFD session of a neighbor. Intervals are in microseconds.
+@derive(std.Json, Eq, Show)
+pub struct BfdStatus {
+    /// `admin-down`, `down`, `init`, or `up`; `waiting` without a session.
+    pub state: str,
+    pub remote_state: str = "down",
+    pub local_diagnostic: str = "none",
+    pub remote_diagnostic: str = "none",
+    pub local_discriminator: u32 = 0u32,
+    pub remote_discriminator: u32 = 0u32,
+    pub remote_min_tx_us: u32 = 0u32,
+    pub remote_min_rx_us: u32 = 0u32,
+    pub remote_multiplier: u8 = 0u8,
+    pub tx_interval_us: u64 = 0u64,
+    pub detection_time_us: u64 = 0u64,
+    pub packets_sent: u64 = 0u64,
+    pub packets_received: u64 = 0u64,
+    pub failures: u64 = 0u64,
+    /// UNIX time in seconds, 0 for never.
+    pub last_failure: u64 = 0u64,
+    pub last_failure_diagnostic: str = "none",
+    pub error: str = "",
+}
+
+/// `None` for a neighbor without BFD.
+fn PeerSession.bfd_status(p: PeerSession) -> Option<BfdStatus> {
+    if !p.config.bfd { return .None }
+    let .Some(v) = p.bfd_view else {
+        return .Some(BfdStatus { state: if p.config.admin_down { "admin-down" } else { "waiting" }, error: p.bfd_error.clone() })
+    }
+    .Some(BfdStatus {
+        state: v.state.to_name(), remote_state: v.remote_state.to_name(),
+        local_diagnostic: bfd_diag_name(v.local_diag), remote_diagnostic: bfd_diag_name(v.remote_diag),
+        local_discriminator: v.local_discr, remote_discriminator: v.remote_discr,
+        remote_min_tx_us: v.remote_min_tx_us, remote_min_rx_us: v.remote_min_rx_us, remote_multiplier: v.remote_multiplier,
+        tx_interval_us: v.tx_interval_us, detection_time_us: v.detection_us,
+        packets_sent: v.packets_sent, packets_received: v.packets_received,
+        failures: v.failures, last_failure: v.last_failure_us / 1_000_000u64, last_failure_diagnostic: bfd_diag_name(v.last_failure_diag),
+        error: p.bfd_error.clone(),
+    })
+}

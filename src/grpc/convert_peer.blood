@@ -101,9 +101,7 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
 
     // conf
     grpc_check_auth_password(conf.auth_password)?
-    if !conf.peer_group.is_empty() { fail grpc_unsupported("conf.peer_group") }
     if !conf.vrf.is_empty() { fail grpc_unsupported("conf.vrf") }
-    if !conf.neighbor_interface.is_empty() { fail grpc_unsupported("conf.neighbor_interface (unnumbered peering)") }
     if !(conf.remove_private is .Unspecified) { fail grpc_unsupported("conf.remove_private") }
     if conf.route_flap_damping { fail grpc_unsupported("conf.route_flap_damping") }
     if conf.send_community != 0u32 { fail grpc_unsupported("conf.send_community") }
@@ -114,9 +112,11 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
     if conf.local_asn != 0u32 && conf.local_asn != local_as {
         fail grpc_unsupported("conf.local_asn different from the global AS")
     }
-    if conf.peer_asn == 0u32 {
+    let unnumbered: bool = !conf.neighbor_interface.is_empty()
+    if conf.peer_asn == 0u32 && conf.peer_group.is_empty() && !unnumbered {
         fail grpc.Status.invalid_argument("conf.peer_asn is required")
     }
+    if conf.peer_asn == 0u32 && !(conf.r#type is .Unspecified) { fail grpc_unsupported("conf.type without conf.peer_asn") }
     match conf.r#type {
         .Unspecified => (),
         .Internal => if conf.peer_asn != local_as { fail grpc.Status.invalid_argument("conf.type INTERNAL does not match conf.peer_asn") },
@@ -125,7 +125,13 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
     }
     let ip4: u32 = 0u32
     let ip6: Option<Ipv6Addr> = .None
-    if conf.neighbor_address.contains(":") {
+    if unnumbered {
+        // `ListPeer` returns the address that was found; a client may send it back.
+        if !conf.neighbor_address.is_empty() && !conf.neighbor_address.ends_with("%${conf.neighbor_interface}") && conf.neighbor_address != conf.neighbor_interface {
+            fail grpc.Status.invalid_argument("conf.neighbor_address and conf.neighbor_interface cannot both be set")
+        }
+        ip4 = unnumbered_peer_key(conf.neighbor_interface)
+    } else if conf.neighbor_address.contains(":") {
         let v6: Ipv6Addr = grpc_ip6(conf.neighbor_address, "conf.neighbor_address")?
         ip4 = v6_peer_key(v6)
         ip6 = .Some(v6)
@@ -138,8 +144,14 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
 
     // sections that are not supported at all
     if peer.tcp_ao is .Some(_) { fail grpc_unsupported("tcp_ao; use conf.auth_password (TCP MD5)") }
-    if peer.bfd is .Some(x) && x != (api.BfdPeerConfig {}) { fail grpc_unsupported("bfd") }
-    if peer.route_server is .Some(x) && x != (api.RouteServer {}) { fail grpc_unsupported("route_server") }
+    // `secondary_route` is not a choice here: a client always gets the best route that its policy permits.
+    let rs_client: bool = false
+    if peer.route_server is .Some(rs) {
+        if rs.unknown.len() != 0u64 {
+            fail grpc.Status.invalid_argument("route_server has a field unknown to this API version")
+        }
+        rs_client = rs.route_server_client
+    }
 
     let (multihop_ttl, ttl_security): (u8, u8) = grpc_ttls_from_api(peer)?
 
@@ -153,7 +165,7 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
         if !rr.route_reflector_cluster_id.is_empty() && rr.route_reflector_cluster_id != format_ipv4(router_id) {
             fail grpc_unsupported("a route_reflector_cluster_id other than the router id")
         }
-        if rr_client && conf.peer_asn != local_as {
+        if rr_client && conf.peer_asn != local_as && conf.peer_asn != 0u32 {
             fail grpc.Status.invalid_argument("a route reflector client must be an internal peer")
         }
     }
@@ -205,17 +217,23 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
     // graceful restart
     let gr_enabled: bool = false
     let gr_time: u16 = 120u16
+    let (gr_notification, llgr_enabled): (bool, bool) = (false, false)
+    let llgr_time: Option<u32> = .None
+    let llgr_families: u16 = 0u16
     if peer.graceful_restart is .Some(gr) {
         if gr.unknown.len() != 0u64 {
             fail grpc.Status.invalid_argument("graceful_restart has a field unknown to this API version")
         }
         if gr.helper_only { fail grpc_unsupported("graceful_restart.helper_only") }
         if gr.deferral_time != 0u32 { fail grpc_unsupported("graceful_restart.deferral_time") }
-        if gr.notification_enabled { fail grpc_unsupported("graceful_restart.notification_enabled") }
-        if gr.longlived_enabled { fail grpc_unsupported("graceful_restart.longlived_enabled") }
-        if gr.stale_routes_time != 0u32 { fail grpc_unsupported("graceful_restart.stale_routes_time") }
+        if gr.stale_routes_time != 0u32 { fail grpc_unsupported("graceful_restart.stale_routes_time (gr_stale_time in the configuration file is for all neighbors)") }
         if !gr.mode.is_empty() { fail grpc_unsupported("graceful_restart.mode") }
         gr_enabled = gr.enabled
+        gr_notification = gr.notification_enabled
+        llgr_enabled = gr.longlived_enabled
+        if (gr_notification || llgr_enabled) && !gr_enabled {
+            fail grpc.Status.invalid_argument("graceful_restart.notification_enabled and longlived_enabled need graceful_restart.enabled")
+        }
         if gr.restart_time > 4095u32 {
             fail grpc.Status.invalid_argument("graceful_restart.restart_time must be at most 4095")
         }
@@ -257,7 +275,19 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
         if af.route_selection_options is .Some(x) && x != (api.RouteSelectionOptions {}) { fail grpc_unsupported("afi_safis.route_selection_options") }
         if af.use_multiple_paths is .Some(x) && x != (api.UseMultiplePaths {}) { fail grpc_unsupported("afi_safis.use_multiple_paths") }
         if af.route_target_membership is .Some(x) && x != (api.RouteTargetMembership {}) { fail grpc_unsupported("afi_safis.route_target_membership") }
-        if af.long_lived_graceful_restart is .Some(x) && x != (api.LongLivedGracefulRestart {}) { fail grpc_unsupported("afi_safis.long_lived_graceful_restart") }
+        if af.long_lived_graceful_restart is .Some(x) && x.config is .Some(lc) && lc.enabled {
+            if !llgr_enabled {
+                fail grpc.Status.invalid_argument("afi_safis.long_lived_graceful_restart needs graceful_restart.longlived_enabled")
+            }
+            if llgr_time is .Some(t) && t != lc.restart_time {
+                fail grpc_unsupported("different long_lived_graceful_restart.restart_time settings per address family")
+            }
+            if lc.restart_time > LLGR_STALE_TIME_MAX {
+                fail grpc.Status.invalid_argument("long_lived_graceful_restart.restart_time must be at most $LLGR_STALE_TIME_MAX")
+            }
+            llgr_time = .Some(lc.restart_time)
+            llgr_families = llgr_families | grpc_family_from_api(fc.family)?.gr_bit()
+        }
         if af.prefix_limits is .Some(x) && (x.max_prefixes != 0u32 || x.shutdown_threshold_pct != 0u32) {
             fail grpc_unsupported("afi_safis.prefix_limits (the daemon has one limit for all families; use the HTTP API's max_prefixes)")
         }
@@ -305,17 +335,22 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
         .None => PeerConfig { peer_ip: ip4, peer_ip_v6: ip6, remote_as: conf.peer_asn, peer_port: port, hold_time: hold, passive, description: "", rr_client },
     }
     cfg.remote_as = conf.peer_asn
+    cfg.interface = conf.neighbor_interface.clone()
     cfg.peer_port = port
     cfg.hold_time = hold
     cfg.passive = passive
     cfg.description = conf.description.clone()
     cfg.rr_client = rr_client
+    cfg.route_server_client = rs_client
     cfg.import_policies = imports
     cfg.export_policies = exports
     cfg.default_import_accept = import_accept
     cfg.default_export_accept = export_accept
     cfg.gr_enabled = gr_enabled
     cfg.gr_restart_time = gr_time
+    cfg.gr_notification = gr_notification
+    cfg.llgr_enabled = llgr_enabled
+    if llgr_time is .Some(t) && t != 0u32 { cfg.llgr_stale_time = t }
     cfg.add_path_send = ap_send > 0u32
     cfg.add_path_recv = ap_recv
     cfg.admin_down = conf.admin_down
@@ -324,12 +359,21 @@ pub fn grpc_peer_from_api(p: Option<api.Peer>, local_as: u32, router_id: u32, ba
     if ap_send > 0u32 {
         cfg.add_path_max_paths = ap_send.to_u8()
     }
+    grpc_bfd_from_api(peer.bfd ?? api.BfdPeerConfig {}, mut cfg)?
     if !conf.auth_password.is_empty() {
         cfg.auth = PeerSecret.new(conf.auth_password)
     }
     if !peer.afi_safis.is_empty() {
         cfg.families = families
+        cfg.llgr_families = llgr_families
     }
+    if llgr_enabled && cfg.llgr_families == 0u16 {
+        fail grpc.Status.invalid_argument("graceful_restart.longlived_enabled needs long_lived_graceful_restart in the afi_safis to use it for")
+    }
+    cfg.peer_group = conf.peer_group.clone()
+    // The AS number of a member may come from its group: `member_config` is checked after that.
+    if cfg.remote_as != 0u32 && route_server_error(cfg, local_as) is .Some((_, why)) { fail grpc.Status.invalid_argument(why) }
+    if unnumbered_settings_error(cfg) is .Some((_, why)) { fail grpc.Status.invalid_argument(why) }
     GrpcPeerSpec { cfg, retry_ms }
 }
 
@@ -345,6 +389,7 @@ pub struct GrpcPeerRow {
     pub down_since_ms: u64,
     pub flaps: u32,
     pub gr_active: bool,
+    pub link: Option<PeerLink> = .None,
     /// Our own restart is not finished.
     pub local_restarting: bool = false,
     pub outbox: u64,
@@ -361,6 +406,8 @@ pub struct GrpcPeerRow {
     pub advertised_fam: Vec<u64> = [],
     /// Other families whose routes are held over a restart of the peer.
     pub gr_fam: u16 = 0u16,
+    pub long_lived: LongLivedState = LongLivedState {},
+    pub bfd: Option<BfdView> = .None,
 }
 
 pub fn grpc_peer_row(d: DaemonState, i: u64) -> GrpcPeerRow {
@@ -375,12 +422,24 @@ pub fn grpc_peer_row(d: DaemonState, i: u64) -> GrpcPeerRow {
         down_since_ms: p.down_since_ms,
         flaps: p.flaps,
         gr_active: p.gr_active,
+        link: p.link,
         local_restarting: d.gr_deferred != 0u16,
         outbox: p.outbox.len(),
         session_id: p.session_id,
         sent_open: p.last_sent_open.clone(),
         recv_open: p.last_recv_open.clone(),
         gr_fam: p.fam_gr_mask,
+        long_lived: p.long_lived.clone(),
+        bfd: if p.config.bfd { p.bfd_view } else { .None },
+    }
+}
+
+fn count_family_paths(t: FamilyRib, mut counts: Map<(u32, u8), (u64, u64)>) {
+    t.entries.for_each { k, ps =>
+        for p in ps {
+            let (n, ok): (u64, u64) = counts.lookup((p.peer_ip, k[0u64])) ?? (0u64, 0u64)
+            counts.insert((p.peer_ip, k[0u64]), (n + 1u64, if p.infeasible { ok } else { ok + 1u64 }))
+        }
     }
 }
 
@@ -388,12 +447,8 @@ pub fn grpc_peer_row(d: DaemonState, i: u64) -> GrpcPeerRow {
 pub fn DaemonState.grpc_peer_rows(d: DaemonState, only: Option<u32>, advertised: bool) -> Vec<GrpcPeerRow> {
     // Received and usable routes per peer and family; flowspec rules that are not feasible do not count as accepted.
     let cf: Map<(u32, u8), (u64, u64)> = Map.new()
-    d.fam_rib.entries.for_each { k, ps =>
-        for p in ps {
-            let (n, ok): (u64, u64) = cf.lookup((p.peer_ip, k[0u64])) ?? (0u64, 0u64)
-            cf.insert((p.peer_ip, k[0u64]), (n + 1u64, if p.infeasible { ok } else { ok + 1u64 }))
-        }
-    }
+    count_family_paths(d.fam_rib, mut cf)
+    count_family_paths(d.rs_fam, mut cf)
     let out: Vec<GrpcPeerRow> = []
     for i in 0u64..d.peers.len() {
         let key: u32 = d.peers[i].config.peer_ip
@@ -406,8 +461,8 @@ pub fn DaemonState.grpc_peer_rows(d: DaemonState, only: Option<u32>, advertised:
             out.push(row)
             continue
         }
-        row.received_v4 = d.rib.v4.count_from(key)
-        row.received_v6 = d.rib.v6.count_from(key)
+        row.received_v4 = d.rib.v4.count_from(key) + d.rs_rib.v4.count_from(key)
+        row.received_v6 = d.rib.v6.count_from(key) + d.rs_rib.v6.count_from(key)
         for f in 0u8..=FAM_COUNT {
             let (n, ok): (u64, u64) = cf.lookup((key, f)) ?? (0u64, 0u64)
             row.received_fam.push(n)
@@ -455,30 +510,11 @@ fn grpc_short_text(data: Vec<u8>, at: u64) -> str {
 /// `gobgp` CLI picks the type by capability code and fails on a known code in an `UnknownCapability`.
 fn grpc_other_cap_to_api(code: u8, data: Vec<u8>) -> api.Capability_Cap {
     match code {
-        5u8 => {
-            let tuples: Vec<api.ExtendedNexthopCapabilityTuple> = []
-            let at: u64 = 0u64
-            while at + 6u64 <= data.len() {
-                if grpc_family_code(grpc_be(data, at, 2u64).to_u16(), data[at + 3u64]) is .Some(nlri) && grpc_family_code(grpc_be(data, at + 4u64, 2u64).to_u16(), 1u8) is .Some(nh) {
-                    tuples.push(api.ExtendedNexthopCapabilityTuple { nlri_family: .Some(nlri), nexthop_family: .Some(nh) })
-                }
-                at += 6u64
-            }
-            .ExtendedNexthop(api.ExtendedNexthopCapability { tuples })
-        },
+        5u8 => .ExtendedNexthop(api.ExtendedNexthopCapability {}), // malformed, or it would be decoded
         6u8 => .ExtendedMessage(api.ExtendedMessageCapability {}),
         70u8 => .EnhancedRouteRefresh(api.EnhancedRouteRefreshCapability {}),
-        71u8 => {
-            let tuples: Vec<api.LongLivedGracefulRestartCapabilityTuple> = []
-            let at: u64 = 0u64
-            while at + 7u64 <= data.len() {
-                if grpc_family_code(grpc_be(data, at, 2u64).to_u16(), data[at + 2u64]) is .Some(f) {
-                    tuples.push(api.LongLivedGracefulRestartCapabilityTuple { family: .Some(f), flags: data[at + 3u64].to_u32(), time: grpc_be(data, at + 4u64, 3u64) })
-                }
-                at += 7u64
-            }
-            .LongLivedGracefulRestart(api.LongLivedGracefulRestartCapability { tuples })
-        },
+        // Only a malformed one gets here.
+        71u8 => .LongLivedGracefulRestart(api.LongLivedGracefulRestartCapability {}),
         73u8 => {
             let host: str = grpc_short_text(data, 0u64)
             let next: u64 = if data.is_empty() { 0u64 } else { 1u64 + data[0u64].to_u64() }
@@ -527,6 +563,24 @@ fn grpc_caps_to_api(open: Option<OpenMessage>) -> Vec<api.Capability> {
                 }
                 .AddPath(api.AddPathCapability { tuples })
             },
+            .LongLivedGracefulRestart(list) => {
+                let tuples: Vec<api.LongLivedGracefulRestartCapabilityTuple> = []
+                for t in list {
+                    if grpc_family_code(t.afi, t.safi) is .Some(f) {
+                        tuples.push(api.LongLivedGracefulRestartCapabilityTuple { family: .Some(f), flags: t.flags.to_u32(), time: t.stale_time })
+                    }
+                }
+                .LongLivedGracefulRestart(api.LongLivedGracefulRestartCapability { tuples })
+            },
+            .ExtendedNextHop(list) => {
+                let tuples: Vec<api.ExtendedNexthopCapabilityTuple> = []
+                for t in list {
+                    if grpc_family_code(t.afi, t.safi.to_u8()) is .Some(nlri) && grpc_family_code(t.next_hop_afi, SAFI_UNICAST) is .Some(nh) {
+                        tuples.push(api.ExtendedNexthopCapabilityTuple { nlri_family: .Some(nlri), nexthop_family: .Some(nh) })
+                    }
+                }
+                .ExtendedNexthop(api.ExtendedNexthopCapability { tuples })
+            },
             .Unknown { code, data } => grpc_other_cap_to_api(code, data),
         }
         out.push(api.Capability { cap: .Some(cap) })
@@ -558,6 +612,9 @@ fn grpc_afi_safi_to_api(r: GrpcPeerRow, family: GrpcFamily, up: bool) -> api.Afi
     let out: api.AfiSafi = api.AfiSafi {
         config: .Some(api.AfiSafiConfig { family: .Some(fam.clone()), enabled: true }),
         state: .Some(api.AfiSafiState { family: .Some(fam), enabled, received, accepted, advertised }),
+    }
+    if r.cfg.llgr_enabled && (r.cfg.llgr_families & family.gr_bit()) != 0u16 {
+        out.long_lived_graceful_restart = .Some(grpc_long_lived_to_api(r, family.gr_bit()))
     }
     if family is .Other(f) {
         if r.cfg.gr_enabled {
@@ -597,6 +654,36 @@ fn grpc_afi_safi_to_api(r: GrpcPeerRow, family: GrpcFamily, up: bool) -> api.Afi
     out
 }
 
+/// The family's bit in Graceful Restart masks.
+fn GrpcFamily.gr_bit(f: GrpcFamily) -> u16 {
+    match f {
+        .V4 => GR_V4_UNICAST,
+        .V6 => GR_V6_UNICAST,
+        .Other(x) => family_bit(x),
+    }
+}
+
+fn grpc_long_lived_to_api(r: GrpcPeerRow, bit: u16) -> api.LongLivedGracefulRestart {
+    let state: api.LongLivedGracefulRestartState = api.LongLivedGracefulRestartState {
+        enabled: true,
+        advertised: r.fsm.adv_llgr_time is .Some(_),
+        running: (r.long_lived.running() & bit) != 0u16,
+        peer_restart_timer_expired: (r.long_lived.expired & bit) != 0u16,
+    }
+    if r.fsm.peer_llgr is .Some(offers) {
+        for o in offers {
+            if o.family == bit {
+                state.received = true
+                state.peer_restart_time = o.stale_s
+            }
+        }
+    }
+    api.LongLivedGracefulRestart {
+        config: .Some(api.LongLivedGracefulRestartConfig { enabled: true, restart_time: r.cfg.llgr_stale_time }),
+        state: .Some(state),
+    }
+}
+
 /// A peer as `ListPeer` and `WatchEvent` show it. The password is never included.
 pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
     let afi_safis: Vec<api.AfiSafi> = [grpc_afi_safi_to_api(r, .V4, r.fsm.state is .Established), grpc_afi_safi_to_api(r, .V6, r.fsm.state is .Established)]
@@ -605,8 +692,10 @@ pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
             afi_safis.push(grpc_afi_safi_to_api(r, .Other(f), r.fsm.state is .Established))
         }
     }
-    let addr: str = r.cfg.addr_str()
-    let kind: api.PeerType = if r.cfg.remote_as == r.local_as { .Internal } else { .External }
+    let addr: str = peer_address_text(r.cfg, r.link)
+    // The AS that a neighbor with any AS came with belongs in the state only.
+    let state_as: u32 = if r.cfg.remote_as != 0u32 { r.cfg.remote_as } else { r.fsm.remote_as }
+    let kind: api.PeerType = if state_as == 0u32 { .Unspecified } else if state_as == r.local_as { .Internal } else { .External }
     let keepalive: u64 = (r.cfg.hold_time / 3u16).to_u64()
     let peer: api.Peer = api.Peer {
         conf: .Some(api.PeerConf {
@@ -614,14 +703,17 @@ pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
             local_asn: r.local_as,
             neighbor_address: addr.clone(),
             peer_asn: r.cfg.remote_as,
-            r#type: kind,
+            peer_group: r.cfg.peer_group.clone(),
+            r#type: if r.cfg.remote_as == 0u32 { .Unspecified } else { kind },
+            neighbor_interface: r.cfg.interface.clone(),
             admin_down: r.cfg.admin_down,
         }),
         state: .Some(api.PeerState {
             description: r.cfg.description.clone(),
             local_asn: r.local_as,
             neighbor_address: addr.clone(),
-            peer_asn: r.cfg.remote_as,
+            peer_asn: state_as,
+            peer_group: r.cfg.peer_group.clone(),
             r#type: kind,
             messages: .Some(api.Messages {
                 received: .Some(api.Message { total: r.fsm.msg_in }),
@@ -642,6 +734,7 @@ pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
             remote_cap: grpc_caps_to_api(r.recv_open),
             router_id: if r.fsm.remote_bgp_id != 0u32 { format_ipv4(r.fsm.remote_bgp_id) } else { "" },
             disconnect_message: r.fsm.last_error.clone(),
+            bfd_state: grpc_bfd_state_to_api(r.bfd),
         }),
         timers: .Some(api.Timers {
             config: .Some(api.TimersConfig {
@@ -668,7 +761,7 @@ pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
             route_reflector_cluster_id: if r.cfg.rr_client { format_ipv4(r.router_id) } else { "" },
         }),
         // Always present, because the `gobgp` CLI reads it without checking.
-        route_server: .Some(api.RouteServer {}),
+        route_server: .Some(api.RouteServer { route_server_client: r.cfg.route_server_client, secondary_route: r.cfg.route_server_client }),
         apply_policy: .Some(api.ApplyPolicy {
             import_policy: .Some(api.PolicyAssignment {
                 direction: .Import,
@@ -683,6 +776,7 @@ pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
         }),
         ebgp_multihop: .Some(api.EbgpMultihop { enabled: r.cfg.multihop_ttl != 0u8, multihop_ttl: r.cfg.multihop_ttl.to_u32() }),
         ttl_security: .Some(api.TtlSecurity { enabled: r.cfg.ttl_security != 0u8, ttl_min: r.cfg.ttl_security.to_u32() }),
+        bfd: .Some(grpc_bfd_to_api(r.cfg)),
         afi_safis,
     }
     if r.cfg.gr_enabled {
@@ -692,6 +786,8 @@ pub fn grpc_peer_to_api(r: GrpcPeerRow, now_ms: u64, wall_s: i64) -> api.Peer {
             peer_restart_time: r.fsm.peer_gr_time.to_u32(),
             peer_restarting: r.gr_active,
             local_restarting: r.local_restarting,
+            notification_enabled: r.cfg.gr_notification,
+            longlived_enabled: r.cfg.llgr_enabled,
         })
     }
     peer

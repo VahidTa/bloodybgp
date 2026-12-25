@@ -1,0 +1,220 @@
+/// Sending large tables in portions, packing routes into UPDATEs, and the cache of compiled policies.
+namespace bloodybgp
+
+fn sq_prefix(i: u32) -> Prefix { Prefix { addr: 0x1000_0000u32 + (i << 8u32), len: 24u8 } }
+
+/// `n` routes from `from` (AS 65002), 200 with the same AS_PATH at a time.
+fn sq_fill(mut d: DaemonState, from: u32, n: u32, path_id: u32) {
+    let at: u32 = 0u32
+    while at < n {
+        let u: UpdateMessage = UpdateMessage { withdrawn: [], nlri: [], attrs: [
+            .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32, 70000u32 + at] }]), .NextHop(from),
+        ] }
+        for i in at..std.num.min(at + 200u32, n) {
+            u.nlri.push(sq_prefix(i))
+            if path_id != 0u32 { u.nlri_path_ids.push(path_id) }
+        }
+        let _ = d.on_peer_message(from, .Update(move u), 10u64)
+        at += 200u32
+    }
+}
+
+fn sq_daemon() -> DaemonState fails { std.Malformed } {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    for n in [2u32, 3u32] { assert d.add_peer(fam_peer_cfg(rs_ip(n), 65000u32 + n)) }
+    let _ = fam_up(mut d, rs_ip(2u32), 65002u32, 0u16, 1u64)
+    d
+}
+
+/// What a neighbor knows after these messages, which go over the wire first: prefix to AS_PATH. Each
+/// message must keep to the size limit. Returns also the number of UPDATEs and of End-of-RIB markers.
+fn sq_learn(msgs: Vec<BgpMessage>, opts: WireOpts, mut known: Map<u64, str>) -> (u64, u64) fails { DecodeError } {
+    let updates: u64 = 0u64
+    let eors: u64 = 0u64
+    for m in msgs {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_message_with_opts(m, opts, mut buf)
+        assert buf.len() <= BGP_MAX_MSG_LEN
+        let (back, _): (BgpMessage, u64) = decode_message_with_opts(buf.view_of(), opts)?
+        let .Update(u) = back else { continue }
+        updates += 1u64
+        if u.is_eor_v4() { eors += 1u64 }
+        // Nothing may come after End-of-RIB in the first transfer.
+        for p in u.withdrawn { let _ = known.remove(p.to_key()) }
+        for p in u.nlri { known.insert(p.to_key(), rs_as_path(u)) }
+    }
+    (updates, eors)
+}
+
+test "a large table goes out in portions of full UPDATEs, with End-of-RIB last" {
+    let n: u32 = 10_000u32
+    let d: DaemonState = sq_daemon()?
+    sq_fill(mut d, rs_ip(2u32), n, 0u32)
+    let known: Map<u64, str> = Map.new()
+    let first: Vec<BgpMessage> = fam_up(mut d, rs_ip(3u32), 65003u32, 0u16, 20u64)
+    let opts: WireOpts = d.peers[1u64].fsm.encode_opts()
+    let (updates, eors): (u64, u64) = sq_learn(first, opts, mut known)?
+    assert known.len() == SEND_CHUNK
+    assert eors == 0u64
+    let rounds: u64 = 0u64
+    while !d.peers[1u64].queue.is_empty() {
+        let more: Vec<BgpMessage> = []
+        d.send_more(1u64, mut more)
+        assert eors == 0u64
+        let (u, e): (u64, u64) = sq_learn(more, opts, mut known)?
+        updates += u
+        eors += e
+        rounds += 1u64
+        assert rounds < 10u64
+    }
+    assert eors == 1u64
+    assert known.len() == n.to_u64()
+    for i in 0u32..n {
+        assert known.lookup(sq_prefix(i).to_key()) == .Some("65001 65002 ${70000u32 + i / 200u32 * 200u32}")
+    }
+    // 50 sets of attributes: one UPDATE each, and a few more where a portion ends.
+    assert updates < 60u64
+    assert d.peers[1u64].adj_rib_out_v4.len() == n.to_u64()
+}
+
+test "changes while a table is on its way: the neighbor ends up with the current routes" {
+    let n: u32 = 9_000u32
+    let d: DaemonState = sq_daemon()?
+    sq_fill(mut d, rs_ip(2u32), n, 0u32)
+    let known: Map<u64, str> = Map.new()
+    let _ = sq_learn(fam_up(mut d, rs_ip(3u32), 65003u32, 0u16, 20u64), WireOpts { four_byte_as: true }, mut known)?
+    // One prefix that was sent and one that waits change; one of each kind goes.
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(UpdateMessage { withdrawn: [sq_prefix(1u32), sq_prefix(8_001u32)], nlri: [sq_prefix(2u32), sq_prefix(8_002u32)], attrs: [
+        .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [65002u32, 1u32] }]), .NextHop(rs_ip(2u32)),
+    ] }), 30u64)
+    let rounds: u64 = 0u64
+    while !d.peers[1u64].queue.is_empty() && rounds < 10u64 {
+        let (out, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(3u32))
+        d.send_more(1u64, mut out)
+        let _ = sq_learn(out, WireOpts { four_byte_as: true }, mut known)?
+        rounds += 1u64
+    }
+    assert known.len() == n.to_u64() - 2u64
+    assert known.lookup(sq_prefix(1u32).to_key()) is .None && known.lookup(sq_prefix(8_001u32).to_key()) is .None
+    assert known.lookup(sq_prefix(2u32).to_key()) == .Some("65001 65002 1")
+    assert known.lookup(sq_prefix(8_002u32).to_key()) == .Some("65001 65002 1")
+    // The source goes away: more prefixes than one portion, so they wait too.
+    assert d.remove_peer(rs_ip(2u32))
+    assert !d.peers[0u64].queue.is_empty()
+    while !d.peers[0u64].queue.is_empty() && rounds < 20u64 {
+        let out: Vec<BgpMessage> = []
+        d.send_more(0u64, mut out)
+        let _ = sq_learn(out, WireOpts { four_byte_as: true }, mut known)?
+        rounds += 1u64
+    }
+    assert known.is_empty()
+    assert d.peers[0u64].adj_rib_out_v4.is_empty()
+}
+
+test "a lost session leaves nothing in the queue" {
+    let d: DaemonState = sq_daemon()?
+    sq_fill(mut d, rs_ip(2u32), 5_000u32, 0u32)
+    let _ = fam_up(mut d, rs_ip(3u32), 65003u32, 0u16, 20u64)
+    assert !d.peers[1u64].queue.is_empty()
+    d.on_peer_disconnected(rs_ip(3u32), 30u64)
+    assert d.peers[1u64].queue.is_empty()
+    let out: Vec<BgpMessage> = []
+    d.send_more(1u64, mut out)
+    assert out.is_empty()
+}
+
+test "packing: IPv6, path IDs and withdrawals; different attributes stay apart" {
+    let nh: Vec<u8> = parse_ipv6("2001:db8::1")?.to_bytes()
+    let msgs: Vec<BgpMessage> = []
+    for i in 0u64..600u64 {
+        let p: Ipv6Prefix = Ipv6Prefix { addr: Ipv6Addr { hi: 0x2001_0db8_0000_0000u64 + (i << 16u64), lo: 0u64 }, len: 48u8 }
+        msgs.push(.Update(UpdateMessage { withdrawn: [], nlri: [], mp_reach_path_ids: [i.to_u32() + 1u32], attrs: [
+            .Origin(.Igp), .AsPath([AsPathSegment { is_set: false, asns: [if i < 500u64 { 1u32 } else { 2u32 }] }]),
+            .MpReachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, next_hop: nh.clone(), nlri: [p] },
+        ] }))
+        msgs.push(.Update(UpdateMessage { withdrawn: [sq_prefix(i.to_u32())], attrs: [], nlri: [] }))
+    }
+    msgs.push(.Update(UpdateMessage.eor_v6()))
+    let opts: WireOpts = WireOpts { four_byte_as: true, add_path_v6: true }
+    let ids: Vec<u32> = []
+    let gone: u64 = 0u64
+    let out: Vec<BgpMessage> = pack_updates(move msgs)
+    // 500 and 100 IPv6 routes of 11 octets each, and 600 withdrawals of 4.
+    assert out.len() == 2u64 + 1u64 + 1u64 + 1u64
+    for i in 0u64..out.len() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_message_with_opts(out[i], opts, mut buf)
+        assert buf.len() <= BGP_MAX_MSG_LEN
+        let (back, _): (BgpMessage, u64) = decode_message_with_opts(buf.view_of(), opts)?
+        let .Update(u) = back else { continue }
+        assert u.is_eor_v6() == (i == out.len() - 1u64)
+        gone += u.withdrawn.len()
+        let nlri: Vec<Ipv6Prefix> = v6_nlri_of(u.attrs)
+        assert nlri.len() == u.mp_reach_path_ids.len()
+        for j in 0u64..nlri.len() {
+            // Each path ID still belongs to its prefix, and each prefix to its attributes.
+            assert nlri[j].addr.hi == 0x2001_0db8_0000_0000u64 + ((u.mp_reach_path_ids[j].to_u64() - 1u64) << 16u64)
+            assert rs_as_path(u) == (if u.mp_reach_path_ids[j] <= 500u32 { "1" } else { "2" })
+            ids.push(u.mp_reach_path_ids[j])
+        }
+    }
+    assert ids.len() == 600u64
+    assert gone == 600u64
+}
+
+test "a compiled policy serves until something it is made of changes" {
+    let d: DaemonState = sq_daemon()?
+    d.policy.upsert_prefix_set(PrefixSet { name: "ps", v4: [PrefixRule { prefix: parse_prefix("16.0.0.0/8")?, min_len: 8u8, max_len: 32u8 }], v6: [] })
+    d.policy.upsert_policy(RoutePolicy { name: "out", statements: [PolicyStatement {
+        name: "s", conditions: [.PrefixSet { name: "ps", option: .Any }], actions: PolicyActions {}, disposition: .Accept,
+    }] })?
+    d.peers[1u64].config.export_policies = ["out"]
+    d.peers[1u64].config.default_export_accept = false
+    let _ = fam_up(mut d, rs_ip(3u32), 65003u32, 0u16, 5u64)
+    let start: u64 = d.policy_compilations
+    sq_fill(mut d, rs_ip(2u32), 2_000u32, 0u32)
+    assert d.policy_compilations <= start + 1u64
+    assert d.peers[1u64].adj_rib_out_v4.len() == 2_000u64
+    // An edit of the prefix set, of the assignment, or of the whole engine counts at once.
+    d.policy.upsert_prefix_set(PrefixSet { name: "ps", v4: [PrefixRule { prefix: parse_prefix("99.0.0.0/8")?, min_len: 8u8, max_len: 32u8 }], v6: [] })
+    d.broadcast_v4_prefixes([sq_prefix(0u32)])
+    assert d.peers[1u64].adj_rib_out_v4.len() == 1_999u64
+    d.peers[1u64].config.default_export_accept = true
+    d.broadcast_v4_prefixes([sq_prefix(0u32)])
+    assert d.peers[1u64].adj_rib_out_v4.len() == 2_000u64
+    d.set_policy_engine(PolicyEngine.new())
+    // The policy is gone: refuse everything.
+    d.broadcast_v4_prefixes([sq_prefix(0u32)])
+    assert d.peers[1u64].adj_rib_out_v4.len() == 1_999u64
+}
+
+test "RFC 7911: a change of a route that is not the best reaches peers with ADD-PATH, and only those" {
+    let d: DaemonState = mk_test_daemon(65001u32, "1.1.1.1")?
+    for n in [2u32, 3u32, 4u32, 5u32] {
+        let c: PeerConfig = fam_peer_cfg(rs_ip(n), 65000u32 + n)
+        c.add_path_send = n == 4u32
+        assert d.add_peer(c)
+        let _ = d.on_peer_connected(rs_ip(n), 1u64)
+        let _ = d.on_peer_message(rs_ip(n), .Open(OpenMessage.new_with_caps(65000u32 + n, 90u16, rs_ip(n), .None, false, n == 4u32)), 2u64)
+        let _ = d.on_peer_message(rs_ip(n), .Keepalive, 3u64)
+        let _ = d.drain_peer_outbox(rs_ip(n))
+    }
+    assert d.peers[2u64].fsm.add_path_send_v4
+    let _ = d.on_peer_message(rs_ip(2u32), .Update(rs_route("192.0.2.0/24", [65002u32], "10.0.0.2", [])?), 10u64)
+    let _ = d.drain_peer_outbox(rs_ip(4u32))
+    let _ = d.drain_peer_outbox(rs_ip(5u32))
+    // A second, worse route; then new attributes for it; then it goes.
+    let steps: Vec<(UpdateMessage, u64)> = [
+        (rs_route("192.0.2.0/24", [65003u32, 1u32], "10.0.0.3", [])?, 2u64),
+        (rs_route("192.0.2.0/24", [65003u32, 2u32], "10.0.0.3", [])?, 2u64),
+        (UpdateMessage { withdrawn: [parse_prefix("192.0.2.0/24")?], attrs: [], nlri: [] }, 1u64),
+    ]
+    for (u, paths) in steps {
+        let _ = d.on_peer_message(rs_ip(3u32), .Update(u.clone()), 11u64)
+        assert (d.peers[2u64].adj_rib_out_v4.lookup(parse_prefix("192.0.2.0/24")?.to_key()) ?? []).len() == paths
+        let (to4, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(4u32))
+        let (to5, _): (Vec<BgpMessage>, bool) = d.drain_peer_outbox(rs_ip(5u32))
+        assert !to4.is_empty()
+        assert to5.is_empty()
+    }
+}

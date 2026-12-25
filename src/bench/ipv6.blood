@@ -1,0 +1,267 @@
+/// IPv6 benchmark set, with larger tables. `bench/rust` and `bench/go` have the same workloads for RustyBGP
+/// and GoBGP; `bench/run.py` runs all of them.
+namespace bench_ipv6
+
+fn report(name: str, ops: u64, mut v: Vec<u64>) needs { std.sys.Stdio } {
+    v.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let mid: u64 = v[v.len() / 2u64] * 10u64 / ops
+    let low: u64 = v[0u64] * 10u64 / ops
+    std.sys.Stdio.eprintln("$name|${mid / 10u64}.${mid % 10u64}|${low / 10u64}.${low % 10u64}")
+}
+
+fn asns(extra: u64) -> Vec<bloodybgp.AsPathSegment> {
+    let a: Vec<u32> = [65002u32, 4200000099u32, 65100u32]
+    for _ in 0u64..extra { a.push(65100u32) }
+    [bloodybgp.AsPathSegment { is_set: false, asns: a }]
+}
+
+/// Spread over the address space the way real tables are, not one run of consecutive numbers.
+fn pfx(i: u64) -> bloodybgp.Ipv6Prefix {
+    let h: u64 = (i * 40503u64) & 0xffffffu64
+    bloodybgp.Ipv6Prefix { addr: bloodybgp.Ipv6Addr { hi: 0x2001000000000000u64 | (h << 16u64), lo: 0u64 }, len: 48u8 }
+}
+
+const NH: bloodybgp.Ipv6Addr = bloodybgp.Ipv6Addr { hi: 0x20010DB800000000u64, lo: 1u64 }
+
+fn path(i: u64, p: u32, extra: u64, med: u32) -> bloodybgp.Ipv6Path {
+    bloodybgp.Ipv6Path {
+        prefix: pfx(i), peer_ip: 0x0A000000u32 + p, peer_bgp_id: 0x0A000000u32 + p, is_ibgp: false, origin: .Igp,
+        as_path: asns(extra), next_hop: NH, med: .Some(med), local_pref: 100u32,
+        communities: [0xFDEA0064u32, 0xFDEA00C8u32], received_at_ms: 0u64,
+    }
+}
+
+fn frame(first: u64, count: u64) -> std.bytes.Bytes {
+    let nlri: Vec<bloodybgp.Ipv6Prefix> = []
+    for i in first..first + count { nlri.push(pfx(i)) }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    bloodybgp.encode_message(.Update(bloodybgp.UpdateMessage {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath(asns(0u64)), .Med(50u32), .LocalPref(200u32), .Communities([0xFDEA0064u32, 0xFDEA00C8u32]),
+            .MpReachNlri { afi: 2u16, safi: 1u8, next_hop: NH.to_bytes(), nlri }],
+        nlri: [],
+    }), true, mut b)
+    b
+}
+
+fn codec(count: u64) needs { std.sys.Stdio } {
+    let f: std.bytes.Bytes = frame(0u64, count)
+    let msg: bloodybgp.BgpMessage = match (try bloodybgp.decode_message(f.view_of(), true)) {
+        .Ok((m, _)) => m,
+        .Err(_) => return std.sys.Stdio.eprintln("DECODE FAILED"),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = 200_000u64 / count
+    let d: Vec<u64> = []
+    let e: Vec<u64> = []
+    for k in 0u64..12u64 {
+        let t0: u64 = std.perf.now_ns()
+        for _ in 0u64..n {
+            if (try bloodybgp.decode_message(f.view_of(), true)) is .Ok((m, _)) { let _ = (m is .Update(_)).black_box() }
+        }
+        let t1: u64 = std.perf.now_ns()
+        for _ in 0u64..n {
+            out.clear()
+            bloodybgp.encode_message(msg, true, mut out)
+            let _ = out.len().black_box()
+        }
+        let t2: u64 = std.perf.now_ns()
+        if k > 0u64 {
+            d.push(t1 - t0)
+            e.push(t2 - t1)
+        }
+    }
+    std.sys.Stdio.eprintln("# frame of $count: ${f.len()} bytes")
+    report("decode, $count per message", n * count, mut d)
+    report("encode, $count per message", n * count, mut e)
+}
+
+fn check(t: bloodybgp.RibTable, dests: u64, paths: u64, what: str) needs { std.sys.Stdio } {
+    if t.v6_prefix_count() != dests || t.v6_path_count() != paths {
+        std.sys.Stdio.eprintln("WRONG TABLE after $what: ${t.v6_prefix_count()} ${t.v6_path_count()}")
+    }
+}
+
+fn table_unique(tag: str, n: u64, reps: u64) needs { std.sys.Stdio } {
+    let src: Vec<bloodybgp.Ipv6Path> = []
+    let again: Vec<bloodybgp.Ipv6Path> = []
+    for p in 2u32..=3u32 { for i in 0u64..n { src.push(path(i, p, 0u64, 50u32)) } }
+    for i in 0u64..n { again.push(path(i, 2u32, 0u64, 60u32)) }
+    let ins: Vec<u64> = []
+    let rep: Vec<u64> = []
+    let exp: Vec<u64> = []
+    let drp: Vec<u64> = []
+    let one: Vec<u64> = []
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for k in 0u64..=reps {
+        let work: Vec<bloodybgp.Ipv6Path> = src.clone()
+        let work2: Vec<bloodybgp.Ipv6Path> = src.clone()
+        let upd: Vec<bloodybgp.Ipv6Path> = again.clone()
+        let t: bloodybgp.RibTable = bloodybgp.RibTable.new()
+        let t0: u64 = std.perf.now_ns()
+        for p in move work { let _ = t.insert_v6_path(move p) }
+        let t1: u64 = std.perf.now_ns()
+        check(t, n, 2u64 * n, "insert")
+        let e0: u64 = std.perf.now_ns()
+        let sent: u64 = 0u64
+        for i in 0u64..n {
+            if move t.best_v6_path(pfx(i)) is .Some(best) {
+                if bloodybgp.build_v6_update_from(65001u32, bloodybgp.OwnHops { v6: .Some(NH) }, 0x0A000001u32, 0x0A000009u32, false, false, move best, .None) is .Some(u) {
+                    out.clear()
+                    bloodybgp.encode_message(.Update(u), true, mut out)
+                    sent += out.len()
+                }
+            }
+        }
+        let e1: u64 = std.perf.now_ns()
+        if sent != n * 90u64 { std.sys.Stdio.eprintln("EXPORT ${sent / n}") }
+        let r0: u64 = std.perf.now_ns()
+        for p in move upd { let _ = t.insert_v6_path(move p) }
+        let r1: u64 = std.perf.now_ns()
+        check(t, n, 2u64 * n, "replace")
+        let d0: u64 = std.perf.now_ns()
+        let gone: u64 = 0u64
+        gone += t.withdraw_v6_peer(0x0A000002u32).len()
+        gone += t.withdraw_v6_peer(0x0A000003u32).len()
+        let d1: u64 = std.perf.now_ns()
+        if gone != n { std.sys.Stdio.eprintln("GONE $gone") }
+        check(t, 0u64, 0u64, "drop")
+        for p in move work2 { let _ = t.insert_v6_path(move p) }
+        let w0: u64 = std.perf.now_ns()
+        for p in 0x0A000002u32..=0x0A000003u32 { for i in 0u64..n { let _ = t.withdraw_v6_prefix(pfx(i), p) } }
+        let w1: u64 = std.perf.now_ns()
+        check(t, 0u64, 0u64, "withdraw")
+        if k > 0u64 {
+            ins.push(t1 - t0)
+            exp.push(e1 - e0)
+            rep.push(r1 - r0)
+            drp.push(d1 - d0)
+            one.push(w1 - w0)
+        }
+    }
+    report("$tag insert, own attributes", 2u64 * n, mut ins)
+    report("$tag replace the best path", n, mut rep)
+    report("$tag export to an eBGP peer", n, mut exp)
+    report("$tag remove a peer, own attributes", 2u64 * n, mut drp)
+    report("$tag withdraw one by one, own attributes", 2u64 * n, mut one)
+}
+
+fn table_peers(tag: str, n: u64, reps: u64) needs { std.sys.Stdio } {
+    let src: Vec<bloodybgp.Ipv6Path> = []
+    for p in 2u32..10u32 { for i in 0u64..n { src.push(path(i, p, (i + p.to_u64()) % 4u64, 50u32)) } }
+    let ins: Vec<u64> = []
+    let drp: Vec<u64> = []
+    for k in 0u64..=reps {
+        let work: Vec<bloodybgp.Ipv6Path> = src.clone()
+        let t: bloodybgp.RibTable = bloodybgp.RibTable.new()
+        let t0: u64 = std.perf.now_ns()
+        for p in move work { let _ = t.insert_v6_path(move p) }
+        let t1: u64 = std.perf.now_ns()
+        check(t, n, 8u64 * n, "insert 8")
+        let d0: u64 = std.perf.now_ns()
+        for p in 2u32..10u32 { let _ = t.withdraw_v6_peer(0x0A000000u32 + p).len().black_box() }
+        let d1: u64 = std.perf.now_ns()
+        check(t, 0u64, 0u64, "drop 8")
+        if k > 0u64 {
+            ins.push(t1 - t0)
+            drp.push(d1 - d0)
+        }
+    }
+    report("$tag insert, 8 peers", 8u64 * n, mut ins)
+    report("$tag remove 8 peers", 8u64 * n, mut drp)
+}
+
+fn table_meds(tag: str, n: u64, reps: u64) needs { std.sys.Stdio } {
+    let src: Vec<bloodybgp.Ipv6Path> = []
+    for p in 2u32..10u32 { for i in 0u64..n { src.push(path(i, p, 0u64, 50u32 + ((i + p.to_u64()) % 5u64).to_u32())) } }
+    let ins: Vec<u64> = []
+    let drp: Vec<u64> = []
+    for k in 0u64..=reps {
+        let work: Vec<bloodybgp.Ipv6Path> = src.clone()
+        let t: bloodybgp.RibTable = bloodybgp.RibTable.new()
+        let t0: u64 = std.perf.now_ns()
+        for p in move work { let _ = t.insert_v6_path(move p) }
+        let t1: u64 = std.perf.now_ns()
+        check(t, n, 8u64 * n, "insert 8")
+        let d0: u64 = std.perf.now_ns()
+        for p in 2u32..10u32 { let _ = t.withdraw_v6_peer(0x0A000000u32 + p).len().black_box() }
+        let d1: u64 = std.perf.now_ns()
+        check(t, 0u64, 0u64, "drop 8")
+        if k > 0u64 {
+            ins.push(t1 - t0)
+            drp.push(d1 - d0)
+        }
+    }
+    report("$tag insert, 8 peers, different MEDs", 8u64 * n, mut ins)
+    report("$tag remove 8 peers, different MEDs", 8u64 * n, mut drp)
+}
+
+fn load(mut t: bloodybgp.RibTable, frames: Vec<std.bytes.Bytes>) -> u64 {
+    let changes: u64 = 0u64
+    for p in 0x0A000002u32..=0x0A000003u32 {
+        for f in frames {
+            if (try bloodybgp.decode_message(f.view_of(), true)) is .Ok((.Update(u), _)) {
+                let d: bloodybgp.RouteChanges<bloodybgp.Ipv6Prefix> = t.apply_v6_update_changes(65001u32, 0x0A000001u32, 0x0A000001u32, p, p, false, false, 1u64, u, .None, .None)
+                changes += d.changed.len()
+            }
+        }
+    }
+    changes
+}
+
+fn wire(tag: str, n: u64, per: u64, reps: u64) needs { std.sys.Stdio } {
+    let frames: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0u64
+    while at < n {
+        frames.push(frame(at, per))
+        at += per
+    }
+    let inn: Vec<u64> = []
+    let drp: Vec<u64> = []
+    let one: Vec<u64> = []
+    for k in 0u64..=reps {
+        let t: bloodybgp.RibTable = bloodybgp.RibTable.new()
+        let t0: u64 = std.perf.now_ns()
+        let c: u64 = load(mut t, frames)
+        let t1: u64 = std.perf.now_ns()
+        if c != n { std.sys.Stdio.eprintln("CHANGES $c") }
+        check(t, n, 2u64 * n, "wire")
+        let d0: u64 = std.perf.now_ns()
+        let gone: u64 = 0u64
+        gone += t.withdraw_v6_peer(0x0A000002u32).len()
+        gone += t.withdraw_v6_peer(0x0A000003u32).len()
+        let d1: u64 = std.perf.now_ns()
+        if gone != n { std.sys.Stdio.eprintln("GONE $gone") }
+        check(t, 0u64, 0u64, "wire drop")
+        let _ = load(mut t, frames)
+        let w0: u64 = std.perf.now_ns()
+        for p in 0x0A000002u32..=0x0A000003u32 { for i in 0u64..n { let _ = t.withdraw_v6_prefix(pfx(i), p) } }
+        let w1: u64 = std.perf.now_ns()
+        check(t, 0u64, 0u64, "wire withdraw")
+        if k > 0u64 {
+            inn.push(t1 - t0)
+            drp.push(d1 - d0)
+            one.push(w1 - w0)
+        }
+    }
+    report("$tag message to table, $per per message", 2u64 * n, mut inn)
+    if per > 1u64 {
+        report("$tag remove a peer, shared attributes", 2u64 * n, mut drp)
+        report("$tag withdraw one by one, shared attributes", 2u64 * n, mut one)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        codec(4u64)
+        codec(50u64)
+        for (tag, n, reps) in [("10k", 10_000u64, 11u64), ("100k", 100_000u64, 5u64)] {
+            table_unique(tag, n, reps)
+            wire(tag, n, 1u64, reps)
+            wire(tag, n, 50u64, reps)
+        }
+        table_peers("10k", 10_000u64, 5u64)
+        table_meds("10k", 10_000u64, 5u64)
+        0u8
+    }
+}

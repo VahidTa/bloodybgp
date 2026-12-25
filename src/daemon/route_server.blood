@@ -1,0 +1,266 @@
+/// Route server clients: what each one gets, and when (RFC 7947). The rules for the routes themselves
+/// are in `src/table/route_server.blood`.
+namespace bloodybgp
+
+const EVERY_ROUTE: u64 = 0xFFFF_FFFFu64
+
+fn DaemonState.rs_client(d: DaemonState, idx: u64) -> RsClient {
+    RsClient { peer_ip: d.peers[idx].config.peer_ip, asn: d.peers[idx].peer_as(), prefix_sid: d.peers[idx].config.prefix_sid, llgr: d.takes_llgr_stale(idx), ext_v4: d.peers[idx].fsm.ext_next_hop_v4 }
+}
+
+/// Why these settings do not fit a route server client, if they do not.
+fn route_server_error(c: PeerConfig, local_as: u32) -> Option<(str, str)> {
+    if !c.route_server_client {
+        return .None
+    }
+    let why: str = if c.remote_as == local_as {
+        "it must be in another AS"
+    } else if c.rr_client {
+        "it cannot be a route reflector client too"
+    } else if !c.interface.is_empty() {
+        "it needs an address, not an interface"
+    } else if c.next_hop is .SelfAddress {
+        "its routes keep their next hop (RFC 7947 section 2.2.1), so next_hop cannot be self"
+    } else {
+        return .None
+    }
+    .Some(("invalid_route_server", "route_server_client: $why"))
+}
+
+/// Remove PREFIX_SID from an UPDATE. A speaker ignores it from another AS unless the neighbor is
+/// configured for it (RFC 8669 §4).
+fn without_prefix_sid(u: UpdateMessage) -> Option<UpdateMessage> {
+    let attrs: Vec<PathAttr> = []
+    for a in u.attrs {
+        if a is .Unknown { code, .. } && code == ATTR_PREFIX_SID { continue }
+        attrs.push(a.clone())
+    }
+    if attrs.len() == u.attrs.len() {
+        return .None
+    }
+    let out: UpdateMessage = u.clone()
+    out.attrs = attrs
+    .Some(out)
+}
+
+/// Whether some peer gets more than the best route of a prefix (RFC 7911), so that changes of the
+/// others count.
+fn DaemonState.note_add_path_peers(mut d: DaemonState) {
+    let v4: bool = false
+    let v6: bool = false
+    for p in d.peers {
+        if p.fsm.state is .Established && !p.config.route_server_client {
+            v4 = v4 || p.fsm.add_path_send_v4
+            v6 = v6 || p.fsm.add_path_send_v6
+        }
+    }
+    d.rib.v4.every = v4
+    d.rib.v6.every = v6
+}
+
+/// The best route of these prefixes stayed, another one changed: only peers with ADD-PATH care.
+fn DaemonState.broadcast_v4_others(mut d: DaemonState, prefixes: Vec<Prefix>) {
+    if prefixes.is_empty() { return }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].fsm.add_path_send_v4 && !d.peers[i].config.route_server_client { d.send_v4(i, prefixes, 0u32) }
+    }
+}
+
+fn DaemonState.broadcast_v6_others(mut d: DaemonState, prefixes: Vec<Ipv6Prefix>) {
+    if prefixes.is_empty() { return }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].fsm.add_path_send_v6 && !d.peers[i].config.route_server_client { d.send_v6(i, prefixes, 0u32) }
+    }
+}
+
+/// Drop everything unicast that `peer_ip` announced, in whichever table it is.
+fn DaemonState.drop_unicast_routes(mut d: DaemonState, peer_ip: u32) {
+    d.broadcast_v4_changes(d.rib.withdraw_peer_changes(peer_ip))
+    d.broadcast_v6_changes(d.rib.withdraw_v6_peer_changes(peer_ip))
+    d.rs_broadcast_v4(d.rs_rib.withdraw_peer_changes(peer_ip), peer_ip)
+    d.rs_broadcast_v6(d.rs_rib.withdraw_v6_peer_changes(peer_ip), peer_ip)
+}
+
+/// Routes stored for a peer, over all families.
+fn DaemonState.peer_route_count(d: DaemonState, peer_ip: u32) -> u64 {
+    d.rib.peer_prefix_count(peer_ip) + d.fam_rib.peer_path_count(peer_ip)
+        + d.rs_rib.peer_prefix_count(peer_ip) + d.rs_fam.peer_path_count(peer_ip)
+}
+
+/// Tell the clients about changed routes, all of them from the client `from` (`0`: from anyone).
+fn DaemonState.rs_broadcast_v4(mut d: DaemonState, move delta: RouteChanges<Prefix>, from: u32) {
+    let RouteChanges { changed, withdrawn, others } = move delta
+    changed.append_copy(withdrawn)
+    changed.append_copy(others)
+    if changed.is_empty() { return }
+    d.flowspec_dirty = d.flowspec_dirty || d.rs_fam.checked_flowspec > 0u64
+    if changed.len() >= REGROUP_MIN { changed = d.rs_rib.v4.group_by_attrs(changed) }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].config.route_server_client { d.send_v4(i, changed, from) }
+    }
+}
+
+fn DaemonState.rs_broadcast_v6(mut d: DaemonState, move delta: RouteChanges<Ipv6Prefix>, from: u32) {
+    let RouteChanges { changed, withdrawn, others } = move delta
+    changed.append_copy(withdrawn)
+    changed.append_copy(others)
+    if changed.is_empty() { return }
+    d.flowspec_dirty = d.flowspec_dirty || d.rs_fam.checked_flowspec > 0u64
+    if changed.len() >= REGROUP_MIN { changed = d.rs_rib.v6.group_by_attrs(changed) }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].config.route_server_client { d.send_v6(i, changed, from) }
+    }
+}
+
+/// Entries of `old` that are not in `new`.
+fn ids_gone(old: Option<Vec<u32>>, new: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if old is .Some(ids) {
+        for id in ids {
+            if !contains_pid(new, id) { out.push(id) }
+        }
+    }
+    out
+}
+
+/// Bring one prefix of a client's Adj-RIB-Out up to date. The Adj-RIB-Out of a client holds the path
+/// IDs in use with ADD-PATH, and otherwise the peer that the route came from. So a change by `from`
+/// that does not touch the client's route costs no message.
+fn DaemonState.rs_sync_v4(mut d: DaemonState, idx: u64, prefix: Prefix, from: u32, export_policy: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
+    if !d.may_send_v4(idx) { return }
+    let c: RsClient = d.rs_client(idx)
+    let many: bool = d.peers[idx].fsm.add_path_send_v4
+    let key: u64 = prefix.to_key()
+    let prev: Option<Vec<u32>> = d.peers[idx].adj_rib_out_v4.lookup(key)
+    let paths: Vec<Path> = d.rs_rib.client_v4_paths(prefix, c, export_policy, if many { d.peers[idx].config.add_path_max_paths.to_u64() } else { 1u64 })
+    if !many && from != 0u32 && !paths.is_empty() && paths[0u64].peer_ip != from && prev == .Some([paths[0u64].peer_ip]) { return }
+    let opts: WireOpts = d.peers[idx].fsm.encode_opts()
+    let sent: Vec<u32> = []
+    for i in 0u64..paths.len() {
+        let u: UpdateMessage = build_client_v4_update(paths[i], c.prefix_sid)
+        if !unicast_update_fits(u, opts) {
+            d.note_oversize(idx, prefix.to_cidr())
+            continue
+        }
+        let id: u32 = if many { i.to_u32() + 1u32 } else { paths[i].peer_ip }
+        if many { u.nlri_path_ids = [id] }
+        sent.push(id)
+        out.push(.Update(move u))
+    }
+    let gone: Vec<u32> = ids_gone(prev, sent)
+    if !gone.is_empty() && (many || sent.is_empty()) {
+        let w: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [], nlri: [] }
+        for _ in gone { w.withdrawn.push(prefix) }
+        if many { w.withdrawn_path_ids = gone }
+        out.push(.Update(move w))
+    }
+    if sent.is_empty() {
+        let _ = d.peers[idx].adj_rib_out_v4.remove(key)
+    } else {
+        d.peers[idx].adj_rib_out_v4.insert(key, sent)
+    }
+}
+
+/// IPv6 counterpart of [[DaemonState.rs_sync_v4]].
+fn DaemonState.rs_sync_v6(mut d: DaemonState, idx: u64, prefix: Ipv6Prefix, from: u32, export_policy: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
+    if !d.may_send_v6(idx) { return }
+    let c: RsClient = d.rs_client(idx)
+    let many: bool = d.peers[idx].fsm.add_path_send_v6
+    let prev: Option<Vec<u32>> = d.peers[idx].adj_rib_out_v6.lookup(prefix)
+    let paths: Vec<Ipv6Path> = d.rs_rib.client_v6_paths(prefix, c, export_policy, if many { d.peers[idx].config.add_path_max_paths.to_u64() } else { 1u64 })
+    if !many && from != 0u32 && !paths.is_empty() && paths[0u64].peer_ip != from && prev == .Some([paths[0u64].peer_ip]) { return }
+    let opts: WireOpts = d.peers[idx].fsm.encode_opts()
+    let sent: Vec<u32> = []
+    for i in 0u64..paths.len() {
+        let u: UpdateMessage = build_client_v6_update(paths[i], c.prefix_sid)
+        if !unicast_update_fits(u, opts) {
+            d.note_oversize(idx, prefix.to_cidr())
+            continue
+        }
+        let id: u32 = if many { i.to_u32() + 1u32 } else { paths[i].peer_ip }
+        if many { u.mp_reach_path_ids = [id] }
+        sent.push(id)
+        out.push(.Update(move u))
+    }
+    let gone: Vec<u32> = ids_gone(prev, sent)
+    if !gone.is_empty() && (many || sent.is_empty()) {
+        let pfxs: Vec<Ipv6Prefix> = []
+        for _ in gone { pfxs.push(prefix) }
+        let w: UpdateMessage = UpdateMessage { withdrawn: [], attrs: [.MpUnreachNlri { afi: AFI_IPV6, safi: SAFI_UNICAST, withdrawn: pfxs }], nlri: [] }
+        if many { w.mp_unreach_path_ids = gone }
+        out.push(.Update(move w))
+    }
+    if sent.is_empty() {
+        let _ = d.peers[idx].adj_rib_out_v6.remove(prefix)
+    } else {
+        d.peers[idx].adj_rib_out_v6.insert(prefix, sent)
+    }
+}
+
+/// Bring one route of the other families up to date for a client.
+fn DaemonState.rs_sync_family(mut d: DaemonState, idx: u64, key: Vec<u8>, from: u32, export_policy: Option<CompiledPolicyChain>, mut out: Vec<BgpMessage>) {
+    match d.rs_fam.client_path(key, d.rs_client(idx), d.family_export_ctx(idx), export_policy) {
+        .Some((p, upd)) => {
+            if from != 0u32 && p.peer_ip != from && d.peers[idx].rs_sent_fam.lookup(key) == .Some(p.peer_ip) { return }
+            d.peers[idx].rs_sent_fam.insert(key.clone(), p.peer_ip)
+            d.peers[idx].adj_rib_out_fam.insert(key.clone(), p.nlri.clone())
+            out.push(.Update(upd.clone()))
+        },
+        .None => {
+            let _ = d.peers[idx].rs_sent_fam.remove(key)
+            if d.peers[idx].adj_rib_out_fam.remove(key) is .Some(sent) { out.push(.Update(build_family_withdraw(sent))) }
+        },
+    }
+}
+
+fn DaemonState.rs_broadcast_families(mut d: DaemonState, keys: Vec<Vec<u8>>, from: u32) {
+    if keys.is_empty() { return }
+    for i in 0u64..d.peers.len() {
+        if d.peers[i].config.route_server_client { d.send_families(i, keys, from) }
+    }
+}
+
+/// Store the unicast part of a client's UPDATE.
+fn DaemonState.rs_apply_unicast(
+    mut d: DaemonState, peer_ip: u32, peer_bgp_id: u32, now_ms: u64, upd: UpdateMessage, import_policy: Option<CompiledPolicyChain>, roas: Option<RoaTable>,
+) -> (RouteChanges<Prefix>, RouteChanges<Ipv6Prefix>) {
+    let own: u32 = d.local.router_id
+    let v4: RouteChanges<Prefix> = d.rs_rib.apply_update_changes(d.local.local_as, own, own, peer_ip, peer_bgp_id, false, false, now_ms, upd, import_policy, roas)
+    let v6: RouteChanges<Ipv6Prefix> = d.rs_rib.apply_v6_update_changes(d.local.local_as, own, own, peer_ip, peer_bgp_id, false, false, now_ms, upd, import_policy, roas)
+    (v4, v6)
+}
+
+fn DaemonState.is_rs_client(d: DaemonState, peer_ip: u32) -> bool {
+    match d.find_peer_index(peer_ip) {
+        .Some(i) => d.peers[i].config.route_server_client,
+        .None => false,
+    }
+}
+
+/// Adj-RIB-In of a peer, from the table its routes are in.
+fn DaemonState.received_v4(d: DaemonState, peer_ip: u32) -> Vec<Path> {
+    if d.is_rs_client(peer_ip) { d.rs_rib.adj_rib_in_v4(peer_ip) } else { d.rib.adj_rib_in_v4(peer_ip) }
+}
+
+fn DaemonState.received_v6(d: DaemonState, peer_ip: u32) -> Vec<Ipv6Path> {
+    if d.is_rs_client(peer_ip) { d.rs_rib.adj_rib_in_v6(peer_ip) } else { d.rib.adj_rib_in_v6(peer_ip) }
+}
+
+/// Unicast routes for a client. With a session up, leave out what was not sent (other family, too large).
+fn DaemonState.rs_adj_out(d: DaemonState, idx: u64, export_policy: Option<CompiledPolicyChain>, want_v4: bool, want_v6: bool, mut out: Vec<RouteView>) {
+    let c: RsClient = d.rs_client(idx)
+    let live: bool = d.peers[idx].fsm.state is .Established
+    let max: u64 = d.peers[idx].config.add_path_max_paths.to_u64()
+    if want_v4 {
+        for p in d.rs_rib.loc_rib_prefixes() {
+            if live && !d.peers[idx].adj_rib_out_v4.contains(p.to_key()) { continue }
+            for r in d.rs_rib.client_v4_paths(p, c, export_policy, if d.peers[idx].fsm.add_path_send_v4 { max } else { 1u64 }) { out.push(path_to_route_view(r)) }
+        }
+    }
+    if want_v6 {
+        for p in d.rs_rib.loc_rib_v6_prefixes() {
+            if live && !d.peers[idx].adj_rib_out_v6.contains(p) { continue }
+            for r in d.rs_rib.client_v6_paths(p, c, export_policy, if d.peers[idx].fsm.add_path_send_v6 { max } else { 1u64 }) { out.push(v6_path_to_route_view(r)) }
+        }
+    }
+}

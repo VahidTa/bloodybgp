@@ -4,34 +4,89 @@ namespace bloodybgp
 /// Largest Restart Time the capability can carry: 12 bits (RFC 4724 §3).
 pub const GR_RESTART_TIME_MAX: u16 = 4095u16
 
-/// JSON body of `PATCH /peers/{ip}`. Fields that are left out keep their value.
+/// Largest Long-Lived Stale Time the capability can carry: 24 bits (RFC 9494 §3.1).
+pub const LLGR_STALE_TIME_MAX: u32 = 16_777_215u32
+
+/// Largest BFD interval: the packets carry 32 bits of microseconds (RFC 5880 §4.1).
+pub const BFD_INTERVAL_MAX_MS: u32 = 4_294_967u32
+
+/// JSON body of `PATCH /peers/{ip}`. Fields that are left out keep their value. The same type holds
+/// the settings of a peer group and the settings that a neighbor has of its own.
 @derive(std.Json, Eq, Show)
 pub struct UpdatePeerRequest {
+    @std.Json(omit_empty)
     pub remote_as: Option<u32> = .None,
+    @std.Json(omit_empty)
     pub peer_port: Option<u16> = .None,
+    @std.Json(omit_empty)
     pub hold_time: Option<u16> = .None,
+    @std.Json(omit_empty)
     pub passive: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub rr_client: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub description: Option<str> = .None,
+    @std.Json(omit_empty)
     pub import_policies: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
     pub export_policies: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
     pub default_import_accept: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub default_export_accept: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub gr_enabled: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub gr_restart_time: Option<u16> = .None,
+    @std.Json(omit_empty)
     pub add_path_send: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub add_path_recv: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub add_path_max_paths: Option<u8> = .None,
+    @std.Json(omit_empty)
     pub max_prefixes: Option<u64> = .None,
+    @std.Json(omit_empty)
     pub max_tx_bytes: Option<u64> = .None,
+    @std.Json(omit_empty)
     pub families: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
     pub flowspec_validate: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub prefix_sid: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub next_hop: Option<str> = .None,
     /// An empty string removes the password.
+    @std.Json(omit_empty)
     pub auth_password: Option<str> = .None,
+    @std.Json(omit_empty)
     pub multihop_ttl: Option<u8> = .None,
+    @std.Json(omit_empty)
     pub ttl_security: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub peer_group: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub extended_next_hop: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub route_server_client: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub gr_notification: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub llgr_enabled: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub llgr_families: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub llgr_stale_time: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub bfd: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub bfd_min_tx_ms: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub bfd_min_rx_ms: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub bfd_multiplier: Option<u8> = .None,
+    @std.Json(omit_empty)
+    pub bfd_multihop: Option<bool> = .None,
 }
 
 /// Answer to `PATCH /peers/{ip}`.
@@ -46,7 +101,9 @@ pub struct UpdatePeerResponse {
 
 /// Why the settings of a neighbor are not acceptable: error code and message.
 pub fn peer_settings_error(c: PeerConfig, password: str) -> Option<(str, str)> {
-    if c.remote_as == 0u32 {
+    if unnumbered_settings_error(c) is .Some(why) { return .Some(why.clone()) }
+    // An unnumbered neighbor may come from any AS.
+    if c.remote_as == 0u32 && !c.is_unnumbered() {
         return .Some(("invalid_as", "remote_as must be > 0"))
     }
     if c.peer_port == 0u16 {
@@ -57,6 +114,24 @@ pub fn peer_settings_error(c: PeerConfig, password: str) -> Option<(str, str)> {
     }
     if c.gr_restart_time > GR_RESTART_TIME_MAX {
         return .Some(("invalid_restart_time", "gr_restart_time must be at most $GR_RESTART_TIME_MAX"))
+    }
+    if (c.gr_notification || c.llgr_enabled) && !c.gr_enabled {
+        return .Some(("needs_gr", "gr_notification and llgr_enabled need gr_enabled"))
+    }
+    if c.llgr_enabled && c.llgr_families == 0u16 {
+        return .Some(("needs_llgr_families", "llgr_enabled needs llgr_families: the address families to use it for"))
+    }
+    if c.llgr_enabled && (c.llgr_families & (ALL_FAMILIES ^ (c.families | GR_UNICAST))) != 0u16 {
+        return .Some(("invalid_llgr_families", "llgr_families has a family that is not in families"))
+    }
+    if c.llgr_stale_time == 0u32 || c.llgr_stale_time > LLGR_STALE_TIME_MAX {
+        return .Some(("invalid_llgr_time", "llgr_stale_time must be from 1 to $LLGR_STALE_TIME_MAX"))
+    }
+    if c.bfd_multiplier == 0u8 {
+        return .Some(("invalid_bfd", "bfd_multiplier must be > 0"))
+    }
+    for ms in [c.bfd_min_tx_ms, c.bfd_min_rx_ms] {
+        if ms == 0u32 || ms > BFD_INTERVAL_MAX_MS { return .Some(("invalid_bfd", "BFD intervals must be from 1 to $BFD_INTERVAL_MAX_MS milliseconds")) }
     }
     if tcp_md5_password_error(password) is .Some(why) {
         return .Some(("invalid_auth_password", why.clone()))
@@ -94,6 +169,23 @@ pub fn DaemonState.merge_peer_update(d: DaemonState, base: PeerConfig, r: Update
     c.prefix_sid = r.prefix_sid ?? c.prefix_sid
     c.multihop_ttl = r.multihop_ttl ?? c.multihop_ttl
     c.ttl_security = r.ttl_security ?? c.ttl_security
+    if r.peer_group is .Some(v) { c.peer_group = v.clone() }
+    c.extended_next_hop = r.extended_next_hop ?? c.extended_next_hop
+    c.route_server_client = r.route_server_client ?? c.route_server_client
+    c.gr_notification = r.gr_notification ?? c.gr_notification
+    c.llgr_enabled = r.llgr_enabled ?? c.llgr_enabled
+    if r.llgr_families is .Some(v) {
+        match (try parse_gr_families(v)) {
+            .Ok(m) => c.llgr_families = m,
+            .Err(_) => return .Err(("invalid_family", "unknown address family in llgr_families")),
+        }
+    }
+    c.llgr_stale_time = r.llgr_stale_time ?? c.llgr_stale_time
+    c.bfd = r.bfd ?? c.bfd
+    c.bfd_min_tx_ms = r.bfd_min_tx_ms ?? c.bfd_min_tx_ms
+    c.bfd_min_rx_ms = r.bfd_min_rx_ms ?? c.bfd_min_rx_ms
+    c.bfd_multiplier = r.bfd_multiplier ?? c.bfd_multiplier
+    c.bfd_multihop = r.bfd_multihop ?? c.bfd_multihop
     if r.families is .Some(names) {
         match (try parse_families(names)) {
             .Ok(m) => c.families = m,
@@ -112,6 +204,9 @@ pub fn DaemonState.merge_peer_update(d: DaemonState, base: PeerConfig, r: Update
         c.auth = PeerSecret.new(p)
     }
     if peer_settings_error(c, password) is .Some(why) {
+        return .Err(why.clone())
+    }
+    if route_server_error(c, d.local.local_as) is .Some(why) {
         return .Err(why.clone())
     }
     for list in [c.import_policies.clone(), c.export_policies.clone()] {
@@ -137,7 +232,15 @@ pub fn DaemonState.update_peer(mut d: DaemonState, i: u64, new: PeerConfig, soft
         || old.gr_enabled != new.gr_enabled || old.gr_restart_time != new.gr_restart_time
         || old.add_path_send != new.add_path_send || old.add_path_recv != new.add_path_recv
         || old.add_path_max_paths != new.add_path_max_paths || old.families != new.families
+        || old.extended_next_hop != new.extended_next_hop || old.route_server_client != new.route_server_client
+        || old.gr_notification != new.gr_notification || old.llgr_enabled != new.llgr_enabled
+        || old.llgr_stale_time != new.llgr_stale_time || old.llgr_families != new.llgr_families
     let restart: bool = socket || negotiated || old.remote_as != new.remote_as
+    if old.route_server_client != new.route_server_client {
+        // Its routes go to another table, also the ones kept for a restart.
+        d.drop_unicast_routes(key)
+        d.drop_family_routes(key)
+    }
 
     d.set_peer_remote_as(key, new.remote_as, now_ms)
     let next: PeerConfig = new.clone()
